@@ -1,0 +1,149 @@
+name: Build macOS Apple Silicon (aarch64-darwin) Prebuilt Bundle
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    runs-on: macos-15
+    timeout-minutes: 120
+    env:
+      RATTLE_ARM_COMMIT: bdc907ac5709e78d436aec0720736a4be6576581
+      TOOLCHAIN_VERSION: "0.1.0"
+      MACOSX_DEPLOYMENT_TARGET: "14.4"
+    steps:
+      - name: Checkout maraca
+        uses: actions/checkout@v4
+
+      - name: Verify Apple Silicon host & install CI-only build tools
+        run: |
+          uname -sm
+          sw_vers
+          sysctl -n machdep.cpu.brand_string hw.ncpu hw.memsize
+          # Homebrew GNU tools are ONLY used during CI bootstrap/self-host verification;
+          # end users installing the prebuilt tarball need ZERO Homebrew and ZERO Rust.
+          brew install bash coreutils findutils gawk gnu-sed
+
+      - name: Build native maraca-aarch64-darwin binary
+        run: |
+          cargo build --release
+          cp target/release/maraca maraca-aarch64-darwin
+          file maraca-aarch64-darwin
+          shasum -a 256 maraca-aarch64-darwin
+          ./maraca-aarch64-darwin --version
+
+      - name: Clone jiayaoqijia/rattle-arm at pinned commit
+        run: |
+          git clone https://github.com/jiayaoqijia/rattle-arm.git /tmp/rattle-arm
+          cd /tmp/rattle-arm
+          git checkout "$RATTLE_ARM_COMMIT"
+          git rev-parse HEAD
+
+      - name: Download Stage-2 MIR compiled by verified Stage-5 Rattle
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/rattle-arm/rattle/build/native/stage2
+          gh release download v0.1.0 --repo "${{ github.repository }}" --pattern "rattle-arm-stage2-mir.tar.gz" --dir /tmp
+          tar -xzf /tmp/rattle-arm-stage2-mir.tar.gz -C /tmp/rattle-arm/rattle/build/native/stage2
+          ls /tmp/rattle-arm/rattle/build/native/stage2 | head -n 20
+
+      - name: Build mirc, antt, libimage.a, and native arm64 Rattle compiler (Stage 2 + Stage 3 self-host check)
+        run: |
+          BREW_BASH="$(brew --prefix bash)/bin/bash"
+          "$BREW_BASH" -euo pipefail -c '
+            shopt -s inherit_errexit
+            cd /tmp/rattle-arm/rattle
+            for pkg in coreutils findutils gawk gnu-sed; do
+              PATH="$(brew --prefix "$pkg")/libexec/gnubin:$PATH"
+            done
+            PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+            export PATH
+            unset RUSTC_WRAPPER
+            export MACOSX_DEPLOYMENT_TARGET=14.4
+            export ANTT_CACHE_DIR="$PWD/build/native/antt-cache"
+            source bootstrap/steps.sh
+            export PATH="$PWD/build/cargo/release:$PATH"
+
+            native=build/native
+            mirc="$PWD/build/mirc/release/mirc"
+            cores=$(sysctl -n hw.ncpu)
+            echo "Building on $cores Apple Silicon cores..."
+
+            echo "=== Stage 0: mirc + antt ==="
+            (cd ../antt && CARGO_TARGET_DIR="$PWD/../rattle/build/mirc" cargo build --release --locked --manifest-path ../rattle/macos/mirc/Cargo.toml)
+            (cd ../antt && cargo build --release --locked --package antt)
+            generate_sources
+            bootstrap/mounts/generate.sh
+
+            echo "=== Stage 2: libimage.a + mirc + clang -> native arm64 rattle ==="
+            folder="$native/image"
+            mkdir -p "$folder"
+            ln -sfn "$(realpath ../antt)" "$folder/antt"
+            ln -sfn "$(realpath compiler/antt-facade)" "$folder/facade"
+            cp macos/image/{Cargo.toml,lib.rs} ../antt/Cargo.lock "$folder/"
+            cp "$native/stage2/antt.shims" "$folder/"
+            (cd ../antt && cargo rustc --release --manifest-path "../rattle/$folder/Cargo.toml" --example image)
+            require_same_crates "$folder/Cargo.lock"
+
+            rm -rf "$native/rattle.new.c" && mkdir -p "$native/rattle.new.c"
+            "$mirc" crate rattle "$native/rattle.new.c" "$native/stage2"/*.mir
+            JOBS="$cores" macos/compile-c.sh "$native/rattle.new.c" "$native/rattle.new" build/cargo/release/examples/libimage.a
+            rm -rf "$native/rattle.new.c"
+
+            echo "=== Stage 3: self-host on Apple Silicon & verify byte-for-byte MIR fixed point ==="
+            rm -rf "$native/stage3" && mkdir -p "$native/stage3"
+            compile "$PWD/$native/rattle.new" "$native/stage3" compiler/cli/rattle mir
+            source_step "$PWD/$native/rattle.new" "$native/stage3" compiler/antt shims
+            diff --recursive --brief "$native/stage2" "$native/stage3"
+            mv "$native/rattle.new" "$native/rattle"
+            echo "FIXED POINT VERIFIED: Stage 2 and Stage 3 MIR are byte-for-byte identical!"
+            shasum -a 256 "$native/rattle" "$mirc" build/cargo/release/antt
+          '
+
+      - name: Package zero-Homebrew rattle-0.1.0-aarch64-darwin.tar.gz and smoke-test cleanly
+        run: |
+          STAGE=/tmp/tc-bundle
+          rm -rf "$STAGE" && mkdir -p "$STAGE/rattle/build/native" "$STAGE/rattle/build/mirc/release" "$STAGE/rattle/build/cargo/release"
+          SRC=/tmp/rattle-arm
+          cp "$SRC/rattle/build/native/rattle" "$STAGE/rattle/build/native/rattle"
+          cp "$SRC/rattle/build/mirc/release/mirc" "$STAGE/rattle/build/mirc/release/mirc"
+          cp "$SRC/rattle/build/cargo/release/antt" "$STAGE/rattle/build/cargo/release/antt"
+          cp -R "$SRC/rattle/macos" "$STAGE/rattle/"
+          rm -rf "$STAGE/rattle/macos/mirc" "$STAGE/rattle/macos/image" "$STAGE/rattle/macos/tests"
+          for item in library logic bazel third_party MODULE.bazel BUILD.bazel REPO.bazel; do
+            [ -e "$SRC/rattle/$item" ] && cp -R "$SRC/rattle/$item" "$STAGE/rattle/"
+          done
+          [ -d "$SRC/rattle/build/x86-model" ] && cp -R "$SRC/rattle/build/x86-model" "$STAGE/rattle/build/"
+          [ -d "$SRC/x86-model" ] && cp -R "$SRC/x86-model" "$STAGE/"
+          for meta in LICENSE LICENSE-APACHE NOTICE README.md; do
+            [ -f "$SRC/$meta" ] && cp "$SRC/$meta" "$STAGE/"
+          done
+
+          # Strip Homebrew & Rust from PATH completely to prove zero-Homebrew, zero-Rust runtime execution!
+          echo "=== Clean-room smoke test with /usr/bin:/bin only (NO Homebrew, NO Rust) ==="
+          env -i HOME="$HOME" PATH="/usr/bin:/bin" /usr/bin/python3 "$STAGE/rattle/macos/rattle.py" run "$STAGE/rattle/macos/example/src/main.rt"
+          # Clean any build cache written during smoke test before archiving
+          rm -rf "$STAGE/rattle/build/native/out" "$STAGE/rattle/build/native/antt-cache" "$STAGE/rattle/macos/example/build"
+
+          tar -czf rattle-${TOOLCHAIN_VERSION}-aarch64-darwin.tar.gz -C "$STAGE" .
+          ls -lh maraca-aarch64-darwin rattle-${TOOLCHAIN_VERSION}-aarch64-darwin.tar.gz
+          echo "=== FINAL CHECKSUMS ==="
+          shasum -a 256 \
+            maraca-aarch64-darwin \
+            "$STAGE/rattle/build/native/rattle" \
+            "$STAGE/rattle/build/cargo/release/antt" \
+            rattle-${TOOLCHAIN_VERSION}-aarch64-darwin.tar.gz
+
+      - name: Upload prebuilt macOS Apple Silicon artifacts to v0.1.0 release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload v0.1.0 \
+            maraca-aarch64-darwin \
+            rattle-${TOOLCHAIN_VERSION}-aarch64-darwin.tar.gz \
+            --repo "${{ github.repository }}" \
+            --clobber
