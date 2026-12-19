@@ -193,33 +193,16 @@ pub fn create_tar_zst(root: &Path, entries: &[&Path]) -> Result<Vec<u8>> {
     create_tar_zst_with_extras(root, entries, &[])
 }
 
-/// Extract a `.tar.zst` byte buffer into `dest` using `tar --zstd -xf -`.
+/// Extract a `.tar.zst` byte buffer into `dest` completely in-process using
+/// pure-Rust `ruzstd` + `tar` (zero external `zstd` or `tar` binaries needed).
 pub fn extract_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
     fs::create_dir_all(dest).context("creating extraction dir")?;
-    let mut cmd = tar_bin()?;
-    cmd.arg("--zstd")
-        .arg("-xf")
-        .arg("-")
-        .current_dir(dest)
-        .stdin(std::process::Stdio::piped());
-    let mut child = cmd.spawn().context("spawning tar --zstd -xf")?;
-    {
-        use std::io::Write;
-        let mut stdin = child
-            .stdin
-            .take()
-            .context("tar stdin unavailable")?;
-        stdin
-            .write_all(bytes)
-            .context("writing archive to tar stdin")?;
-    }
-    let out = child.wait_with_output().context("waiting for tar")?;
-    if !out.status.success() {
-        bail!(
-            "tar --zstd -xf failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-    }
+    let decoder = ruzstd::StreamingDecoder::new(std::io::Cursor::new(bytes))
+        .context("initializing pure-Rust zstd decoder")?;
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .unpack(dest)
+        .with_context(|| format!("unpacking .tar.zst into {}", dest.display()))?;
     Ok(())
 }
 

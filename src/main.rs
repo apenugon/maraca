@@ -23,6 +23,7 @@ mod archive;
 mod bazel;
 mod lockfile;
 mod manifest;
+mod native;
 mod registry;
 mod toolchain;
 mod verify;
@@ -805,6 +806,29 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
+    if !recheck_std {
+        if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
+            if native::can_use_native(&rattle_dir, &root, &m) {
+                let resolution = ensure_workspace_inner(&root, &m, true, false, false)?;
+                let res = native::run_native(
+                    &root,
+                    &m,
+                    &resolution,
+                    &rattle_dir,
+                    phase == Phase::Test,
+                    true,
+                )?;
+                if !res.ok {
+                    eprint!("{}", res.output);
+                    bail!(
+                        "rattle {} failed",
+                        if phase == Phase::Build { "build" } else { "test" }
+                    );
+                }
+                return Ok(());
+            }
+        }
+    }
     ensure_workspace(&root, &m, no_gen, regen)?;
     if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
         if let Some(rattle_py) = bazel::rattle_arm_script(&rattle_dir) {
@@ -861,6 +885,33 @@ fn cmd_run(
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
+    if !recheck_std {
+        if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
+            if native::can_use_native(&rattle_dir, &root, &m) {
+                let resolution = ensure_workspace_inner(&root, &m, true, false, verbose)?;
+                let res = native::run_native(&root, &m, &resolution, &rattle_dir, false, verbose)?;
+                if !res.ok {
+                    eprint!("{}", res.output);
+                    bail!("rattle build failed");
+                }
+                let bin_path = res
+                    .binary_path
+                    .context("native build succeeded but no binary produced (is kind = \"bin\"?)")?;
+                let status = ProcCommand::new(&bin_path)
+                    .args(args)
+                    .current_dir(&root)
+                    .status()
+                    .with_context(|| format!("running {}", bin_path.display()))?;
+                if !status.success() {
+                    if let Some(code) = status.code() {
+                        std::process::exit(code);
+                    }
+                    bail!("{} exited abnormally", bin_path.display());
+                }
+                return Ok(());
+            }
+        }
+    }
     ensure_workspace_inner(&root, &m, no_gen, regen, verbose)?;
     let target = format!("//:{}", m.seed.name);
     let bazel_bin = bazel::find_bazel()?;
@@ -1050,12 +1101,24 @@ fn cmd_install(
         );
     }
 
-    ensure_workspace_inner(&build_root, &m, false, true, verbose)?;
+    let resolution = ensure_workspace_inner(&build_root, &m, true, false, verbose)?;
 
     let target = format!("//:{}", m.seed.name);
     let built_bin = if let Some(rattle_dir) = toolchain::active_toolchain_dir()
+        .filter(|d| native::can_use_native(d, &build_root, &m))
+    {
+        println!("  Building native Rattle binary (zero-Bazel)...");
+        let res = native::run_native(&build_root, &m, &resolution, &rattle_dir, false, verbose)?;
+        if !res.ok {
+            eprint!("{}", res.output);
+            bail!("native rattle build failed");
+        }
+        res.binary_path
+            .context("native build produced no executable")?
+    } else if let Some(rattle_dir) = toolchain::active_toolchain_dir()
         .and_then(|d| bazel::rattle_arm_script(&d).map(|s| (d, s)))
     {
+        ensure_workspace_inner(&build_root, &m, false, true, verbose)?;
         let (_dir, rattle_py) = rattle_dir;
         println!("  Building native macOS arm64 binary via rattle-arm...");
         let sub = if m.seed.proved == Some(false) { "build" } else { "verdict" };
@@ -1071,6 +1134,7 @@ fn cmd_install(
         }
         build_root.join(&m.seed.name)
     } else {
+        ensure_workspace_inner(&build_root, &m, false, true, verbose)?;
         println!("  Building verified Rattle binary...");
         let bazel_bin = bazel::find_bazel()?;
         let extra_env = bazel::bazel_extra_env();
@@ -1185,8 +1249,20 @@ fn cmd_verify(
         .context("no Seed.toml found in this directory or any parent")?;
     let mut m = Manifest::load(&root)?;
 
-    let resolution = if skip_bazel && no_gen {
-        lockfile::LockStore::load(&root)?.resolve_all(&root, &mut m)?
+    let use_native = !skip_bazel
+        && !recheck_std
+        && toolchain::active_toolchain_dir()
+            .map(|d| native::can_use_native(&d, &root, &m))
+            .unwrap_or(false);
+
+    let resolution = if (skip_bazel && no_gen) || use_native {
+        let mut lock = lockfile::LockStore::load(&root)?;
+        let res = lock.resolve_all(&root, &m)?;
+        if m.toolchain.require_proved {
+            lockfile::check_proved(&res, &root)?;
+        }
+        lock.save(&root)?;
+        res
     } else {
         ensure_workspace_inner(&root, &m, no_gen, regen, !json && !brief)?
     };
@@ -1194,12 +1270,35 @@ fn cmd_verify(
     // Static audit.
     let audit = verify::audit_project(&root)?;
 
-    // Bazel build + test in a single pass with live progress streaming.
+    // Build + prove + test (native zero-Bazel engine on Linux x86-64, or Bazel fallback).
     let mut build_ok = true;
     let mut test_ok = true;
     let mut tests_passed = 0u32;
     let mut failures = Vec::new();
-    if !skip_bazel {
+    if !skip_bazel && use_native {
+        let rattle_dir = toolchain::active_toolchain_dir().context("no active toolchain")?;
+        let res = native::run_native(&root, &m, &resolution, &rattle_dir, true, !json && !brief)?;
+        tests_passed = res.tests_passed;
+        if !res.ok {
+            build_ok = res.tests_failed > 0;
+            test_ok = false;
+            if brief && !json {
+                let diag = verify::extract_brief_diagnostics(&res.output);
+                if !diag.is_empty() {
+                    eprintln!("{}", diag);
+                } else {
+                    eprint!("{}", res.output);
+                }
+            } else if !json {
+                eprint!("{}", res.output);
+            }
+            if !build_ok {
+                failures.push("rattle build/proof check failed".to_string());
+            } else {
+                failures.push(format!("{} test(s) failed", res.tests_failed));
+            }
+        }
+    } else if !skip_bazel {
         let bazel_bin = bazel::find_bazel()?;
         let bazel_str = bazel_bin.to_string_lossy().to_string();
         let extra_env = bazel::bazel_extra_env();
