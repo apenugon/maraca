@@ -178,6 +178,75 @@ pub fn install(
         .clone();
 
     let dir = crate::registry::toolchain_dir(&rel.version, &rel.target);
+
+    // Handle source-built community toolchains such as macOS Apple Silicon (jiayaoqijia/rattle-arm).
+    if rel.build_mode == "source" || rel.target == "aarch64-darwin" {
+        let repo = if !rel.source_repo.is_empty() {
+            rel.source_repo.clone()
+        } else if !rel.external_url.is_empty() {
+            rel.external_url.clone()
+        } else {
+            "https://github.com/jiayaoqijia/rattle-arm".to_string()
+        };
+        eprintln!("Installing Rattle {} ({}) from {}", rel.version, rel.target, repo);
+        if !rel.credit.is_empty() {
+            eprintln!("  Credit: {}", rel.credit);
+        }
+        if !rel.caveat.is_empty() {
+            eprintln!("  Note:   {}", rel.caveat);
+        }
+        let native_bin = dir.join("rattle/build/native/rattle");
+        let already = native_bin.is_file();
+        if !dir.join(".git").exists() {
+            if let Some(parent) = dir.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let status = std::process::Command::new("git")
+                .args(["clone", "--depth", "1", &repo, &dir.to_string_lossy()])
+                .status()
+                .context("spawning git clone for rattle-arm")?;
+            if !status.success() {
+                bail!("git clone {} failed", repo);
+            }
+        }
+        if !already {
+            let build_sh = dir.join("rattle/macos/build.sh");
+            if !build_sh.is_file() {
+                bail!("expected {} in cloned rattle-arm repo", build_sh.display());
+            }
+            let bash_bin = if Path::new("/opt/homebrew/bin/bash").is_file() {
+                "/opt/homebrew/bin/bash"
+            } else {
+                "bash"
+            };
+            eprintln!("Running {} (first build may take several hours and is resumable)...", build_sh.display());
+            let status = std::process::Command::new(bash_bin)
+                .arg(&build_sh)
+                .current_dir(&dir)
+                .status()
+                .context("running rattle-arm macos/build.sh")?;
+            if !status.success() {
+                bail!("rattle-arm build.sh failed — you can re-run `maraca toolchain install` to resume");
+            }
+        } else {
+            eprintln!("toolchain {}:{} already built at {}", rel.version, rel.target, dir.display());
+        }
+        let rattle_sha = if native_bin.is_file() {
+            crate::archive::hash_file(&native_bin).unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let mut config = crate::registry::Config::load();
+        config.set_active(&format!("rattle-{}-{}", rel.version, rel.target))?;
+        return Ok(InstallReport {
+            dir,
+            version: rel.version,
+            target: rel.target,
+            rattle_sha256: rattle_sha,
+            already_installed: already,
+        });
+    }
+
     let installed_archive_sha = fs::read_to_string(dir.join(".archive_sha256"))
         .ok()
         .map(|s| s.trim().to_string());
@@ -454,6 +523,11 @@ mod tests {
             size_bytes: 1,
             published_at: String::new(),
             download_url: String::new(),
+            external_url: String::new(),
+            build_mode: String::new(),
+            source_repo: String::new(),
+            credit: String::new(),
+            caveat: String::new(),
         };
         let listing = vec![mk("0.1.0", "aarch64-linux"), mk("0.1.0", "x86_64-linux")];
         let r = resolve_release(&listing, "0.1.0", "x86_64-linux").unwrap();

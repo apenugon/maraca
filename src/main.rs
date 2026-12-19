@@ -103,6 +103,68 @@ enum Command {
         /// Dependency name
         name: String,
     },
+    /// Download, verify/build, and install a published binary seed (like `cargo install`)
+    Install {
+        /// Binary seed spec: name or name@version
+        spec: String,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Target bin directory (defaults to $MARACA_INSTALL_DIR or ~/.local/bin)
+        #[arg(long)]
+        bin_dir: Option<PathBuf>,
+        /// Rebuild and overwrite even if the binary is already installed
+        #[arg(long)]
+        force: bool,
+        /// Show full Bazel/Rattle build output
+        #[arg(short, long)]
+        verbose: bool,
+    },
+    /// Measure and optionally publish hardware-tagged function benchmarks to maraca.dev
+    Bench {
+        /// Seed name (defaults to Seed.toml in current directory)
+        #[arg(long)]
+        seed: Option<String>,
+        /// Seed version (defaults to Seed.toml or registry latest)
+        #[arg(long)]
+        version: Option<String>,
+        /// Function name to record (for single-measurement submission)
+        #[arg(long = "fn")]
+        function: Option<String>,
+        /// Measured latency in nanoseconds per call (paired with --fn)
+        #[arg(long)]
+        ns: Option<f64>,
+        /// Workload description (e.g. "64 KiB buffer")
+        #[arg(long)]
+        label: Option<String>,
+        /// Measured throughput in MB/s (optional)
+        #[arg(long)]
+        throughput: Option<f64>,
+        /// Comparison baseline name (e.g. "etherparse 0.16 (Rust)")
+        #[arg(long)]
+        baseline: Option<String>,
+        /// Comparison baseline latency in ns/op (computes speedup_x automatically)
+        #[arg(long)]
+        baseline_ns: Option<f64>,
+        /// Load a JSON array of benchmark entries from a file
+        #[arg(long)]
+        from_json: Option<PathBuf>,
+        /// Optional notes describing benchmark methodology or flags
+        #[arg(long)]
+        notes: Option<String>,
+        /// Publish the hardware-tagged benchmark run to maraca.dev (requires API token)
+        #[arg(long)]
+        publish: bool,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Bearer API token (also reads MARACA_TOKEN or ~/.maraca/config.toml)
+        #[arg(long)]
+        token: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Generate Bazel files (if appropriate) and run `bazel build //...`
     Build {
         /// Do not generate Bazel files
@@ -325,6 +387,40 @@ fn main() -> Result<()> {
         Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
         Command::Add { spec, root: _, path, registry, json } => cmd_add(Some(spec.as_str()), path, &registry, json),
         Command::Remove { name } => cmd_remove(&name),
+        Command::Install { spec, registry, bin_dir, force, verbose } => {
+            cmd_install(&spec, &registry, bin_dir.as_deref(), force, verbose)
+        }
+        Command::Bench {
+            seed,
+            version,
+            function,
+            ns,
+            label,
+            throughput,
+            baseline,
+            baseline_ns,
+            from_json,
+            notes,
+            publish,
+            registry,
+            token,
+            json,
+        } => cmd_bench(
+            seed.as_deref(),
+            version.as_deref(),
+            function.as_deref(),
+            ns,
+            label.as_deref(),
+            throughput,
+            baseline.as_deref(),
+            baseline_ns,
+            from_json.as_deref(),
+            notes.as_deref(),
+            publish,
+            &registry,
+            &token,
+            json,
+        ),
         Command::Build { no_gen, regen, recheck_std } => {
             cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
         }
@@ -710,6 +806,23 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
     ensure_workspace(&root, &m, no_gen, regen)?;
+    if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
+        if let Some(rattle_py) = bazel::rattle_arm_script(&rattle_dir) {
+            let sub = if phase == Phase::Build { "build" } else { "verdict" };
+            let target = format!("//:{}", m.seed.name);
+            let status = ProcCommand::new("python3")
+                .arg(&rattle_py)
+                .arg(sub)
+                .arg(&target)
+                .current_dir(&root)
+                .status()
+                .context("running rattle-arm rattle.py")?;
+            if !status.success() {
+                bail!("rattle.py {} {} failed", sub, target);
+            }
+            return Ok(());
+        }
+    }
     let bazel_bin = bazel::find_bazel()?;
     let extra_env = bazel::bazel_extra_env();
     let mut cmd = ProcCommand::new(&bazel_bin);
@@ -818,6 +931,191 @@ fn ensure_workspace(
     ensure_workspace_inner(root, m, no_gen, regen, true)
 }
 
+fn cmd_install(
+    spec: &str,
+    registry_flag: &Option<String>,
+    bin_dir_flag: Option<&Path>,
+    force: bool,
+    verbose: bool,
+) -> Result<()> {
+    let (name, req_ver) = split_spec(spec);
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&reg_url, config.token.clone());
+
+    let detail = reg
+        .seed_detail(name)
+        .with_context(|| format!("binary seed `{}` not found at {}", name, reg_url))?;
+    let seed_kind = if !detail.kind.is_empty() {
+        detail.kind.as_str()
+    } else {
+        detail
+            .versions
+            .last()
+            .map(|v| v.kind.as_str())
+            .unwrap_or("lib")
+    };
+    if seed_kind != "bin" {
+        bail!(
+            "`{}` is a {} seed (not a binary). To use it in a project, run: `maraca add {}`",
+            name,
+            seed_kind,
+            name
+        );
+    }
+
+    let ver_info = match req_ver {
+        Some(v) => detail
+            .versions
+            .iter()
+            .find(|sv| sv.version == v)
+            .with_context(|| format!("version `{}` of `{}` not found", v, name))?
+            .clone(),
+        None => detail
+            .versions
+            .last()
+            .with_context(|| format!("seed `{}` has no published versions", name))?
+            .clone(),
+    };
+
+    let install_dir = match bin_dir_flag {
+        Some(d) => d.to_path_buf(),
+        None => std::env::var("MARACA_INSTALL_DIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                PathBuf::from(home).join(".local/bin")
+            }),
+    };
+    fs::create_dir_all(&install_dir)
+        .with_context(|| format!("creating {}", install_dir.display()))?;
+
+    println!(
+        "Installing {} v{} from {}...",
+        name, ver_info.version, reg_url
+    );
+    if let Some(ref v) = ver_info.verification {
+        if v.proved {
+            println!(
+                "  Proof status: ✓ Verified (0 holes, compiler sha256:{})",
+                &v.compiler_sha256.chars().take(12).collect::<String>()
+            );
+        } else {
+            println!("  Proof status: ⚠ Compiled without AnTT proofs (`proved = false`)");
+        }
+    } else {
+        println!("  Proof status: ⚠ Unverified");
+    }
+
+    // Download & SHA-256 verify tarball.
+    let (bytes, _hdr_sha) = reg.download_seed(name, &ver_info.version)?;
+    let actual_sha = archive::hash_bytes(&bytes);
+    if !ver_info.sha256.is_empty() && actual_sha != ver_info.sha256 {
+        bail!(
+            "tarball sha256 mismatch for {}@{}: expected {} got {}",
+            name,
+            ver_info.version,
+            ver_info.sha256,
+            actual_sha
+        );
+    }
+
+    let build_root = registry::maraca_home()
+        .join("install-build")
+        .join(format!("{}-{}", name, ver_info.version));
+    let _ = fs::remove_dir_all(&build_root);
+    fs::create_dir_all(&build_root)?;
+    archive::extract_tar_gz(&bytes, &build_root)
+        .with_context(|| format!("extracting {}@{}", name, ver_info.version))?;
+
+    let mut m = Manifest::load(&build_root)
+        .with_context(|| format!("loading Seed.toml for {}@{}", name, ver_info.version))?;
+    // Allow unproved bin seeds when their manifest explicitly declares proved = false.
+    if m.seed.proved == Some(false) {
+        m.toolchain.require_proved = false;
+    }
+
+    let bin_name = if !m.seed.bin_name.trim().is_empty() {
+        m.seed.bin_name.trim().to_string()
+    } else {
+        m.seed.name.clone()
+    };
+    let dest_path = install_dir.join(&bin_name);
+    if dest_path.exists() && !force {
+        println!(
+            "  Replacing existing binary at {} (pass --force to silence)",
+            dest_path.display()
+        );
+    }
+
+    ensure_workspace_inner(&build_root, &m, false, true, verbose)?;
+
+    let target = format!("//:{}", m.seed.name);
+    let built_bin = if let Some(rattle_dir) = toolchain::active_toolchain_dir()
+        .and_then(|d| bazel::rattle_arm_script(&d).map(|s| (d, s)))
+    {
+        let (_dir, rattle_py) = rattle_dir;
+        println!("  Building native macOS arm64 binary via rattle-arm...");
+        let sub = if m.seed.proved == Some(false) { "build" } else { "verdict" };
+        let status = ProcCommand::new("python3")
+            .arg(&rattle_py)
+            .arg(sub)
+            .arg(&target)
+            .current_dir(&build_root)
+            .status()
+            .context("running rattle-arm rattle.py")?;
+        if !status.success() {
+            bail!("rattle.py {} {} failed", sub, target);
+        }
+        build_root.join(&m.seed.name)
+    } else {
+        println!("  Building verified Rattle binary...");
+        let bazel_bin = bazel::find_bazel()?;
+        let extra_env = bazel::bazel_extra_env();
+        let bazel_str = bazel_bin.to_string_lossy().to_string();
+        let (ok, build_out) = verify::run_stream_capture_env(
+            &build_root,
+            &bazel_str,
+            &["build", &target],
+            &extra_env,
+            verbose,
+        )?;
+        if !ok {
+            if !verbose {
+                eprint!("{}", build_out);
+            }
+            bail!("bazel build {} failed", target);
+        }
+        build_root.join("bazel-bin").join(&m.seed.name)
+    };
+
+    if !built_bin.is_file() {
+        bail!(
+            "build succeeded but expected executable not found at {}",
+            built_bin.display()
+        );
+    }
+
+    let tmp_dest = install_dir.join(format!(".{}.tmp", bin_name));
+    fs::copy(&built_bin, &tmp_dest)
+        .with_context(|| format!("copying {} to {}", built_bin.display(), tmp_dest.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&tmp_dest, fs::Permissions::from_mode(0o755))?;
+    }
+    fs::rename(&tmp_dest, &dest_path)
+        .with_context(|| format!("installing binary to {}", dest_path.display()))?;
+
+    println!("Installed `{}` to {}", bin_name, dest_path.display());
+    if bin_name != name {
+        println!("  (from binary seed `{}`, executable name `{}`)", name, bin_name);
+    }
+    Ok(())
+}
+
 fn ensure_workspace_inner(
     root: &Path,
     m: &Manifest,
@@ -850,6 +1148,10 @@ fn ensure_workspace_inner(
                 kind: m.seed.kind.as_str(),
                 rattle_dir: &rattle_dir,
                 deps,
+                const_eval: m.seed.const_eval,
+                o3: m.seed.o3,
+                no_std: m.seed.no_std,
+                proved: m.seed.proved.unwrap_or(true),
             };
             let written = bazel::generate(&ctx)?;
             if verbose {
@@ -1185,6 +1487,253 @@ fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool) -> Result
     Ok(())
 }
 
+fn detect_hardware() -> (String, String, u32, String) {
+    let arch = std::env::consts::ARCH.to_string();
+    let os = std::env::consts::OS.to_string();
+    let cores = std::thread::available_parallelism()
+        .map(|n| n.get() as u32)
+        .unwrap_or(1);
+    let cpu = if cfg!(target_os = "linux") {
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|txt| {
+                txt.lines()
+                    .find(|l| l.starts_with("model name"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("{} CPU", arch))
+    } else if cfg!(target_os = "macos") {
+        ProcCommand::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| format!("Apple Silicon ({})", arch))
+    } else {
+        format!("{} CPU", arch)
+    };
+    (cpu, arch, cores, os)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_bench(
+    seed_flag: Option<&str>,
+    version_flag: Option<&str>,
+    function_flag: Option<&str>,
+    ns_flag: Option<f64>,
+    label_flag: Option<&str>,
+    throughput_flag: Option<f64>,
+    baseline_flag: Option<&str>,
+    baseline_ns_flag: Option<f64>,
+    from_json_flag: Option<&Path>,
+    notes_flag: Option<&str>,
+    publish: bool,
+    registry_flag: &Option<String>,
+    token_flag: &Option<String>,
+    json: bool,
+) -> Result<()> {
+    let local_manifest = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .and_then(|d| Manifest::load(&d).ok().map(|m| (d, m)));
+
+    let seed_name = match seed_flag {
+        Some(s) => s.to_string(),
+        None => local_manifest
+            .as_ref()
+            .map(|(_, m)| m.seed.name.clone())
+            .context("pass `--seed <name>` or run inside a seed directory with Seed.toml")?,
+    };
+    let seed_version = match version_flag {
+        Some(v) => v.to_string(),
+        None => local_manifest
+            .as_ref()
+            .filter(|(_, m)| m.seed.name == seed_name)
+            .map(|(_, m)| m.seed.version.clone())
+            .unwrap_or_default(),
+    };
+
+    let mut entries: Vec<registry::BenchmarkEntry> = Vec::new();
+    if let Some(path) = from_json_flag {
+        let raw = fs::read_to_string(path)
+            .with_context(|| format!("reading benchmark JSON {}", path.display()))?;
+        entries = serde_json::from_str(&raw)
+            .with_context(|| format!("parsing benchmark entries array from {}", path.display()))?;
+    } else if let (Some(fn_name), Some(ns_val)) = (function_flag, ns_flag) {
+        let speedup_x = baseline_ns_flag.map(|b| (b / ns_val * 100.0).round() / 100.0);
+        entries.push(registry::BenchmarkEntry {
+            function: fn_name.to_string(),
+            label: label_flag.unwrap_or("").to_string(),
+            ns_per_op: ns_val,
+            throughput_mb_s: throughput_flag,
+            baseline_name: baseline_flag.unwrap_or("").to_string(),
+            baseline_ns_per_op: baseline_ns_flag,
+            speedup_x,
+        });
+    } else if let Some((root, m)) = &local_manifest {
+        let bench_rt = root.join("benches/bench.rt");
+        if !bench_rt.is_file() {
+            bail!(
+                "no benches/bench.rt found in {}. Either create benches/bench.rt emitting `BENCH <fn> <ns_per_op> [mb_s]`, or pass `--fn <name> --ns <ns>` / `--from-json <file>`.",
+                root.display()
+            );
+        }
+        // Stage a temporary O3 binary workspace depending on the local seed and run benches/bench.rt.
+        let tmp = registry::maraca_home()
+            .join("bench-build")
+            .join(&m.seed.name);
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("src"))?;
+        fs::copy(&bench_rt, tmp.join("src/main.rt"))?;
+        let mut bm = Manifest::new(&format!("{}_bench", m.seed.name), SeedKind::Bin);
+        bm.seed.o3 = true;
+        bm.seed.proved = Some(false);
+        bm.toolchain.require_proved = false;
+        bm.add_dependency(
+            &m.seed.name,
+            Dependency::Table(manifest::DepTable {
+                version: None,
+                registry: None,
+                path: Some(root.display().to_string()),
+            }),
+        );
+        bm.save(&tmp)?;
+        ensure_workspace_inner(&tmp, &bm, false, true, false)?;
+        let bazel_bin = bazel::find_bazel()?;
+        let extra_env = bazel::bazel_extra_env();
+        let target = format!("//:{}", bm.seed.name);
+        let (ok, out) = verify::run_stream_capture_env(
+            &tmp,
+            &bazel_bin.to_string_lossy(),
+            &["build", &target],
+            &extra_env,
+            false,
+        )?;
+        if !ok {
+            eprint!("{}", out);
+            bail!("building benchmark harness failed");
+        }
+        let bin = tmp.join("bazel-bin").join(&bm.seed.name);
+        let run_out = ProcCommand::new(&bin)
+            .output()
+            .with_context(|| format!("running {}", bin.display()))?;
+        if !run_out.status.success() {
+            bail!(
+                "benchmark harness failed: {}",
+                String::from_utf8_lossy(&run_out.stderr)
+            );
+        }
+        for line in String::from_utf8_lossy(&run_out.stdout).lines() {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            if parts.len() >= 3 && parts[0] == "BENCH" {
+                if let Ok(ns_val) = parts[2].parse::<f64>() {
+                    let mb = parts.get(3).and_then(|s| s.parse::<f64>().ok());
+                    let base_name = parts.get(4).copied().unwrap_or("").to_string();
+                    let base_ns = parts.get(5).and_then(|s| s.parse::<f64>().ok());
+                    let speedup = base_ns.map(|b| (b / ns_val * 100.0).round() / 100.0);
+                    entries.push(registry::BenchmarkEntry {
+                        function: parts[1].to_string(),
+                        label: String::new(),
+                        ns_per_op: ns_val,
+                        throughput_mb_s: mb,
+                        baseline_name: base_name,
+                        baseline_ns_per_op: base_ns,
+                        speedup_x: speedup,
+                    });
+                }
+            }
+        }
+    } else {
+        bail!("pass `--fn <name> --ns <ns>`, `--from-json <file>`, or run in a seed directory containing `benches/bench.rt`");
+    }
+
+    if entries.is_empty() {
+        bail!("no benchmark entries collected");
+    }
+
+    let (hardware_cpu, hardware_arch, hardware_cores, hardware_os) = detect_hardware();
+    let compiler_sha256 = toolchain::active_toolchain_dir()
+        .and_then(|d| {
+            let p1 = d.join("build/rattle");
+            let p2 = d.join("rattle/build/native/rattle");
+            if p1.is_file() {
+                archive::hash_file(&p1).ok()
+            } else if p2.is_file() {
+                archive::hash_file(&p2).ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
+
+    let payload = registry::SubmitBenchmarkRequest {
+        seed_version: seed_version.clone(),
+        hardware_cpu: hardware_cpu.clone(),
+        hardware_arch: hardware_arch.clone(),
+        hardware_cores,
+        hardware_os: hardware_os.clone(),
+        compiler_sha256: compiler_sha256.clone(),
+        notes: notes_flag.unwrap_or("").to_string(),
+        entries: entries.clone(),
+    };
+
+    if !json {
+        println!(
+            "Benchmark: {} {} ({} · {} · {} cores · {})",
+            seed_name,
+            if seed_version.is_empty() { "latest" } else { &seed_version },
+            hardware_cpu,
+            hardware_arch,
+            hardware_cores,
+            hardware_os
+        );
+        for e in &entries {
+            let sp = match (e.speedup_x, e.baseline_name.is_empty()) {
+                (Some(x), false) => format!("  ({:.2}x vs {})", x, e.baseline_name),
+                (Some(x), true) => format!("  ({:.2}x)", x),
+                _ => String::new(),
+            };
+            let tp = e
+                .throughput_mb_s
+                .map(|m| format!("  [{:.1} MB/s]", m))
+                .unwrap_or_default();
+            println!("  {:28} {:12.2} ns/op{}{}", e.function, e.ns_per_op, tp, sp);
+        }
+    }
+
+    if publish {
+        let config = registry::Config::load();
+        let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+        let token = registry::resolve_token(token_flag.as_deref(), Some(&config));
+        if token.is_none() {
+            bail!(
+                "publishing benchmarks requires an API token. Run `maraca login` (get a token at {}/#/tokens) or pass `--token` / `MARACA_TOKEN`.",
+                url
+            );
+        }
+        let reg = registry::Registry::new(&url, token);
+        let resp = reg.submit_benchmark(&seed_name, &payload)?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&resp)?);
+        } else {
+            println!(
+                "\nPublished {} benchmark entry(s) for `{}` -> {}/#/seeds/{}",
+                entries.len(),
+                seed_name,
+                url,
+                seed_name
+            );
+        }
+    } else if json {
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    } else {
+        println!("\n(dry run — pass `--publish` with an API token to submit to maraca.dev)");
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // publish (seed)
 // ---------------------------------------------------------------------------
@@ -1208,12 +1757,6 @@ fn cmd_publish(
             .context("no Seed.toml found in this directory or any parent")?,
     };
     let m = Manifest::load(&root)?;
-    // Publish guardrails: only library seeds (`lib`) and AnTT proof roots (`root`) are publishable.
-    if m.seed.kind == SeedKind::Bin {
-        bail!(
-            "binary seeds (`kind = \"bin\"`) cannot be published yet — only library seeds (`kind = \"lib\"`, created with `maraca new <name> --lib`) and AnTT roots (`--root`) are publishable."
-        );
-    }
     let desc = m.seed.description.trim();
     let default_placeholder = format!("A verified Rattle {} seed: {}", m.seed.kind.as_str(), m.seed.name);
     if desc.len() < 10 || desc.eq_ignore_ascii_case(&default_placeholder) {

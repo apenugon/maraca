@@ -132,6 +132,8 @@ pub struct Verification {
 pub struct SeedDetail {
     pub name: String,
     #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
     pub description: String,
     #[serde(default)]
     pub license: String,
@@ -206,6 +208,44 @@ pub struct ToolchainRelease {
     pub published_at: String,
     #[serde(default)]
     pub download_url: String,
+    #[serde(default)]
+    pub external_url: String,
+    #[serde(default)]
+    pub build_mode: String,
+    #[serde(default)]
+    pub source_repo: String,
+    #[serde(default)]
+    pub credit: String,
+    #[serde(default)]
+    pub caveat: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BenchmarkEntry {
+    pub function: String,
+    #[serde(default)]
+    pub label: String,
+    pub ns_per_op: f64,
+    #[serde(default)]
+    pub throughput_mb_s: Option<f64>,
+    #[serde(default)]
+    pub baseline_name: String,
+    #[serde(default)]
+    pub baseline_ns_per_op: Option<f64>,
+    #[serde(default)]
+    pub speedup_x: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SubmitBenchmarkRequest {
+    pub seed_version: String,
+    pub hardware_cpu: String,
+    pub hardware_arch: String,
+    pub hardware_cores: u32,
+    pub hardware_os: String,
+    pub compiler_sha256: String,
+    pub notes: String,
+    pub entries: Vec<BenchmarkEntry>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -415,6 +455,27 @@ impl Registry {
                 )
             })?;
         Ok(())
+    }
+
+    pub fn submit_benchmark(
+        &self,
+        seed_name: &str,
+        req: &SubmitBenchmarkRequest,
+    ) -> Result<serde_json::Value> {
+        let path = format!("/api/v1/seeds/{}/benchmarks", urlencode(seed_name));
+        let body = serde_json::to_string(req)?;
+        let resp = self
+            .request("POST", &path)
+            .set("Content-Type", "application/json")
+            .send_string(&body);
+        match resp {
+            Ok(r) => Ok(r.into_json()?),
+            Err(ureq::Error::Status(code, r)) => {
+                let text = r.into_string().unwrap_or_default();
+                bail!("POST {}{} failed (HTTP {}): {}", self.base, path, code, text);
+            }
+            Err(e) => Err(e).with_context(|| format!("POST {}{}", self.base, path)),
+        }
     }
 
     /// Download a toolchain bundle with live stderr progress, verifying the

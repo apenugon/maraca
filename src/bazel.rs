@@ -26,13 +26,35 @@ pub struct GenContext<'a> {
     pub name: &'a str,
     /// Seed version.
     pub version: &'a str,
-    /// `lib` or `bin`.
+    /// `lib`, `bin`, or `root`.
     pub kind: &'a str,
     /// Active Rattle toolchain directory (absolute).
     pub rattle_dir: &'a Path,
     /// `(dep_name, local_path_absolute)` for every *transitive* seed
     /// dependency except `rattle` itself.
     pub deps: Vec<(&'a str, PathBuf)>,
+    /// Enable `const_eval = True` in generated Bazel rule.
+    pub const_eval: bool,
+    /// Enable `o3 = True` in generated `rattle_binary` rule.
+    pub o3: bool,
+    /// Omit `@rattle//library/std` from default deps.
+    pub no_std: bool,
+    /// Whether proofs are required (false only for `bin` opting into `proved = false`).
+    pub proved: bool,
+}
+
+/// If `rattle_dir` is a `jiayaoqijia/rattle-arm` macOS Apple Silicon checkout,
+/// return the path to `rattle/macos/rattle.py`.
+pub fn rattle_arm_script(rattle_dir: &Path) -> Option<PathBuf> {
+    let p = rattle_dir.join("rattle/macos/rattle.py");
+    if p.is_file() {
+        return Some(p);
+    }
+    let p2 = rattle_dir.join("macos/rattle.py");
+    if p2.is_file() {
+        return Some(p2);
+    }
+    None
 }
 
 /// Whether a `MODULE.bazel` at `root` may be (re)generated.
@@ -116,8 +138,20 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         ));
     }
     out.push_str("package(default_visibility = [\"//visibility:public\"])\n\n");
-    out.push_str(&format!("{}(\n    name = \"{}\",\n    deps = [\n", rule, ctx.name));
-    out.push_str("        \"@rattle//library/std\",\n");
+    out.push_str(&format!("{}(\n    name = \"{}\",\n", rule, ctx.name));
+    if ctx.const_eval {
+        out.push_str("    const_eval = True,\n");
+    }
+    if ctx.kind == "bin" && ctx.o3 {
+        out.push_str("    o3 = True,\n");
+    }
+    if ctx.kind == "bin" && !ctx.proved {
+        out.push_str("    proved = False,\n");
+    }
+    out.push_str("    deps = [\n");
+    if !ctx.no_std {
+        out.push_str("        \"@rattle//library/std\",\n");
+    }
     for (dep, _) in &ctx.deps {
         out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep));
     }
@@ -515,31 +549,52 @@ pub fn render_bazelversion() -> String {
     format!("{}\n", BAZEL_VERSION)
 }
 
-/// Ensure a dependency seed directory has a minimal `MODULE.bazel` so Bazel's
-/// `local_path_override` can load it as a Bzlmod module.
+/// Ensure a dependency seed directory has a minimal `MODULE.bazel` (and
+/// `BUILD.bazel` if missing) so Bazel's `local_path_override` can load it as a Bzlmod module.
 pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
     let mod_path = dep_dir.join("MODULE.bazel");
-    if mod_path.exists() {
-        return Ok(());
-    }
-    let (version, deps) = match crate::manifest::Manifest::load(dep_dir) {
-        Ok(m) => {
+    let loaded = crate::manifest::Manifest::load(dep_dir).ok();
+    let (version, deps) = match &loaded {
+        Some(m) => {
             let names: Vec<String> = m.dependencies.keys().cloned().collect();
-            (m.seed.version, names)
+            (m.seed.version.clone(), names)
         }
-        Err(_) => ("0.1.0".to_string(), Vec::new()),
+        None => ("0.1.0".to_string(), Vec::new()),
     };
-    let mut out = String::new();
-    out.push_str(GENERATION_MARKER);
-    out.push('\n');
-    out.push_str(&format!(
-        "module(\n    name = \"{}\",\n    version = \"{}\",\n)\n\nbazel_dep(name = \"rattle\")\n",
-        dep_name, version
-    ));
-    for d in deps {
-        out.push_str(&format!("bazel_dep(name = \"{}\")\n", d));
+    if !mod_path.exists() {
+        let mut out = String::new();
+        out.push_str(GENERATION_MARKER);
+        out.push('\n');
+        out.push_str(&format!(
+            "module(\n    name = \"{}\",\n    version = \"{}\",\n)\n\nbazel_dep(name = \"rattle\")\n",
+            dep_name, version
+        ));
+        for d in &deps {
+            out.push_str(&format!("bazel_dep(name = \"{}\")\n", d));
+        }
+        fs::write(&mod_path, out).with_context(|| format!("writing {}", mod_path.display()))?;
     }
-    fs::write(&mod_path, out).with_context(|| format!("writing {}", mod_path.display()))?;
+    let build_path = dep_dir.join("BUILD.bazel");
+    if !build_path.exists() {
+        if let Some(m) = &loaded {
+            let dep_refs: Vec<(&str, PathBuf)> =
+                deps.iter().map(|d| (d.as_str(), PathBuf::from("."))).collect();
+            let ctx = GenContext {
+                root: dep_dir,
+                name: dep_name,
+                version: &version,
+                kind: m.seed.kind.as_str(),
+                rattle_dir: Path::new("."),
+                deps: dep_refs,
+                const_eval: m.seed.const_eval,
+                o3: m.seed.o3,
+                no_std: m.seed.no_std,
+                proved: m.seed.proved.unwrap_or(true),
+            };
+            fs::write(&build_path, render_build_bazel(&ctx))
+                .with_context(|| format!("writing {}", build_path.display()))?;
+        }
+    }
     Ok(())
 }
 
@@ -575,6 +630,7 @@ pub fn write_publish_build_bazel(
     kind: &str,
     dep_names: &[String],
 ) -> Result<PathBuf> {
+    let loaded = crate::manifest::Manifest::load(root).ok();
     let ctx = GenContext {
         root,
         name,
@@ -582,6 +638,10 @@ pub fn write_publish_build_bazel(
         kind,
         rattle_dir: Path::new("."),
         deps: dep_names.iter().map(|d| (d.as_str(), PathBuf::from("."))).collect(),
+        const_eval: loaded.as_ref().map(|m| m.seed.const_eval).unwrap_or(false),
+        o3: loaded.as_ref().map(|m| m.seed.o3).unwrap_or(false),
+        no_std: loaded.as_ref().map(|m| m.seed.no_std).unwrap_or(false),
+        proved: loaded.as_ref().and_then(|m| m.seed.proved).unwrap_or(true),
     };
     let path = root.join("BUILD.bazel");
     fs::write(&path, render_build_bazel(&ctx))
@@ -607,6 +667,10 @@ mod tests {
             deps: vec![
                 ("fin_money", PathBuf::from("/home/u/.maraca/cache/seeds/fin_money-0.1.0")),
             ],
+            const_eval: false,
+            o3: false,
+            no_std: false,
+            proved: true,
         }
     }
 

@@ -104,6 +104,25 @@ pub struct SeedMeta {
     pub repository: String,
     #[serde(default)]
     pub keywords: Vec<String>,
+    /// Optional installed binary name for `kind = "bin"` (defaults to `name`).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub bin_name: String,
+    /// Enable `const_eval = True` in generated Bazel rule (for cross-crate `const fn`).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub const_eval: bool,
+    /// Enable `o3 = True` in generated `rattle_binary` rule.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub o3: bool,
+    /// Omit `@rattle//library/std` from default deps (for `no_std` crates).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub no_std: bool,
+    /// For `kind = "bin"`, explicitly opt out of AnTT proofs (`proved = false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proved: Option<bool>,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// `[toolchain]` table of `Seed.toml`.
@@ -126,6 +145,11 @@ impl Default for SeedMeta {
             license: String::new(),
             repository: String::new(),
             keywords: Vec::new(),
+            bin_name: String::new(),
+            const_eval: false,
+            o3: false,
+            no_std: false,
+            proved: None,
         }
     }
 }
@@ -254,6 +278,11 @@ impl Manifest {
                 license: "Apache-2.0".to_string(),
                 repository: String::new(),
                 keywords: Vec::new(),
+                bin_name: String::new(),
+                const_eval: false,
+                o3: false,
+                no_std: false,
+                proved: None,
             },
             toolchain: ToolchainReq {
                 rattle: "0.1.0".to_string(),
