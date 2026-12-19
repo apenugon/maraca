@@ -94,6 +94,9 @@ enum Command {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Remove a dependency from Seed.toml
     Remove {
@@ -148,6 +151,9 @@ enum Command {
         /// Emit the certificate as JSON
         #[arg(long)]
         json: bool,
+        /// Compact error output: strips verbose AnTT proof-state dumps to file:line, goals, and hints
+        #[arg(long)]
+        brief: bool,
         /// Skip `bazel build` / `bazel test` (static audit only)
         #[arg(long)]
         skip_bazel: bool,
@@ -171,6 +177,9 @@ enum Command {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Show registry details for a seed
     Info {
@@ -179,13 +188,27 @@ enum Command {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show a seed's public API signatures, requires/ensures contracts, and specs/*.antt
+    Inspect {
+        /// Seed name
+        name: String,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Verify and publish the seed to the registry
     Publish {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
-        /// Bearer token
+        /// Bearer token (also reads MARACA_TOKEN env var)
         #[arg(long)]
         token: Option<String>,
         /// Project directory (defaults to cwd)
@@ -197,6 +220,9 @@ enum Command {
         /// Path to the active Rattle toolchain (for the compiler sha)
         #[arg(long)]
         rattle_dir: Option<PathBuf>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Delete/yank a seed (or a specific version) you own from the registry
     Yank {
@@ -297,7 +323,7 @@ fn main() -> Result<()> {
     match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
         Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
-        Command::Add { spec, root: _, path, registry } => cmd_add(Some(spec.as_str()), path, &registry),
+        Command::Add { spec, root: _, path, registry, json } => cmd_add(Some(spec.as_str()), path, &registry, json),
         Command::Remove { name } => cmd_remove(&name),
         Command::Build { no_gen, regen, recheck_std } => {
             cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
@@ -308,15 +334,16 @@ fn main() -> Result<()> {
         Command::Run { no_gen, regen, recheck_std, verbose, args } => {
             cmd_run(no_gen, regen, recheck_std, verbose, &args)
         }
-        Command::Verify { json, skip_bazel, no_gen, regen, recheck_std } => {
-            cmd_verify(json, skip_bazel, no_gen, regen, recheck_std)
+        Command::Verify { json, brief, skip_bazel, no_gen, regen, recheck_std } => {
+            cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std)
         }
-        Command::Search { query, verified_only, registry } => {
-            cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry)
+        Command::Search { query, verified_only, registry, json } => {
+            cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
-        Command::Info { name, registry } => cmd_info(&name, &registry),
-        Command::Publish { registry, token, dir, skip_verify, rattle_dir } => {
-            cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref())
+        Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
+        Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
+        Command::Publish { registry, token, dir, skip_verify, rattle_dir, json } => {
+            cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref(), json)
         }
         Command::Yank { name, version, registry, token } => {
             cmd_yank(&name, version.as_deref(), &registry, &token)
@@ -544,7 +571,7 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> 
 // add / remove
 // ---------------------------------------------------------------------------
 
-fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<String>) -> Result<()> {
+fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<String>, json: bool) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let mut m = Manifest::load(&root)?;
@@ -611,12 +638,29 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
     let mut lock = lockfile::LockStore::load(&root)?;
     let resolution = lock.resolve_all(&root, &mut m)?;
     lock.save(&root)?;
-    println!("added {} v{} to Seed.toml and Seed.lock", name, ver);
-    if let Some((_, cached_path)) = resolution.dep_paths().into_iter().find(|(n, _)| n == &name) {
-        println!("  source: {}", cached_path.display());
+    let cached_path = resolution
+        .dep_paths()
+        .into_iter()
+        .find(|(n, _)| n == &name)
+        .map(|(_, p)| p);
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "added": name,
+                "version": ver,
+                "source": cached_path.as_ref().map(|p| p.display().to_string()),
+                "import": format!("use {}::...;", name),
+            }))?
+        );
+    } else {
+        println!("added {} v{} to Seed.toml and Seed.lock", name, ver);
+        if let Some(p) = &cached_path {
+            println!("  source: {}", p.display());
+        }
+        println!("  import: `use {}::...;` in src/main.rt or src/lib.rt", name);
+        println!("  next:   `maraca shake` (wires Bazel deps + verifies proofs/tests)");
     }
-    println!("  import: `use {}::...;` in src/main.rt or src/lib.rt", name);
-    println!("  next:   `maraca shake` (wires Bazel deps + verifies proofs/tests)",);
     Ok(())
 }
 
@@ -829,6 +873,7 @@ fn ensure_workspace_inner(
 
 fn cmd_verify(
     json: bool,
+    brief: bool,
     skip_bazel: bool,
     no_gen: bool,
     regen: bool,
@@ -841,7 +886,7 @@ fn cmd_verify(
     let resolution = if skip_bazel && no_gen {
         lockfile::LockStore::load(&root)?.resolve_all(&root, &mut m)?
     } else {
-        ensure_workspace(&root, &m, no_gen, regen)?
+        ensure_workspace_inner(&root, &m, no_gen, regen, !json && !brief)?
     };
 
     // Static audit.
@@ -856,7 +901,7 @@ fn cmd_verify(
         let bazel_bin = bazel::find_bazel()?;
         let bazel_str = bazel_bin.to_string_lossy().to_string();
         let extra_env = bazel::bazel_extra_env();
-        if !json {
+        if !json && !brief {
             if let Ok(home) = std::env::var("HOME") {
                 let cache = PathBuf::from(home).join(".cache/maraca-bazel");
                 if !cache.exists() {
@@ -878,7 +923,7 @@ fn cmd_verify(
             &bazel_str,
             &bazel_args,
             &extra_env,
-            !json,
+            !json && !brief,
         )?;
         tests_passed = verify::count_passed_tests(&out);
         if !ok {
@@ -889,7 +934,12 @@ fn cmd_verify(
                 || out.contains("NixOS cannot run dynamically linked executables");
             build_ok = !build_failed;
             test_ok = false;
-            if !json {
+            if brief && !json {
+                let diag = verify::extract_brief_diagnostics(&out);
+                if !diag.is_empty() {
+                    eprintln!("{diag}");
+                }
+            } else if !json {
                 if out.contains("stub-ld")
                     || out.contains("NixOS cannot run dynamically linked executables")
                 {
@@ -902,6 +952,12 @@ fn cmd_verify(
                 failures.push("bazel build //... failed".to_string());
             }
             failures.push("bazel test //... failed".to_string());
+            if json && brief {
+                let diag = verify::extract_brief_diagnostics(&out);
+                if !diag.is_empty() {
+                    failures.push(diag);
+                }
+            }
         }
     }
 
@@ -964,11 +1020,15 @@ fn cmd_verify(
 // search / info
 // ---------------------------------------------------------------------------
 
-fn cmd_search(query: &str, verified_only: bool, registry_flag: &Option<String>) -> Result<()> {
+fn cmd_search(query: &str, verified_only: bool, registry_flag: &Option<String>, json: bool) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    let reg = registry::Registry::new(&url, config.token);
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
     let resp = reg.search(query, verified_only)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+        return Ok(());
+    }
     if resp.seeds.is_empty() {
         println!("no seeds found{}", if query.is_empty() { "" } else { " for this query" });
         return Ok(());
@@ -997,11 +1057,15 @@ fn truncate(s: &str, n: usize) -> String {
     }
 }
 
-fn cmd_info(name: &str, registry_flag: &Option<String>) -> Result<()> {
+fn cmd_info(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    let reg = registry::Registry::new(&url, config.token);
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
     let d = reg.seed_detail(name)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&d)?);
+        return Ok(());
+    }
     println!("{}", d.name);
     println!("  latest:   {}", d.latest_version);
     println!("  license:  {}", if d.license.is_empty() { "-" } else { &d.license });
@@ -1039,6 +1103,60 @@ fn cmd_info(name: &str, registry_flag: &Option<String>) -> Result<()> {
     Ok(())
 }
 
+fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+    let iface = reg.seed_interface(name)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&iface)?);
+        return Ok(());
+    }
+    let sname = iface["name"].as_str().unwrap_or(name);
+    let ver = iface["version"].as_str().unwrap_or("?");
+    let kind = iface["kind"].as_str().unwrap_or("lib");
+    let desc = iface["description"].as_str().unwrap_or("");
+    let vt = iface["closure_verification"]["verified_together"]
+        .as_bool()
+        .unwrap_or(false);
+    println!("{} v{} ({}){}", sname, ver, kind, if vt { "  [✓ Verified Together]" } else { "" });
+    if !desc.is_empty() {
+        println!("  {}", desc);
+    }
+    if let Some(deps) = iface["dependencies"].as_array() {
+        if !deps.is_empty() {
+            let names: Vec<String> = deps
+                .iter()
+                .filter_map(|d| Some(format!("{} {}", d["name"].as_str()?, d["version_req"].as_str()?)))
+                .collect();
+            println!("  deps: {}", names.join(", "));
+        }
+    }
+    if let Some(exports) = iface["exports"].as_array() {
+        for file_obj in exports {
+            let file = file_obj["file"].as_str().unwrap_or("src/lib.rt");
+            println!("\n--- {} ---", file);
+            if let Some(decls) = file_obj["declarations"].as_array() {
+                for d in decls {
+                    if let Some(s) = d.as_str() {
+                        println!("{}\n", s);
+                    }
+                }
+            }
+        }
+    }
+    if let Some(specs) = iface["specs"].as_array() {
+        for spec_obj in specs {
+            let file = spec_obj["file"].as_str().unwrap_or("specs/Lib.antt");
+            println!("\n--- {} ---", file);
+            if let Some(c) = spec_obj["content"].as_str() {
+                println!("{}", c.trim_end());
+            }
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // publish (seed)
 // ---------------------------------------------------------------------------
@@ -1049,6 +1167,7 @@ fn cmd_publish(
     dir: Option<&Path>,
     skip_verify: bool,
     rattle_dir_flag: Option<&Path>,
+    json: bool,
 ) -> Result<()> {
     let root = match dir {
         Some(d) => {
@@ -1076,13 +1195,15 @@ fn cmd_publish(
     }
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    let token = token_flag.clone().or(config.token);
+    let token = registry::resolve_token(token_flag.as_deref(), Some(&config));
 
     // 1. Verify first (unless skipped).
     let mut verification = if skip_verify {
         default_verification(&m)?
     } else {
-        println!("running verification before publish...\n");
+        if !json {
+            println!("running verification before publish...\n");
+        }
         let root_arg = root.clone();
         let out = ProcCommand::new(std::env::current_exe()?)
             .args(["verify", "--json"])
@@ -1140,7 +1261,9 @@ fn cmd_publish(
         let dep_names: Vec<String> = m.dependencies.keys().cloned().collect();
         let p =
             bazel::write_publish_build_bazel(&root, &m.seed.name, m.seed.kind.as_str(), &dep_names)?;
-        println!("generated {} for publish", p.display());
+        if !json {
+            println!("generated {} for publish", p.display());
+        }
         generated_build = Some(p);
     } else {
         generated_build = None;
@@ -1151,7 +1274,9 @@ fn cmd_publish(
     let sha = archive::hash_bytes(&tarball);
 
     // 3. PUT.
-    println!("uploading & running sandboxed server-side verification on {}...", url);
+    if !json {
+        println!("uploading & running sandboxed server-side verification on {}...", url);
+    }
     let reg = registry::Registry::new(&url, token);
     let req = registry::PublishRequest {
         name: m.seed.name.clone(),
@@ -1180,10 +1305,23 @@ fn cmd_publish(
     if let Some(p) = generated_build {
         let _ = fs::remove_file(p);
     }
-    println!(
-        "published {} v{} ({} bytes, sha256 {})",
-        resp.name, resp.version, tarball.len(), resp.sha256
-    );
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "name": resp.name,
+                "version": resp.version,
+                "bytes": tarball.len(),
+                "sha256": resp.sha256,
+                "registry": url,
+            }))?
+        );
+    } else {
+        println!(
+            "published {} v{} ({} bytes, sha256 {})",
+            resp.name, resp.version, tarball.len(), resp.sha256
+        );
+    }
     Ok(())
 }
 
@@ -1195,7 +1333,7 @@ fn cmd_yank(
 ) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    let token = token_flag.clone().or(config.token);
+    let token = registry::resolve_token(token_flag.as_deref(), Some(&config));
     if token.is_none() {
         bail!(
             "not logged in. Get an API token at {}/#/tokens and run `maraca login`.",
@@ -1424,13 +1562,14 @@ fn cmd_login(registry_flag: &Option<String>, token_flag: &Option<String>) -> Res
 fn cmd_whoami(registry_flag: &Option<String>) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    if config.token.is_none() {
+    let token = registry::resolve_token(None, Some(&config));
+    if token.is_none() {
         bail!(
-            "not logged in. Get an API token at {}/#/tokens and run `maraca login`.",
+            "not logged in. Get an API token at {}/#/tokens and run `maraca login` (or set MARACA_TOKEN).",
             url.trim_end_matches('/')
         );
     }
-    let reg = registry::Registry::new(&url, config.token);
+    let reg = registry::Registry::new(&url, token);
     let profile = reg
         .me()
         .with_context(|| format!("checking credentials against {}", url))?;

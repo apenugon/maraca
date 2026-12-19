@@ -282,6 +282,65 @@ pub fn run_stream_capture_env(
     Ok((status.success(), text))
 }
 
+/// Extract concise, high-signal compiler/prover diagnostics from Bazel + Rattle
+/// output, stripping verbose AnTT proof-state dumps (`given ...`, `ranges ...`,
+/// `target-width ...`) so AI agents and humans see only `file:line`, `error:`,
+/// failed `goal`s, and compiler hints.
+pub fn extract_brief_diagnostics(output: &str) -> String {
+    let lines: Vec<&str> = output.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let l = lines[i];
+        let t = l.trim_start();
+        if t.starts_with("error:") || t.starts_with("error[") {
+            kept.push(l);
+            let mut j = i + 1;
+            while j < lines.len() && j <= i + 5 {
+                let nt = lines[j].trim_start();
+                if nt.starts_with("-->")
+                    || nt.starts_with('|')
+                    || (nt
+                        .chars()
+                        .next()
+                        .map(|c| c.is_ascii_digit())
+                        .unwrap_or(false)
+                        && nt.contains('|'))
+                {
+                    kept.push(lines[j]);
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            i = j;
+            continue;
+        }
+        if t.starts_with("goal ")
+            || t.starts_with("the contract of ")
+            || t.starts_with("to rule that out")
+            || t.starts_with("to let ")
+            || t.starts_with("mark the function")
+            || (t.starts_with("found ") && t.contains("error"))
+            || t.starts_with("note: the value is at")
+            || (t.contains("FAILED") && !t.starts_with("INFO:"))
+            || t.contains("panicked at")
+            || t.contains("assertion failed")
+            || t.contains("stub-ld")
+        {
+            kept.push(l);
+        }
+        i += 1;
+    }
+    if kept.is_empty() {
+        let tail: Vec<&str> = lines.into_iter().rev().take(20).collect();
+        tail.into_iter().rev().collect::<Vec<_>>().join("\n")
+    } else {
+        kept.truncate(80);
+        kept.join("\n")
+    }
+}
+
 /// Render the human-readable certificate.
 pub fn render_certificate(cert: &Certificate) -> String {
     let bar = "=".repeat(62);
@@ -442,6 +501,30 @@ mod tests {
         bad.failures.push("2 axioms admitted".into());
         assert!(!bad.is_valid());
         assert!(render_certificate(&bad).contains("NOT VERIFIED"));
+    }
+
+    #[test]
+    fn brief_diagnostics_strips_antt_state_dumps() {
+        let raw = "INFO: Analyzed 7 targets\n\
+error: `foo` has goals that its tactic doesn't prove\n\
+   --> src/lib.rt:42:1\n\
+    |\n\
+42  | fn foo() {\n\
+    | ^\n\
+    given loop-i : foo-loop-i -> Type\n\
+      target-width : address_space target = 2 ^ 64\n\
+      ranges : { huge_dump : ... }\n\
+    goal overflow_add-x, line 45 : (x + 1) < (2 ^ 32)\n\
+    the contract of the derived `A::eq` lets it panic\n\
+    to rule that out, mark `A` `#[total]`, or start the crate with `#![total(derives)]`\n\
+found 1 error\n";
+        let brief = extract_brief_diagnostics(raw);
+        assert!(brief.contains("error: `foo`"));
+        assert!(brief.contains("src/lib.rt:42:1"));
+        assert!(brief.contains("goal overflow_add-x"));
+        assert!(brief.contains("#![total(derives)]"));
+        assert!(!brief.contains("target-width"));
+        assert!(!brief.contains("huge_dump"));
     }
 
     #[test]

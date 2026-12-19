@@ -28,6 +28,26 @@ pub fn resolve_registry(flag: Option<&str>, config: Option<&Config>) -> String {
     DEFAULT_REGISTRY.to_string()
 }
 
+/// Resolve the auth bearer token: explicit `--token` flag > `MARACA_TOKEN` env > config file.
+pub fn resolve_token(flag: Option<&str>, config: Option<&Config>) -> Option<String> {
+    if let Some(v) = flag {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    if let Ok(v) = std::env::var("MARACA_TOKEN") {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    config
+        .and_then(|c| c.token.as_deref())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 // ---------------------------------------------------------------------------
 // Wire types
 // ---------------------------------------------------------------------------
@@ -264,6 +284,10 @@ impl Registry {
 
     pub fn seed_detail(&self, name: &str) -> Result<SeedDetail> {
         self.get_json(&format!("/api/v1/seeds/{}", urlencode(name)))
+    }
+
+    pub fn seed_interface(&self, name: &str) -> Result<serde_json::Value> {
+        self.get_json(&format!("/api/v1/seeds/{}/interface", urlencode(name)))
     }
 
     /// Download a seed tarball; returns `(bytes, sha256_hex)` with the
