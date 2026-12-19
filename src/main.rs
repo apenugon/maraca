@@ -590,17 +590,18 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, phase: Phase) -> Result<()> {
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
     ensure_workspace(&root, &m, no_gen, regen)?;
-    let status = ProcCommand::new("bazel")
+    let bazel_bin = bazel::find_bazel()?;
+    let status = ProcCommand::new(&bazel_bin)
         .arg("build")
         .arg("//...")
         .current_dir(&root)
         .status()
-        .context("running bazel (is it installed?)")?;
+        .context("running bazel build")?;
     if !status.success() {
         bail!("bazel build failed");
     }
     if phase == Phase::Test {
-        let status = ProcCommand::new("bazel")
+        let status = ProcCommand::new(&bazel_bin)
             .args(["test", "//...", "--test_output=all"])
             .current_dir(&root)
             .status()
@@ -618,7 +619,8 @@ fn cmd_run(no_gen: bool, regen: bool, args: &[String]) -> Result<()> {
     let m = Manifest::load(&root)?;
     ensure_workspace(&root, &m, no_gen, regen)?;
     let target = format!("//:{}", m.seed.name);
-    let mut cmd = ProcCommand::new("bazel");
+    let bazel_bin = bazel::find_bazel()?;
+    let mut cmd = ProcCommand::new(&bazel_bin);
     cmd.arg("run").arg(&target).current_dir(&root);
     cmd.arg("--");
     cmd.args(args);
@@ -696,15 +698,29 @@ fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result
     let mut tests_passed = 0u32;
     let mut failures = Vec::new();
     if !skip_bazel {
-        let (ok, _out) = verify::run_capture(&root, "bazel", &["build", "//..."])?;
+        let bazel_bin = bazel::find_bazel()?;
+        let bazel_str = bazel_bin.to_string_lossy().to_string();
+        let (ok, build_out) = verify::run_capture(&root, &bazel_str, &["build", "//..."])?;
         build_ok = ok;
         if !ok {
+            if !json {
+                let tail: Vec<&str> = build_out.lines().rev().take(30).collect();
+                for line in tail.into_iter().rev() {
+                    eprintln!("  bazel: {}", line);
+                }
+            }
             failures.push("bazel build //... failed".to_string());
         }
-        let (ok, out) = verify::run_capture(&root, "bazel", &["test", "//...", "--test_output=all"])?;
+        let (ok, out) = verify::run_capture(&root, &bazel_str, &["test", "//...", "--test_output=all"])?;
         test_ok = ok;
         tests_passed = verify::count_passed_tests(&out);
         if !ok {
+            if !json && build_ok {
+                let tail: Vec<&str> = out.lines().rev().take(30).collect();
+                for line in tail.into_iter().rev() {
+                    eprintln!("  bazel: {}", line);
+                }
+            }
             failures.push("bazel test //... failed".to_string());
         }
     }

@@ -120,15 +120,54 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     out
 }
 
+/// Locate a `bazel` or `bazelisk` executable in `PATH` or `~/.local/bin` / `~/.maraca/bin`.
+pub fn find_bazel() -> Result<PathBuf> {
+    if let Ok(explicit) = std::env::var("BAZEL") {
+        let p = PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for bin_name in ["bazel", "bazelisk"] {
+        for dir in std::env::split_paths(&path_var) {
+            let cand = dir.join(bin_name);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let h = PathBuf::from(home);
+        for rel in [".local/bin/bazel", ".local/bin/bazelisk", ".maraca/bin/bazel"] {
+            let cand = h.join(rel);
+            if cand.is_file() {
+                return Ok(cand);
+            }
+        }
+    }
+    if Path::new("/etc/NIXOS").exists() {
+        anyhow::bail!(
+            "`bazel` (or `bazelisk`) was not found in PATH or ~/.local/bin.\n\
+             On NixOS, install Bazelisk or Bazel:\n  \
+             nix profile install nixpkgs#bazelisk   (if programs.nix-ld is enabled)\n  \
+             # or run in a shell with Bazel + gcc:\n  \
+             nix-shell -p bazel gcc\n\
+             Or re-run: curl -fsSL https://maraca.dev/install.sh | sh"
+        );
+    }
+    anyhow::bail!(
+        "`bazel` (or `bazelisk`) was not found in PATH or ~/.local/bin.\n\
+         Re-run `curl -fsSL https://maraca.dev/install.sh | sh` (which installs Bazelisk to ~/.local/bin/bazel)\n\
+         or install Bazelisk from https://bazel.build/install/bazelisk"
+    )
+}
+
 /// Render `.bazelrc`.
 pub fn render_bazelrc(rattle_dir: &Path) -> String {
     let mut out = String::new();
     out.push_str(GENERATION_MARKER);
     out.push('\n');
-    out.push_str(&format!(
-        "try-import {}/user.bazelrc\n",
-        display_path(rattle_dir)
-    ));
     let bundled_x86 = rattle_dir.join("x86-model");
     if bundled_x86.exists() {
         out.push_str(&format!(
@@ -136,12 +175,26 @@ pub fn render_bazelrc(rattle_dir: &Path) -> String {
             display_path(&bundled_x86)
         ));
     }
-    out.push_str("build --disk_cache=/tmp/rattle-bazel-cache\n");
+    let cache_dir = std::env::var("MARACA_BAZEL_CACHE").unwrap_or_else(|_| {
+        if let Ok(home) = std::env::var("HOME") {
+            format!("{}/.cache/maraca-bazel", home.trim_end_matches('/'))
+        } else {
+            "/tmp/maraca-bazel-cache".to_string()
+        }
+    });
+    out.push_str(&format!("build --disk_cache={}\n", cache_dir));
+    out.push_str(&format!("test --disk_cache={}\n", cache_dir));
     if Path::new("/run/current-system/sw/bin/bash").exists() {
         out.push_str("build --shell_executable=/run/current-system/sw/bin/bash\n");
+        out.push_str("test --shell_executable=/run/current-system/sw/bin/bash\n");
+        out.push_str("run --shell_executable=/run/current-system/sw/bin/bash\n");
     }
     out.push_str("build --action_env=PATH\n");
     out.push_str("build --host_action_env=PATH\n");
+    out.push_str("test --action_env=PATH\n");
+    out.push_str("test --host_action_env=PATH\n");
+    out.push_str("run --action_env=PATH\n");
+    out.push_str("run --host_action_env=PATH\n");
     out
 }
 
@@ -280,8 +333,7 @@ mod tests {
     #[test]
     fn bazelrc_rendering() {
         let rc = render_bazelrc(Path::new("/opt/rattle"));
-        assert!(rc.contains("try-import /opt/rattle/user.bazelrc"));
-        assert!(rc.contains("build --disk_cache=/tmp/rattle-bazel-cache"));
+        assert!(rc.contains("build --disk_cache="));
         assert!(rc.contains("build --action_env=PATH"));
         assert!(rc.contains("build --host_action_env=PATH"));
     }
