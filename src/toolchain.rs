@@ -13,6 +13,7 @@ use crate::registry::{Registry, ToolchainRelease};
 pub const TOOLCHAIN_FILES: &[&str] = &[
     "build/rattle",
     "build/cargo/release/antt",
+    "build/checked",
     "bazel",
     "library",
     "logic",

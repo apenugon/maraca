@@ -406,6 +406,18 @@ pub fn find_bazel() -> Result<PathBuf> {
     )
 }
 
+/// Whether `rattle_dir/build/checked` contains pre-checked stdlib/logic `.tar`
+/// proof bundles usable with `--define=checked=take`.
+pub fn has_checked_cache(rattle_dir: &Path) -> bool {
+    let dir = rattle_dir.join("build/checked");
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries
+        .flatten()
+        .any(|e| e.path().extension().and_then(|x| x.to_str()) == Some("tar"))
+}
+
 /// Render `.bazelrc`.
 pub fn render_bazelrc(rattle_dir: &Path) -> String {
     let mut out = String::new();
@@ -417,6 +429,11 @@ pub fn render_bazelrc(rattle_dir: &Path) -> String {
             "build --repo_env=X86_MODEL={}\n",
             display_path(&bundled_x86)
         ));
+    }
+    if has_checked_cache(rattle_dir) {
+        out.push_str("build --define=checked=take\n");
+        out.push_str("test --define=checked=take\n");
+        out.push_str("run --define=checked=take\n");
     }
     let cache_dir = std::env::var("MARACA_BAZEL_CACHE").unwrap_or_else(|_| {
         if let Ok(home) = std::env::var("HOME") {

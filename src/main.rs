@@ -108,6 +108,9 @@ enum Command {
         /// Regenerate Bazel files even if a custom MODULE.bazel exists
         #[arg(long)]
         regen: bool,
+        /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
+        #[arg(long)]
+        recheck_std: bool,
     },
     /// Run `bazel test //... --test_output=all`
     Test {
@@ -117,6 +120,9 @@ enum Command {
         /// Regenerate Bazel files even if a custom MODULE.bazel exists
         #[arg(long)]
         regen: bool,
+        /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
+        #[arg(long)]
+        recheck_std: bool,
     },
     /// Run the seed binary via `bazel run //:<name>`
     Run {
@@ -126,6 +132,9 @@ enum Command {
         /// Regenerate Bazel files even if a custom MODULE.bazel exists
         #[arg(long)]
         regen: bool,
+        /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
+        #[arg(long)]
+        recheck_std: bool,
         /// Arguments passed to the binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -145,6 +154,9 @@ enum Command {
         /// Regenerate Bazel files even if a custom MODULE.bazel exists
         #[arg(long)]
         regen: bool,
+        /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
+        #[arg(long)]
+        recheck_std: bool,
     },
     /// Search the seed registry
     Search {
@@ -264,11 +276,17 @@ fn main() -> Result<()> {
         Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
         Command::Add { spec, root: _, path, registry } => cmd_add(Some(spec.as_str()), path, &registry),
         Command::Remove { name } => cmd_remove(&name),
-        Command::Build { no_gen, regen } => cmd_bazel_run(no_gen, regen, Phase::Build),
-        Command::Test { no_gen, regen } => cmd_bazel_run(no_gen, regen, Phase::Test),
-        Command::Run { no_gen, regen, args } => cmd_run(no_gen, regen, &args),
-        Command::Verify { json, skip_bazel, no_gen, regen } => {
-            cmd_verify(json, skip_bazel, no_gen, regen)
+        Command::Build { no_gen, regen, recheck_std } => {
+            cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
+        }
+        Command::Test { no_gen, regen, recheck_std } => {
+            cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test)
+        }
+        Command::Run { no_gen, regen, recheck_std, args } => {
+            cmd_run(no_gen, regen, recheck_std, &args)
+        }
+        Command::Verify { json, skip_bazel, no_gen, regen, recheck_std } => {
+            cmd_verify(json, skip_bazel, no_gen, regen, recheck_std)
         }
         Command::Search { query, verified_only, registry } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry)
@@ -616,37 +634,40 @@ enum Phase {
     Test,
 }
 
-fn cmd_bazel_run(no_gen: bool, regen: bool, phase: Phase) -> Result<()> {
+fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
     ensure_workspace(&root, &m, no_gen, regen)?;
     let bazel_bin = bazel::find_bazel()?;
     let extra_env = bazel::bazel_extra_env();
-    let mut bcmd = ProcCommand::new(&bazel_bin);
-    bcmd.arg("build").arg("//...").current_dir(&root);
+    let mut cmd = ProcCommand::new(&bazel_bin);
+    match phase {
+        Phase::Build => {
+            cmd.args(["build", "//..."]);
+        }
+        Phase::Test => {
+            cmd.args(["test", "//...", "--build_tests_only=false", "--test_output=all"]);
+        }
+    }
+    if recheck_std {
+        cmd.arg("--define=checked=off");
+    }
+    cmd.current_dir(&root);
     for (k, v) in &extra_env {
-        bcmd.env(k, v);
+        cmd.env(k, v);
     }
-    let status = bcmd.status().context("running bazel build")?;
+    let status = cmd.status().context("running bazel")?;
     if !status.success() {
-        bail!("bazel build failed");
-    }
-    if phase == Phase::Test {
-        let mut tcmd = ProcCommand::new(&bazel_bin);
-        tcmd.args(["test", "//...", "--test_output=all"]).current_dir(&root);
-        for (k, v) in &extra_env {
-            tcmd.env(k, v);
-        }
-        let status = tcmd.status().context("running bazel test")?;
-        if !status.success() {
-            bail!("bazel test failed");
-        }
+        bail!(
+            "bazel {} failed",
+            if phase == Phase::Build { "build" } else { "test" }
+        );
     }
     Ok(())
 }
 
-fn cmd_run(no_gen: bool, regen: bool, args: &[String]) -> Result<()> {
+fn cmd_run(no_gen: bool, regen: bool, recheck_std: bool, args: &[String]) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
@@ -655,7 +676,11 @@ fn cmd_run(no_gen: bool, regen: bool, args: &[String]) -> Result<()> {
     let bazel_bin = bazel::find_bazel()?;
     let extra_env = bazel::bazel_extra_env();
     let mut cmd = ProcCommand::new(&bazel_bin);
-    cmd.arg("run").arg(&target).current_dir(&root);
+    cmd.arg("run");
+    if recheck_std {
+        cmd.arg("--define=checked=off");
+    }
+    cmd.arg(&target).current_dir(&root);
     for (k, v) in &extra_env {
         cmd.env(k, v);
     }
@@ -715,7 +740,13 @@ fn ensure_workspace(root: &Path, m: &Manifest, no_gen: bool, regen: bool) -> Res
 // verify
 // ---------------------------------------------------------------------------
 
-fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result<()> {
+fn cmd_verify(
+    json: bool,
+    skip_bazel: bool,
+    no_gen: bool,
+    regen: bool,
+    recheck_std: bool,
+) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let mut m = Manifest::load(&root)?;
@@ -729,7 +760,7 @@ fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result
     // Static audit.
     let audit = verify::audit_project(&root)?;
 
-    // Bazel build + test.
+    // Bazel build + test in a single pass with live progress streaming.
     let mut build_ok = true;
     let mut test_ok = true;
     let mut tests_passed = 0u32;
@@ -738,39 +769,50 @@ fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result
         let bazel_bin = bazel::find_bazel()?;
         let bazel_str = bazel_bin.to_string_lossy().to_string();
         let extra_env = bazel::bazel_extra_env();
-        let (ok, build_out) =
-            verify::run_capture_env(&root, &bazel_str, &["build", "//..."], &extra_env)?;
-        build_ok = ok;
-        if !ok {
-            if !json {
-                let tail: Vec<&str> = build_out.lines().rev().take(30).collect();
-                for line in tail.into_iter().rev() {
-                    eprintln!("  bazel: {}", line);
+        if !json {
+            if let Ok(home) = std::env::var("HOME") {
+                let cache = PathBuf::from(home).join(".cache/maraca-bazel");
+                if !cache.exists() {
+                    eprintln!("note: first build warms ~/.cache/maraca-bazel (subsequent runs take ~1-2s)...");
                 }
-                if build_out.contains("stub-ld")
-                    || build_out.contains("NixOS cannot run dynamically linked executables")
+            }
+        }
+        let mut bazel_args: Vec<&str> = vec![
+            "test",
+            "//...",
+            "--build_tests_only=false",
+            "--test_output=all",
+        ];
+        if recheck_std {
+            bazel_args.push("--define=checked=off");
+        }
+        let (ok, out) = verify::run_stream_capture_env(
+            &root,
+            &bazel_str,
+            &bazel_args,
+            &extra_env,
+            !json,
+        )?;
+        tests_passed = verify::count_passed_tests(&out);
+        if !ok {
+            let build_failed = out.contains("Build did NOT complete successfully")
+                || out.contains("FAILED TO BUILD")
+                || out.contains("Analysis failed")
+                || out.contains("stub-ld")
+                || out.contains("NixOS cannot run dynamically linked executables");
+            build_ok = !build_failed;
+            test_ok = false;
+            if !json {
+                if out.contains("stub-ld")
+                    || out.contains("NixOS cannot run dynamically linked executables")
                 {
                     eprintln!("\n  hint: NixOS stub-ld blocked a generic Bazelisk-downloaded Bazel binary.");
                     eprintln!("        Re-run `curl -fsSL https://maraca.dev/install.sh | sh` (installs native nixpkgs#bazel_9)");
                     eprintln!("        or run inside `nix-shell -p bazel_9 gcc`.");
                 }
             }
-            failures.push("bazel build //... failed".to_string());
-        }
-        let (ok, out) = verify::run_capture_env(
-            &root,
-            &bazel_str,
-            &["test", "//...", "--test_output=all"],
-            &extra_env,
-        )?;
-        test_ok = ok;
-        tests_passed = verify::count_passed_tests(&out);
-        if !ok {
-            if !json && build_ok {
-                let tail: Vec<&str> = out.lines().rev().take(30).collect();
-                for line in tail.into_iter().rev() {
-                    eprintln!("  bazel: {}", line);
-                }
+            if !build_ok {
+                failures.push("bazel build //... failed".to_string());
             }
             failures.push("bazel test //... failed".to_string());
         }

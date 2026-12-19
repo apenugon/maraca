@@ -208,23 +208,78 @@ pub fn run_capture(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, St
 }
 
 /// Run a command in `dir` with extra environment overrides, capturing stdout+stderr merged.
+#[allow(dead_code)]
 pub fn run_capture_env(
     dir: &Path,
     program: &str,
     args: &[&str],
     extra_env: &[(String, String)],
 ) -> Result<(bool, String)> {
+    run_stream_capture_env(dir, program, args, extra_env, false)
+}
+
+/// Run a command in `dir` with extra environment overrides, capturing merged
+/// stdout+stderr and optionally streaming stderr live to the terminal so
+/// long-running Bazel builds show real-time progress.
+pub fn run_stream_capture_env(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    extra_env: &[(String, String)],
+    stream_stderr: bool,
+) -> Result<(bool, String)> {
+    use std::io::{Read, Write};
+    use std::process::Stdio;
+
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(dir);
+    cmd.args(args)
+        .current_dir(dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
-    let out = cmd
-        .output()
+    let mut child = cmd
+        .spawn()
         .with_context(|| format!("spawning {} {:?}", program, args))?;
-    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
-    text.push_str(&String::from_utf8_lossy(&out.stderr));
-    Ok((out.status.success(), text))
+
+    let mut out_pipe = child.stdout.take().expect("piped stdout");
+    let mut err_pipe = child.stderr.take().expect("piped stderr");
+
+    let out_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = out_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let err_handle = std::thread::spawn(move || {
+        let mut collected = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let mut stderr = std::io::stderr();
+        loop {
+            match err_pipe.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    collected.extend_from_slice(&chunk[..n]);
+                    if stream_stderr {
+                        let _ = stderr.write_all(&chunk[..n]);
+                        let _ = stderr.flush();
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        collected
+    });
+
+    let status = child
+        .wait()
+        .with_context(|| format!("waiting for {} {:?}", program, args))?;
+    let out_bytes = out_handle.join().unwrap_or_default();
+    let err_bytes = err_handle.join().unwrap_or_default();
+
+    let mut text = String::from_utf8_lossy(&out_bytes).to_string();
+    text.push_str(&String::from_utf8_lossy(&err_bytes));
+    Ok((status.success(), text))
 }
 
 /// Render the human-readable certificate.
