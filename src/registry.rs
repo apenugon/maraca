@@ -344,9 +344,11 @@ impl Registry {
         Ok(())
     }
 
-    /// Download a toolchain bundle, verifying the SHA-256 announced in
-    /// `GET /api/v1/toolchains`.
+    /// Download a toolchain bundle with live stderr progress, verifying the
+    /// SHA-256 announced in `GET /api/v1/toolchains`.
     pub fn download_toolchain(&self, rel: &ToolchainRelease) -> Result<Vec<u8>> {
+        use std::io::{Read, Write};
+
         let path = format!(
             "/api/v1/toolchains/{}/{}/download",
             urlencode(&rel.version),
@@ -356,11 +358,58 @@ impl Registry {
             .request("GET", &path)
             .call()
             .with_context(|| format!("GET {}/{}", self.base, path))?;
-        let mut bytes = Vec::new();
-        use std::io::Read;
-        resp.into_reader()
-            .read_to_end(&mut bytes)
-            .context("reading toolchain archive")?;
+        let total = resp
+            .header("Content-Length")
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(rel.size_bytes);
+        let mut reader = resp.into_reader();
+        let mut bytes = Vec::with_capacity(total.min(512 * 1024 * 1024) as usize);
+        let mut buf = [0u8; 64 * 1024];
+        let mut downloaded: u64 = 0;
+        let mut last_print = std::time::Instant::now();
+        let mut stderr = std::io::stderr();
+        loop {
+            let n = reader
+                .read(&mut buf)
+                .context("reading toolchain archive")?;
+            if n == 0 {
+                break;
+            }
+            bytes.extend_from_slice(&buf[..n]);
+            downloaded += n as u64;
+            if last_print.elapsed() >= std::time::Duration::from_millis(250) {
+                if total > 0 {
+                    let pct = (downloaded.saturating_mul(100)) / total;
+                    let _ = write!(
+                        stderr,
+                        "\r  downloading rattle {} ({}): {:.1} / {:.1} MB ({}%)...",
+                        rel.version,
+                        rel.target,
+                        downloaded as f64 / (1024.0 * 1024.0),
+                        total as f64 / (1024.0 * 1024.0),
+                        pct.min(100)
+                    );
+                } else {
+                    let _ = write!(
+                        stderr,
+                        "\r  downloading rattle {} ({}): {:.1} MB...",
+                        rel.version,
+                        rel.target,
+                        downloaded as f64 / (1024.0 * 1024.0)
+                    );
+                }
+                let _ = stderr.flush();
+                last_print = std::time::Instant::now();
+            }
+        }
+        let _ = writeln!(
+            stderr,
+            "\r  downloaded rattle {} ({}): {:.1} MB — verifying SHA-256...       ",
+            rel.version,
+            rel.target,
+            downloaded as f64 / (1024.0 * 1024.0)
+        );
         let actual = crate::archive::hash_bytes(&bytes);
         if actual != rel.archive_sha256 {
             bail!(

@@ -178,23 +178,41 @@ pub fn install(
         .clone();
 
     let dir = crate::registry::toolchain_dir(&rel.version, &rel.target);
-    let already = dir.join("build/rattle").is_file();
+    let installed_archive_sha = fs::read_to_string(dir.join(".archive_sha256"))
+        .ok()
+        .map(|s| s.trim().to_string());
+    let has_bin = dir.join("build/rattle").is_file();
+    let already = has_bin
+        && installed_archive_sha
+            .as_deref()
+            .map(|s| !rel.archive_sha256.is_empty() && s == rel.archive_sha256)
+            .unwrap_or(false);
     let rattle_sha256 = rel.rattle_sha256.clone();
 
     if !already {
+        if has_bin {
+            eprintln!(
+                "updating toolchain {}:{} to latest bundle ({}...)...",
+                rel.version,
+                rel.target,
+                &rel.archive_sha256.chars().take(12).collect::<String>()
+            );
+        }
         let bytes = registry.download_toolchain(&rel)?;
+        eprintln!("extracting toolchain {}:{}...", rel.version, rel.target);
         // Extract into a staging dir, then move into place atomically-ish.
         let staging = dir.with_file_name(format!(".{}.staging", dir.file_name().unwrap().to_string_lossy()));
         let _ = fs::remove_dir_all(&staging);
         crate::archive::extract_tar_zst(&bytes, &staging)
             .context("extracting toolchain archive")?;
         verify_extracted(&staging, &rattle_sha256)?;
+        let _ = fs::write(staging.join(".archive_sha256"), format!("{}\n", rel.archive_sha256));
         let _ = fs::remove_dir_all(&dir);
         fs::rename(&staging, &dir)
             .with_context(|| format!("moving toolchain into {}", dir.display()))?;
     } else {
         eprintln!(
-            "toolchain {}:{} already installed at {}",
+            "toolchain {}:{} already up-to-date at {}",
             rel.version,
             rel.target,
             dir.display()
