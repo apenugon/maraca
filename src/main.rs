@@ -205,9 +205,15 @@ enum Command {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
-        /// Bearer token (prompted-free: pass explicitly)
+        /// API token from https://maraca.dev/#/tokens (if omitted, prompts interactively)
         #[arg(long)]
         token: Option<String>,
+    },
+    /// Show the currently authenticated maraca.dev account
+    Whoami {
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
     },
 }
 
@@ -309,6 +315,7 @@ fn main() -> Result<()> {
             ToolchainCommand::Active => cmd_toolchain_active(),
         },
         Command::Login { registry, token } => cmd_login(&registry, &token),
+        Command::Whoami { registry } => cmd_whoami(&registry),
     }
 }
 
@@ -1255,25 +1262,65 @@ fn cmd_toolchain_active() -> Result<()> {
 // ---------------------------------------------------------------------------
 
 fn cmd_login(registry_flag: &Option<String>, token_flag: &Option<String>) -> Result<()> {
+    use std::io::{self, Write};
+
     let mut config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
     if registry_flag.is_some() {
         config.registry = Some(url.clone());
     }
-    if let Some(t) = token_flag {
-        config.token = Some(t.clone());
-    }
-    // Verify we can talk to the registry.
-    let reg = registry::Registry::new(&url, config.token.clone());
-    match reg.health() {
-        Ok(h) => println!(
-            "logged in to {} (status: {}, {} seeds, {} toolchains)",
-            url, h.status, h.total_seeds, h.toolchains
-        ),
-        Err(e) => eprintln!("warning: registry {} unreachable: {}", url, e),
-    }
+    let token = match token_flag {
+        Some(t) => t.trim().to_string(),
+        None => {
+            println!("Create an API token at {}/#/tokens", url.trim_end_matches('/'));
+            print!("Paste API token (mrc_...): ");
+            io::stdout().flush()?;
+            let mut input = String::new();
+            io::stdin().read_line(&mut input)?;
+            let trimmed = input.trim().to_string();
+            if trimmed.is_empty() {
+                bail!("no token entered; pass --token <mrc_...> or paste one interactively");
+            }
+            trimmed
+        }
+    };
+
+    // Validate the token against GET /api/v1/me before saving.
+    let reg = registry::Registry::new(&url, Some(token.clone()));
+    let profile = reg
+        .me()
+        .with_context(|| format!("authenticating against {}/api/v1/me (is the token valid and not revoked?)", url))?;
+
+    config.token = Some(token);
     config.save()?;
-    println!("saved {}", registry::Config::path().display());
+    println!(
+        "logged in as @{} ({}) on {}",
+        profile.username, profile.email, url
+    );
+    println!("saved credentials to {}", registry::Config::path().display());
+    Ok(())
+}
+
+fn cmd_whoami(registry_flag: &Option<String>) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    if config.token.is_none() {
+        bail!(
+            "not logged in. Get an API token at {}/#/tokens and run `maraca login`.",
+            url.trim_end_matches('/')
+        );
+    }
+    let reg = registry::Registry::new(&url, config.token);
+    let profile = reg
+        .me()
+        .with_context(|| format!("checking credentials against {}", url))?;
+    println!(
+        "@{} ({}) — {} published seed(s), {} active token(s)",
+        profile.username,
+        profile.email,
+        profile.seeds.len(),
+        profile.active_tokens
+    );
     Ok(())
 }
 

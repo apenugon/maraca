@@ -147,6 +147,20 @@ pub struct PublishRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct UserProfile {
+    pub username: String,
+    #[serde(default)]
+    pub email: String,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub is_admin: bool,
+    #[serde(default)]
+    pub seeds: Vec<String>,
+    #[serde(default)]
+    pub active_tokens: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct PublishResponse {
     #[allow(dead_code)] // part of the wire protocol
     #[serde(default)]
@@ -219,8 +233,13 @@ impl Registry {
         Ok(body)
     }
 
+    #[allow(dead_code)]
     pub fn health(&self) -> Result<Health> {
         self.get_json("/api/v1/health")
+    }
+
+    pub fn me(&self) -> Result<UserProfile> {
+        self.get_json("/api/v1/me")
     }
 
     pub fn search(&self, query: &str, verified_only: bool) -> Result<SeedSearchResponse> {
