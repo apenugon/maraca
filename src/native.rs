@@ -140,6 +140,8 @@ const LINUX_HOST_LIB: (&str, &str) = ("RattleLinuxHost", "logic/linux/host/src")
 
 /// Detect the active toolchain's native layout for the current host platform.
 pub fn detect_layout(tc_dir: &Path) -> Option<ToolchainLayout> {
+    let tc_dir_owned = fs::canonicalize(tc_dir).unwrap_or_else(|_| tc_dir.to_path_buf());
+    let tc_dir = tc_dir_owned.as_path();
     if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         let rattle_bin = tc_dir.join("build/rattle");
         if rattle_bin.is_file() && tc_dir.join("build/checked").is_dir() {
@@ -732,7 +734,16 @@ fn ensure_macos_native_cache(
                     let _ = fs::remove_dir_all(format!("{}.cache", checked_logic.display()));
                     let (ok, out) = run_rattle(&layout.rattle_bin, &l_args)?;
                     if !ok {
-                        bail!("checking Rattle logic failed:\n{}", out);
+                        let first_line = fs::read_to_string(&logic_hashes)
+                            .ok()
+                            .and_then(|s| s.lines().next().map(|l| l.to_string()))
+                            .unwrap_or_default();
+                        bail!(
+                            "checking Rattle logic failed:\n{}\n(logic.hashes line 1: {})\n(first --logic args: {:?})",
+                            out,
+                            first_line,
+                            l_args.iter().take(16).collect::<Vec<_>>()
+                        );
                     }
                     let _ = fs::remove_dir_all(format!("{}.cache", checked_logic.display()));
                 }
