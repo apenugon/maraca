@@ -334,7 +334,7 @@ pub fn test_checked_add() {{
 }
 
 fn root_project_json(name: &str) -> String {
-    format!("{{\n  \"name\": \"{name}\"\n}}\n")
+    format!("{{\n  \"name\": \"{name}\",\n  \"mounts\": {{\"std\": \"../antt/lib\"}}\n}}\n")
 }
 
 fn root_lib_template(name: &str) -> String {
@@ -345,7 +345,7 @@ fn root_lib_template(name: &str) -> String {
 -- {name} — a pure AnTT proof library (root).
 from std.Path use ◌≡◌, refl
 
-id_refl : (A : Type) (x : A) → x ≡ x
+pub id_refl {{ℓ}} : (A : Type ℓ) (x : A) → x ≡ x
 id_refl A x = refl
 "#
     )
