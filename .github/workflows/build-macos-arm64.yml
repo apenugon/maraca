@@ -147,10 +147,10 @@ jobs:
             [ ! -d "$STAGE/x86-model" ] && [ -d "$SRC/x86-model" ] && cp -R "$SRC/x86-model" "$STAGE/"
           fi
 
-          # Include AnTT logic + stdlib proof libraries (required for `rattle logic/contracts/theorem` and `antt check` on roots)
+          # Include AnTT logic + stdlib proof libraries (-L dereferences symlinks into antt/third_party!)
           mkdir -p "$STAGE/antt"
-          cp -R "$SRC/antt/lib" "$STAGE/antt/"
-          cp -R "$SRC/antt/port" "$STAGE/antt/"
+          cp -RL "$SRC/antt/lib" "$STAGE/antt/"
+          cp -RL "$SRC/antt/port" "$STAGE/antt/"
           for meta in LICENSE LICENSE-APACHE NOTICE README.md; do
             [ -f "$SRC/$meta" ] && cp "$SRC/$meta" "$STAGE/"
           done
