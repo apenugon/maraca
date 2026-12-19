@@ -56,10 +56,10 @@ enum Command {
     New {
         /// Package name (also the Bazel module name)
         name: String,
-        /// Create a binary seed (src/main.rt + rattle_binary)
+        /// Create a binary seed (default, like `cargo new`)
         #[arg(long)]
         bin: bool,
-        /// Create a library seed (default)
+        /// Create a library seed (src/lib.rt + rattle_library)
         #[arg(long)]
         lib: bool,
         /// Create a pure AnTT proof/mathlib root (antt-project.json + src/Lib.antt + antt_library)
@@ -68,10 +68,10 @@ enum Command {
     },
     /// Initialize a Seed.toml in the current directory
     Init {
-        /// Create a binary seed
+        /// Create a binary seed (default)
         #[arg(long)]
         bin: bool,
-        /// Create a library seed (default)
+        /// Create a library seed
         #[arg(long)]
         lib: bool,
         /// Create a pure AnTT proof/mathlib root
@@ -304,11 +304,12 @@ fn project_kind(bin: bool, lib: bool, root: bool) -> SeedKind {
     }
     if bin && lib {
         eprintln!("note: both --bin and --lib given; using --bin");
+        return SeedKind::Bin;
     }
-    if bin {
-        SeedKind::Bin
-    } else {
+    if lib {
         SeedKind::Lib
+    } else {
+        SeedKind::Bin
     }
 }
 
@@ -316,11 +317,15 @@ fn lib_template(name: &str) -> String {
     format!(
         r#"#![targets("x86_64-linux")]
 
-//! {name} — a verified Rattle library seed.
+//! {name} — a formally verified Rattle library seed.
 
-/// Checked addition of two i64 values, total by construction (no overflow, no panics).
+/// Checked addition with a machine-checked functional contract:
+/// whenever `checked_add(a, b)` returns `Some(sum)`, `sum` is proved equal
+/// to the exact mathematical integer sum `a +ℤ b` (no silent wraparound).
 #[total]
-pub fn checked_add(a: i64, b: i64) -> Option<i64> {{
+pub fn checked_add(a: i64, b: i64) -> Option<i64>
+    ensures {{ (s : ℤ) → result ≡ Some s → s ≡ a +ℤ b }}
+{{
     a.checked_add(b)
 }}
 
@@ -328,6 +333,7 @@ pub fn checked_add(a: i64, b: i64) -> Option<i64> {{
 pub fn test_checked_add() {{
     assert_eq!(checked_add(2, 3), Some(5));
     assert_eq!(checked_add(0, 5), Some(5));
+    assert_eq!(checked_add(i64::MAX, 1), None);
 }}
 "#
     )
@@ -355,11 +361,31 @@ fn bin_template(name: &str) -> String {
     format!(
         r#"#![targets("x86_64-linux")]
 
-//! {name} — a verified Rattle binary seed.
+//! {name} — a formally verified Rattle binary seed.
+
+/// Checked addition with a machine-checked functional contract:
+/// whenever `checked_add(a, b)` returns `Some(sum)`, `sum` is proved equal
+/// to the exact mathematical integer sum `a +ℤ b` (no silent wraparound).
+#[total]
+pub fn checked_add(a: i64, b: i64) -> Option<i64>
+    ensures {{ (s : ℤ) → result ≡ Some s → s ≡ a +ℤ b }}
+{{
+    a.checked_add(b)
+}}
 
 #[unconfined]
 pub fn main() {{
-    println!("hello from {name}");
+    match checked_add(2, 3) {{
+        Some(sum) => println!("hello from {name} — verified checked_add(2, 3) = {{}}", sum),
+        None => println!("overflow"),
+    }}
+}}
+
+#[test]
+pub fn test_checked_add() {{
+    assert_eq!(checked_add(2, 3), Some(5));
+    assert_eq!(checked_add(0, 5), Some(5));
+    assert_eq!(checked_add(i64::MAX, 1), None);
 }}
 "#
     )
