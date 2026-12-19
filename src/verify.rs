@@ -204,9 +204,22 @@ pub fn count_passed_tests(output: &str) -> u32 {
 
 /// Run a command in `dir`, capturing stdout+stderr merged.
 pub fn run_capture(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
-    let out = Command::new(program)
-        .args(args)
-        .current_dir(dir)
+    run_capture_env(dir, program, args, &[])
+}
+
+/// Run a command in `dir` with extra environment overrides, capturing stdout+stderr merged.
+pub fn run_capture_env(
+    dir: &Path,
+    program: &str,
+    args: &[&str],
+    extra_env: &[(String, String)],
+) -> Result<(bool, String)> {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(dir);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd
         .output()
         .with_context(|| format!("spawning {} {:?}", program, args))?;
     let mut text = String::from_utf8_lossy(&out.stdout).to_string();

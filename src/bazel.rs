@@ -120,39 +120,282 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     out
 }
 
+/// Whether the host appears to be NixOS (`/etc/NIXOS` exists).
+pub fn is_nixos() -> bool {
+    Path::new("/etc/NIXOS").exists()
+}
+
+/// Whether the host is NixOS *without* `programs.nix-ld` enabled (meaning
+/// `/lib64/ld-linux-x86-64.so.2` is either missing or NixOS's `stub-ld`, so
+/// Bazelisk-downloaded generic Linux Bazel binaries cannot execute).
+pub fn nixos_uses_stub_ld() -> bool {
+    if !is_nixos() {
+        return false;
+    }
+    match fs::canonicalize("/lib64/ld-linux-x86-64.so.2") {
+        Ok(target) => !target.to_string_lossy().contains("nix-ld"),
+        Err(_) => true,
+    }
+}
+
+/// If `p` resolves to a `/nix/store/.../bin/bazel` wrapper script (which
+/// rejects `.bazelversion` mismatches against the Nix-packaged Bazel), resolve
+/// it to the concrete sibling binary (`bazel-real` or `bazel-<ver>-*`).
+pub fn resolve_nix_bazel_binary(p: &Path) -> PathBuf {
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let canon_str = canon.to_string_lossy();
+    if !canon_str.starts_with("/nix/store/") {
+        return p.to_path_buf();
+    }
+    if canon.file_name().and_then(|n| n.to_str()) != Some("bazel") {
+        return canon;
+    }
+    if let Some(dir) = canon.parent() {
+        let real = dir.join("bazel-real");
+        if real.is_file() {
+            return real;
+        }
+        if let Ok(entries) = fs::read_dir(dir) {
+            let mut candidates: Vec<PathBuf> = entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|path| {
+                    if !path.is_file() {
+                        return false;
+                    }
+                    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                        return false;
+                    };
+                    name.starts_with("bazel-")
+                        && !name.starts_with("bazel-execlog")
+                        && name.as_bytes().get(6).map(|b| b.is_ascii_digit()).unwrap_or(false)
+                })
+                .collect();
+            candidates.sort();
+            if let Some(best) = candidates.pop() {
+                return best;
+            }
+        }
+    }
+    canon
+}
+
+/// Heuristic check for whether a binary is Bazelisk (which downloads generic
+/// dynamically-linked Bazel binaries that fail under NixOS `stub-ld`).
+pub fn is_bazelisk_binary(p: &Path) -> bool {
+    if p.file_name().and_then(|n| n.to_str()) == Some("bazelisk") {
+        return true;
+    }
+    let canon = fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    if canon.to_string_lossy().starts_with("/nix/store/") {
+        return canon.to_string_lossy().contains("bazelisk");
+    }
+    let Ok(meta) = fs::metadata(&canon) else {
+        return false;
+    };
+    if meta.len() > 32 * 1024 * 1024 {
+        return false;
+    }
+    let Ok(bytes) = fs::read(&canon) else {
+        return false;
+    };
+    bytes
+        .windows(b"releases.bazel.build".len())
+        .any(|w| w == b"releases.bazel.build")
+        || bytes
+            .windows(b"bazelbuild/bazelisk".len())
+            .any(|w| w == b"bazelbuild/bazelisk")
+}
+
+/// Check if an executable exists inside `dir/bin` for Nix-installed Bazel.
+fn find_in_nix_bazel_link(link: &Path) -> Option<PathBuf> {
+    let bin_dir = link.join("bin");
+    let bazel = bin_dir.join("bazel");
+    if bazel.is_file() {
+        return Some(resolve_nix_bazel_binary(&bazel));
+    }
+    None
+}
+
+/// Install native NixOS Bazel 9 (`nixpkgs#bazel_9.out`) into `~/.maraca/nix-bazel`
+/// (creating a proper Nix GC root that never conflicts with `nix-env`/`nix profile`).
+fn install_nixos_bazel() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME not set")?;
+    let maraca_dir = PathBuf::from(&home).join(".maraca");
+    fs::create_dir_all(&maraca_dir)
+        .with_context(|| format!("creating {}", maraca_dir.display()))?;
+    let link = maraca_dir.join("nix-bazel");
+
+    eprintln!("NixOS detected (without nix-ld — generic Bazelisk binaries cannot run under stub-ld).");
+    eprintln!(
+        "Installing native NixOS Bazel 9 (nixpkgs#bazel_9) to {}...",
+        link.display()
+    );
+
+    let link_str = link.to_string_lossy().to_string();
+    let attempts: &[(&str, &[&str])] = &[
+        (
+            "nix",
+            &[
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "nixpkgs#bazel_9.out",
+                "--out-link",
+                &link_str,
+            ],
+        ),
+        (
+            "nix",
+            &[
+                "--extra-experimental-features",
+                "nix-command flakes",
+                "build",
+                "github:NixOS/nixpkgs/nixpkgs-unstable#bazel_9.out",
+                "--out-link",
+                &link_str,
+            ],
+        ),
+        ("nix-build", &["<nixpkgs>", "-A", "bazel_9", "-o", &link_str]),
+    ];
+
+    for (prog, args) in attempts {
+        if let Ok(status) = std::process::Command::new(prog).args(*args).status() {
+            if status.success() {
+                if let Some(bin) = find_in_nix_bazel_link(&link) {
+                    eprintln!("Installed native NixOS Bazel 9: {}", bin.display());
+                    return Ok(bin);
+                }
+            }
+        }
+    }
+
+    anyhow::bail!(
+        "NixOS detected without `programs.nix-ld`, and automatic `nixpkgs#bazel_9` install failed.\n\
+         Run inside a Nix shell with native Bazel 9 + gcc:\n  \
+         nix-shell -p bazel_9 gcc\n\
+         Or re-run: curl -fsSL https://maraca.dev/install.sh | sh"
+    )
+}
+
+/// Check if `gcc` or `cc` is present in `PATH`.
+fn has_cc_in_path() -> bool {
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    for bin_name in ["gcc", "cc"] {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(bin_name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// On NixOS, if `gcc`/`cc` is missing from `PATH` and `~/.maraca/nix-gcc/bin/gcc`
+/// exists, return extra `(KEY, VALUE)` environment overrides (`CC` and `PATH`)
+/// so Bazel's `rules_cc` can locate a working C compiler.
+pub fn bazel_extra_env() -> Vec<(String, String)> {
+    let mut env = Vec::new();
+    if !is_nixos() || has_cc_in_path() {
+        return env;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let nix_gcc_bin = PathBuf::from(home).join(".maraca/nix-gcc/bin");
+        let nix_gcc = nix_gcc_bin.join("gcc");
+        if nix_gcc.is_file() {
+            let cur_path = std::env::var("PATH").unwrap_or_default();
+            let new_path = if cur_path.is_empty() {
+                nix_gcc_bin.to_string_lossy().to_string()
+            } else {
+                format!("{}:{}", nix_gcc_bin.to_string_lossy(), cur_path)
+            };
+            env.push(("PATH".to_string(), new_path));
+            if std::env::var_os("CC").is_none() {
+                env.push(("CC".to_string(), nix_gcc.to_string_lossy().to_string()));
+            }
+        }
+    }
+    env
+}
+
 /// Locate a `bazel` or `bazelisk` executable in `PATH` or `~/.local/bin` / `~/.maraca/bin`.
+///
+/// On NixOS:
+/// - Prefers native NixOS Bazel (`~/.maraca/nix-bazel` or `/nix/store/.../bin/bazel-*`)
+/// - Resolves `/nix/store/.../bin/bazel` wrappers to their concrete `bazel-<ver>-*` binary
+///   so `.bazelversion` doesn't clash with the Nix-packaged Bazel 9.x version
+/// - When `programs.nix-ld` is not enabled (`stub-ld`), skips Bazelisk (whose downloaded
+///   generic Linux binaries fail under `stub-ld`) and auto-installs `nixpkgs#bazel_9`.
 pub fn find_bazel() -> Result<PathBuf> {
     if let Ok(explicit) = std::env::var("BAZEL") {
         let p = PathBuf::from(explicit.trim());
         if p.is_file() {
-            return Ok(p);
+            return Ok(resolve_nix_bazel_binary(&p));
         }
     }
+
+    let stub_ld = nixos_uses_stub_ld();
+
+    if is_nixos() {
+        if let Ok(home) = std::env::var("HOME") {
+            let link = PathBuf::from(home).join(".maraca/nix-bazel");
+            if let Some(bin) = find_in_nix_bazel_link(&link) {
+                return Ok(bin);
+            }
+        }
+    }
+
+    let mut skipped_bazelisk = false;
+    let mut check_candidate = |cand: PathBuf| -> Option<PathBuf> {
+        if !cand.is_file() {
+            return None;
+        }
+        if stub_ld && is_bazelisk_binary(&cand) {
+            skipped_bazelisk = true;
+            return None;
+        }
+        Some(resolve_nix_bazel_binary(&cand))
+    };
+
     let path_var = std::env::var_os("PATH").unwrap_or_default();
-    for bin_name in ["bazel", "bazelisk"] {
+    let names: &[&str] = if stub_ld {
+        &["bazel"]
+    } else {
+        &["bazel", "bazelisk"]
+    };
+    for bin_name in names {
         for dir in std::env::split_paths(&path_var) {
-            let cand = dir.join(bin_name);
-            if cand.is_file() {
-                return Ok(cand);
+            if let Some(found) = check_candidate(dir.join(bin_name)) {
+                return Ok(found);
             }
         }
     }
     if let Ok(home) = std::env::var("HOME") {
         let h = PathBuf::from(home);
-        for rel in [".local/bin/bazel", ".local/bin/bazelisk", ".maraca/bin/bazel"] {
-            let cand = h.join(rel);
-            if cand.is_file() {
-                return Ok(cand);
+        let rels: &[&str] = if stub_ld {
+            &[".local/bin/bazel", ".maraca/bin/bazel"]
+        } else {
+            &[".local/bin/bazel", ".local/bin/bazelisk", ".maraca/bin/bazel"]
+        };
+        for rel in rels {
+            if let Some(found) = check_candidate(h.join(rel)) {
+                return Ok(found);
             }
         }
     }
-    if Path::new("/etc/NIXOS").exists() {
+    if stub_ld {
+        if skipped_bazelisk {
+            eprintln!(
+                "note: skipping Bazelisk on NixOS (generic Bazel binaries cannot run under stub-ld)."
+            );
+        }
+        return install_nixos_bazel();
+    }
+    if is_nixos() {
         anyhow::bail!(
             "`bazel` (or `bazelisk`) was not found in PATH or ~/.local/bin.\n\
-             On NixOS, install Bazelisk or Bazel:\n  \
-             nix profile install nixpkgs#bazelisk   (if programs.nix-ld is enabled)\n  \
-             # or run in a shell with Bazel + gcc:\n  \
-             nix-shell -p bazel gcc\n\
+             On NixOS, run in a shell with Bazel 9 + gcc:\n  \
+             nix-shell -p bazel_9 gcc\n\
              Or re-run: curl -fsSL https://maraca.dev/install.sh | sh"
         );
     }
@@ -188,6 +431,17 @@ pub fn render_bazelrc(rattle_dir: &Path) -> String {
         out.push_str("build --shell_executable=/run/current-system/sw/bin/bash\n");
         out.push_str("test --shell_executable=/run/current-system/sw/bin/bash\n");
         out.push_str("run --shell_executable=/run/current-system/sw/bin/bash\n");
+    }
+    if is_nixos() && !has_cc_in_path() {
+        if let Ok(home) = std::env::var("HOME") {
+            let nix_gcc = PathBuf::from(home).join(".maraca/nix-gcc/bin/gcc");
+            if nix_gcc.is_file() {
+                let cc = display_path(&nix_gcc);
+                out.push_str(&format!("build --repo_env=CC={}\n", cc));
+                out.push_str(&format!("test --repo_env=CC={}\n", cc));
+                out.push_str(&format!("run --repo_env=CC={}\n", cc));
+            }
+        }
     }
     out.push_str("build --action_env=PATH\n");
     out.push_str("build --host_action_env=PATH\n");
@@ -388,6 +642,25 @@ mod tests {
         let text = fs::read_to_string(p).unwrap();
         assert!(text.contains("rattle_library"));
         assert!(text.contains("\"@fin_money//:fin_money\""));
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn detects_bazelisk_binaries() {
+        let d = std::env::temp_dir().join("maraca-test-bazelisk-detect");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let fake_bazelisk = d.join("bazel");
+        fs::write(&fake_bazelisk, b"binary containing releases.bazel.build url").unwrap();
+        assert!(is_bazelisk_binary(&fake_bazelisk));
+
+        let fake_real = d.join("bazel-real");
+        fs::write(&fake_real, b"#!/bin/sh\necho native bazel\n").unwrap();
+        assert!(!is_bazelisk_binary(&fake_real));
+
+        let named_bazelisk = d.join("bazelisk");
+        fs::write(&named_bazelisk, b"anything").unwrap();
+        assert!(is_bazelisk_binary(&named_bazelisk));
         let _ = fs::remove_dir_all(&d);
     }
 }

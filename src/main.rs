@@ -506,7 +506,7 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
     let config = registry::Config::load();
     let registry_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
 
-    let (name, _dep) = if let Some(p) = path {
+    let (name, (ver, _checksum)) = if let Some(p) = path {
         // Path dependency: validate it looks like a seed, lock with a tree hash.
         let abs = std::fs::canonicalize(&p)
             .with_context(|| format!("path dependency {} does not exist", p.display()))?;
@@ -564,9 +564,14 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
     m.save(&root)?;
     // Re-resolve everything so transitive deps land in the lock too.
     let mut lock = lockfile::LockStore::load(&root)?;
-    lock.resolve_all(&root, &mut m)?;
+    let resolution = lock.resolve_all(&root, &mut m)?;
     lock.save(&root)?;
-    println!("added {} to Seed.toml and Seed.lock", name);
+    println!("added {} v{} to Seed.toml and Seed.lock", name, ver);
+    if let Some((_, cached_path)) = resolution.dep_paths().into_iter().find(|(n, _)| n == &name) {
+        println!("  source: {}", cached_path.display());
+    }
+    println!("  import: `use {}::...;` in src/main.rt or src/lib.rt", name);
+    println!("  next:   `maraca shake` (wires Bazel deps + verifies proofs/tests)",);
     Ok(())
 }
 
@@ -617,21 +622,23 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, phase: Phase) -> Result<()> {
     let m = Manifest::load(&root)?;
     ensure_workspace(&root, &m, no_gen, regen)?;
     let bazel_bin = bazel::find_bazel()?;
-    let status = ProcCommand::new(&bazel_bin)
-        .arg("build")
-        .arg("//...")
-        .current_dir(&root)
-        .status()
-        .context("running bazel build")?;
+    let extra_env = bazel::bazel_extra_env();
+    let mut bcmd = ProcCommand::new(&bazel_bin);
+    bcmd.arg("build").arg("//...").current_dir(&root);
+    for (k, v) in &extra_env {
+        bcmd.env(k, v);
+    }
+    let status = bcmd.status().context("running bazel build")?;
     if !status.success() {
         bail!("bazel build failed");
     }
     if phase == Phase::Test {
-        let status = ProcCommand::new(&bazel_bin)
-            .args(["test", "//...", "--test_output=all"])
-            .current_dir(&root)
-            .status()
-            .context("running bazel test")?;
+        let mut tcmd = ProcCommand::new(&bazel_bin);
+        tcmd.args(["test", "//...", "--test_output=all"]).current_dir(&root);
+        for (k, v) in &extra_env {
+            tcmd.env(k, v);
+        }
+        let status = tcmd.status().context("running bazel test")?;
         if !status.success() {
             bail!("bazel test failed");
         }
@@ -646,8 +653,12 @@ fn cmd_run(no_gen: bool, regen: bool, args: &[String]) -> Result<()> {
     ensure_workspace(&root, &m, no_gen, regen)?;
     let target = format!("//:{}", m.seed.name);
     let bazel_bin = bazel::find_bazel()?;
+    let extra_env = bazel::bazel_extra_env();
     let mut cmd = ProcCommand::new(&bazel_bin);
     cmd.arg("run").arg(&target).current_dir(&root);
+    for (k, v) in &extra_env {
+        cmd.env(k, v);
+    }
     cmd.arg("--");
     cmd.args(args);
     let status = cmd.status().context("running bazel run")?;
@@ -726,7 +737,9 @@ fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result
     if !skip_bazel {
         let bazel_bin = bazel::find_bazel()?;
         let bazel_str = bazel_bin.to_string_lossy().to_string();
-        let (ok, build_out) = verify::run_capture(&root, &bazel_str, &["build", "//..."])?;
+        let extra_env = bazel::bazel_extra_env();
+        let (ok, build_out) =
+            verify::run_capture_env(&root, &bazel_str, &["build", "//..."], &extra_env)?;
         build_ok = ok;
         if !ok {
             if !json {
@@ -734,10 +747,22 @@ fn cmd_verify(json: bool, skip_bazel: bool, no_gen: bool, regen: bool) -> Result
                 for line in tail.into_iter().rev() {
                     eprintln!("  bazel: {}", line);
                 }
+                if build_out.contains("stub-ld")
+                    || build_out.contains("NixOS cannot run dynamically linked executables")
+                {
+                    eprintln!("\n  hint: NixOS stub-ld blocked a generic Bazelisk-downloaded Bazel binary.");
+                    eprintln!("        Re-run `curl -fsSL https://maraca.dev/install.sh | sh` (installs native nixpkgs#bazel_9)");
+                    eprintln!("        or run inside `nix-shell -p bazel_9 gcc`.");
+                }
             }
             failures.push("bazel build //... failed".to_string());
         }
-        let (ok, out) = verify::run_capture(&root, &bazel_str, &["test", "//...", "--test_output=all"])?;
+        let (ok, out) = verify::run_capture_env(
+            &root,
+            &bazel_str,
+            &["test", "//...", "--test_output=all"],
+            &extra_env,
+        )?;
         test_ok = ok;
         tests_passed = verify::count_passed_tests(&out);
         if !ok {
