@@ -124,7 +124,7 @@ enum Command {
         #[arg(long)]
         recheck_std: bool,
     },
-    /// Run the seed binary via `bazel run //:<name>`
+    /// Run the seed binary via `bazel build` + direct execution (only program output unless `-v`)
     Run {
         /// Do not generate Bazel files
         #[arg(long)]
@@ -135,6 +135,9 @@ enum Command {
         /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
         #[arg(long)]
         recheck_std: bool,
+        /// Show Bazel build logs and generated workspace files
+        #[arg(short, long)]
+        verbose: bool,
         /// Arguments passed to the binary
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
@@ -288,8 +291,8 @@ fn main() -> Result<()> {
         Command::Test { no_gen, regen, recheck_std } => {
             cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test)
         }
-        Command::Run { no_gen, regen, recheck_std, args } => {
-            cmd_run(no_gen, regen, recheck_std, &args)
+        Command::Run { no_gen, regen, recheck_std, verbose, args } => {
+            cmd_run(no_gen, regen, recheck_std, verbose, &args)
         }
         Command::Verify { json, skip_bazel, no_gen, regen, recheck_std } => {
             cmd_verify(json, skip_bazel, no_gen, regen, recheck_std)
@@ -674,16 +677,59 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
     Ok(())
 }
 
-fn cmd_run(no_gen: bool, regen: bool, recheck_std: bool, args: &[String]) -> Result<()> {
+fn cmd_run(
+    no_gen: bool,
+    regen: bool,
+    recheck_std: bool,
+    verbose: bool,
+    args: &[String],
+) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
-    ensure_workspace(&root, &m, no_gen, regen)?;
+    ensure_workspace_inner(&root, &m, no_gen, regen, verbose)?;
     let target = format!("//:{}", m.seed.name);
     let bazel_bin = bazel::find_bazel()?;
     let extra_env = bazel::bazel_extra_env();
+
+    // Build the binary target first (silently unless --verbose or build fails).
+    let mut build_args: Vec<&str> = vec!["build", &target];
+    if recheck_std {
+        build_args.push("--define=checked=off");
+    }
+    let bazel_str = bazel_bin.to_string_lossy().to_string();
+    let (ok, build_out) =
+        verify::run_stream_capture_env(&root, &bazel_str, &build_args, &extra_env, verbose)?;
+    if !ok {
+        if !verbose {
+            eprint!("{}", build_out);
+        }
+        bail!("bazel build {} failed", target);
+    }
+
+    // Execute the built binary directly so stdout/stderr contain ONLY the program's output.
+    let bin_path = root.join("bazel-bin").join(&m.seed.name);
+    if bin_path.is_file() {
+        let status = ProcCommand::new(&bin_path)
+            .args(args)
+            .current_dir(&root)
+            .status()
+            .with_context(|| format!("running {}", bin_path.display()))?;
+        if !status.success() {
+            if let Some(code) = status.code() {
+                std::process::exit(code);
+            }
+            bail!("{} exited abnormally", bin_path.display());
+        }
+        return Ok(());
+    }
+
+    // Fallback if binary lives at a non-standard bazel-bin path.
     let mut cmd = ProcCommand::new(&bazel_bin);
     cmd.arg("run");
+    if !verbose {
+        cmd.args(["--ui_event_filters=-info", "--noshow_progress"]);
+    }
     if recheck_std {
         cmd.arg("--define=checked=off");
     }
@@ -702,7 +748,22 @@ fn cmd_run(no_gen: bool, regen: bool, recheck_std: bool, args: &[String]) -> Res
 
 /// Resolve dependencies, generate Bazel files, and make sure the lock is fresh.
 /// Shared by build/test/run/verify/publish.
-fn ensure_workspace(root: &Path, m: &Manifest, no_gen: bool, regen: bool) -> Result<lockfile::Resolution> {
+fn ensure_workspace(
+    root: &Path,
+    m: &Manifest,
+    no_gen: bool,
+    regen: bool,
+) -> Result<lockfile::Resolution> {
+    ensure_workspace_inner(root, m, no_gen, regen, true)
+}
+
+fn ensure_workspace_inner(
+    root: &Path,
+    m: &Manifest,
+    no_gen: bool,
+    regen: bool,
+    verbose: bool,
+) -> Result<lockfile::Resolution> {
     let config = registry::Config::load();
     let _registry_url = registry::resolve_registry(None, Some(&config));
     let mut lock = lockfile::LockStore::load(root)?;
@@ -730,10 +791,12 @@ fn ensure_workspace(root: &Path, m: &Manifest, no_gen: bool, regen: bool) -> Res
                 deps,
             };
             let written = bazel::generate(&ctx)?;
-            for w in &written {
-                println!("generated {}", w.display());
+            if verbose {
+                for w in &written {
+                    println!("generated {}", w.display());
+                }
             }
-        } else {
+        } else if verbose {
             println!(
                 "note: custom MODULE.bazel present; leaving it untouched (use --regen to overwrite)"
             );
