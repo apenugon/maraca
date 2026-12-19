@@ -191,12 +191,26 @@ enum Command {
         /// Project directory (defaults to cwd)
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Skip the verify step before publishing
+        /// Skip the local verify step before uploading (the registry still verifies server-side)
         #[arg(long)]
         skip_verify: bool,
         /// Path to the active Rattle toolchain (for the compiler sha)
         #[arg(long)]
         rattle_dir: Option<PathBuf>,
+    },
+    /// Delete/yank a seed (or a specific version) you own from the registry
+    Yank {
+        /// Seed name
+        name: String,
+        /// Specific version to remove (omit to remove the entire seed)
+        #[arg(long)]
+        version: Option<String>,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Bearer token
+        #[arg(long)]
+        token: Option<String>,
     },
     /// Manage Rattle toolchains
     Toolchain {
@@ -303,6 +317,9 @@ fn main() -> Result<()> {
         Command::Info { name, registry } => cmd_info(&name, &registry),
         Command::Publish { registry, token, dir, skip_verify, rattle_dir } => {
             cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref())
+        }
+        Command::Yank { name, version, registry, token } => {
+            cmd_yank(&name, version.as_deref(), &registry, &token)
         }
         Command::Toolchain { command } => match command {
             ToolchainCommand::Package { rattle_dir, version, target, out } => {
@@ -1044,6 +1061,19 @@ fn cmd_publish(
             .context("no Seed.toml found in this directory or any parent")?,
     };
     let m = Manifest::load(&root)?;
+    // Publish guardrails: only library seeds (`lib`) and AnTT proof roots (`root`) are publishable.
+    if m.seed.kind == SeedKind::Bin {
+        bail!(
+            "binary seeds (`kind = \"bin\"`) cannot be published yet — only library seeds (`kind = \"lib\"`, created with `maraca new <name> --lib`) and AnTT roots (`--root`) are publishable."
+        );
+    }
+    let desc = m.seed.description.trim();
+    let default_placeholder = format!("A verified Rattle {} seed: {}", m.seed.kind.as_str(), m.seed.name);
+    if desc.len() < 10 || desc.eq_ignore_ascii_case(&default_placeholder) {
+        bail!(
+            "please set a real `description` (>= 10 characters) in Seed.toml before publishing."
+        );
+    }
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
     let token = token_flag.clone().or(config.token);
@@ -1121,6 +1151,7 @@ fn cmd_publish(
     let sha = archive::hash_bytes(&tarball);
 
     // 3. PUT.
+    println!("uploading & running sandboxed server-side verification on {}...", url);
     let reg = registry::Registry::new(&url, token);
     let req = registry::PublishRequest {
         name: m.seed.name.clone(),
@@ -1152,6 +1183,32 @@ fn cmd_publish(
     println!(
         "published {} v{} ({} bytes, sha256 {})",
         resp.name, resp.version, tarball.len(), resp.sha256
+    );
+    Ok(())
+}
+
+fn cmd_yank(
+    name: &str,
+    version: Option<&str>,
+    registry_flag: &Option<String>,
+    token_flag: &Option<String>,
+) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let token = token_flag.clone().or(config.token);
+    if token.is_none() {
+        bail!(
+            "not logged in. Get an API token at {}/#/tokens and run `maraca login`.",
+            url.trim_end_matches('/')
+        );
+    }
+    let reg = registry::Registry::new(&url, token);
+    let deleted = reg.yank_seed(name, version)?;
+    println!(
+        "yanked {} (version(s): {}) from {}",
+        name,
+        deleted.join(", "),
+        url
     );
     Ok(())
 }

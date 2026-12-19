@@ -302,15 +302,64 @@ impl Registry {
     }
 
     pub fn publish(&self, req: &PublishRequest) -> Result<PublishResponse> {
-        let resp = self
+        match self
             .request("PUT", "/api/v1/seeds/publish")
             .set("Content-Type", "application/json")
             .send_json(req)
-            .context("PUT /api/v1/seeds/publish")?;
-        let body: PublishResponse = resp
-            .into_json()
-            .context("decoding publish response")?;
-        Ok(body)
+        {
+            Ok(resp) => {
+                let body: PublishResponse = resp
+                    .into_json()
+                    .context("decoding publish response")?;
+                Ok(body)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    let msg = v.get("error").and_then(|e| e.as_str()).unwrap_or(&text);
+                    if let Some(details) = v.get("details").and_then(|d| d.as_str()) {
+                        bail!("registry rejected publish (HTTP {}): {}\n\n{}", code, msg, details);
+                    }
+                    bail!("registry rejected publish (HTTP {}): {}", code, msg);
+                }
+                bail!("PUT /api/v1/seeds/publish failed (HTTP {}): {}", code, text);
+            }
+            Err(e) => Err(e).context("PUT /api/v1/seeds/publish"),
+        }
+    }
+
+    pub fn yank_seed(&self, name: &str, version: Option<&str>) -> Result<Vec<String>> {
+        let path = match version {
+            Some(v) => format!("/api/v1/seeds/{}/{}", urlencode(name), urlencode(v)),
+            None => format!("/api/v1/seeds/{}", urlencode(name)),
+        };
+        match self.request("DELETE", &path).call() {
+            Ok(resp) => {
+                let v: serde_json::Value = resp
+                    .into_json()
+                    .context("decoding yank response")?;
+                let deleted = v
+                    .get("deleted_versions")
+                    .and_then(|a| a.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(deleted)
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let text = resp.into_string().unwrap_or_default();
+                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+                    if let Some(msg) = v.get("error").and_then(|e| e.as_str()) {
+                        bail!("yank failed (HTTP {}): {}", code, msg);
+                    }
+                }
+                bail!("DELETE {} failed (HTTP {}): {}", path, code, text);
+            }
+            Err(e) => Err(e).with_context(|| format!("DELETE {}", path)),
+        }
     }
 
     pub fn toolchains(&self) -> Result<ToolchainListResponse> {
