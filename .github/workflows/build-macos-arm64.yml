@@ -51,6 +51,19 @@ jobs:
           tar -xzf /tmp/rattle-arm-stage2-mir.tar.gz -C /tmp/rattle-arm/rattle/build/native/stage2
           ls /tmp/rattle-arm/rattle/build/native/stage2 | head -n 20
 
+      - name: Patch compile-c.sh for Xcode 16 / macOS 14.4-15 compatibility
+        run: |
+          python3 - <<'PY'
+          p = "/tmp/rattle-arm/rattle/macos/compile-c.sh"
+          s = open(p).read()
+          s = s.replace(" -fwrapv-pointer", "")
+          probe = '\nif clang -fwrapv-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then flags+=(-fwrapv-pointer); fi\n'
+          s = s.replace("\nprintf '%s\\0'", probe + "printf '%s\\0'")
+          open(p, "w").write(s)
+          PY
+          bash -n /tmp/rattle-arm/rattle/macos/compile-c.sh
+          cat /tmp/rattle-arm/rattle/macos/compile-c.sh
+
       - name: Build mirc, antt, libimage.a, and native arm64 Rattle compiler (Stage 2 + Stage 3 self-host check)
         run: |
           BREW_BASH="$(brew --prefix bash)/bin/bash"
@@ -68,23 +81,13 @@ jobs:
             export MACOSX_DEPLOYMENT_TARGET=14.4
             export ANTT_CACHE_DIR="$PWD/build/native/antt-cache"
             export PATH="$PWD/build/cargo/release:$PATH"
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=8
 
             native=build/native
             mirc="$PWD/build/mirc/release/mirc"
             cores=$(sysctl -n hw.ncpu)
             echo "Building on $cores Apple Silicon cores..."
-
-            # Patch compile-c.sh so `-fwrapv-pointer` (Clang 19+ / Xcode 17+) is only passed when
-            # supported by the installed Apple Clang — keeping macOS 14.4 & 15 (Xcode 16) compatible!
-            python3 - <<'PY'
-p = "macos/compile-c.sh"
-s = open(p).read()
-s = s.replace(" -fwrapv-pointer", "")
-probe = '\nif clang -fwrapv-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then flags+=(-fwrapv-pointer); fi\n'
-s = s.replace("\nprintf '%s\\0'", probe + "printf '%s\\0'")
-open(p, "w").write(s)
-PY
-            bash -n macos/compile-c.sh
 
             echo "=== Stage 0: mirc + antt ==="
             (cd ../antt && CARGO_TARGET_DIR="$PWD/../rattle/build/mirc" cargo build --release --locked --manifest-path ../rattle/macos/mirc/Cargo.toml)
