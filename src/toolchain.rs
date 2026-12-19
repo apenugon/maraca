@@ -179,8 +179,8 @@ pub fn install(
 
     let dir = crate::registry::toolchain_dir(&rel.version, &rel.target);
 
-    // Handle source-built community toolchains such as macOS Apple Silicon (jiayaoqijia/rattle-arm).
-    if rel.build_mode == "source" || rel.target == "aarch64-darwin" {
+    // Handle source-built community toolchains ONLY when no prebuilt archive SHA is published.
+    if rel.build_mode == "source" && rel.archive_sha256.is_empty() {
         let repo = if !rel.source_repo.is_empty() {
             rel.source_repo.clone()
         } else if !rel.external_url.is_empty() {
@@ -250,7 +250,7 @@ pub fn install(
     let installed_archive_sha = fs::read_to_string(dir.join(".archive_sha256"))
         .ok()
         .map(|s| s.trim().to_string());
-    let has_bin = dir.join("build/rattle").is_file();
+    let has_bin = dir.join("build/rattle").is_file() || dir.join("rattle/build/native/rattle").is_file();
     let already = has_bin
         && installed_archive_sha
             .as_deref()
@@ -272,8 +272,14 @@ pub fn install(
         // Extract into a staging dir, then move into place atomically-ish.
         let staging = dir.with_file_name(format!(".{}.staging", dir.file_name().unwrap().to_string_lossy()));
         let _ = fs::remove_dir_all(&staging);
-        crate::archive::extract_tar_zst(&bytes, &staging)
-            .context("extracting toolchain archive")?;
+        // Auto-detect gzip (0x1f 0x8b) vs zstd (0x28 0xb5 0x2f 0xfd) so macOS bundles need zero zstd!
+        if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+            crate::archive::extract_tar_gz(&bytes, &staging)
+                .context("extracting .tar.gz toolchain archive")?;
+        } else {
+            crate::archive::extract_tar_zst(&bytes, &staging)
+                .context("extracting .tar.zst toolchain archive")?;
+        }
         verify_extracted(&staging, &rattle_sha256)?;
         let _ = fs::write(staging.join(".archive_sha256"), format!("{}\n", rel.archive_sha256));
         let _ = fs::remove_dir_all(&dir);
@@ -304,14 +310,18 @@ pub fn install(
 }
 
 fn verify_extracted(dir: &Path, expected_rattle_sha: &str) -> Result<()> {
-    let bin = dir.join("build/rattle");
-    if !bin.is_file() {
-        bail!("extracted archive has no build/rattle");
-    }
+    let bin = if dir.join("build/rattle").is_file() {
+        dir.join("build/rattle")
+    } else if dir.join("rattle/build/native/rattle").is_file() {
+        dir.join("rattle/build/native/rattle")
+    } else {
+        bail!("extracted archive has no build/rattle or rattle/build/native/rattle");
+    };
     let actual = crate::archive::hash_file(&bin)?;
     if !expected_rattle_sha.is_empty() && actual != expected_rattle_sha {
         bail!(
-            "extracted build/rattle sha256 mismatch: expected {} got {}",
+            "extracted {} sha256 mismatch: expected {} got {}",
+            bin.display(),
             expected_rattle_sha,
             actual
         );

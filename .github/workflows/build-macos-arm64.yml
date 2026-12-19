@@ -62,10 +62,11 @@ jobs:
             done
             PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
             export PATH
+            source bootstrap/steps.sh
+            # bootstrap/steps.sh sets RUSTC_WRAPPER for Linux musl; unset it AFTER sourcing!
             unset RUSTC_WRAPPER
             export MACOSX_DEPLOYMENT_TARGET=14.4
             export ANTT_CACHE_DIR="$PWD/build/native/antt-cache"
-            source bootstrap/steps.sh
             export PATH="$PWD/build/cargo/release:$PATH"
 
             native=build/native
