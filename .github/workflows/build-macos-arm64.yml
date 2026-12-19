@@ -74,9 +74,21 @@ jobs:
             cores=$(sysctl -n hw.ncpu)
             echo "Building on $cores Apple Silicon cores..."
 
+            # Patch compile-c.sh so `-fwrapv-pointer` (Clang 19+ / Xcode 17+) is only passed when
+            # supported by the installed Apple Clang — keeping macOS 14.4 & 15 (Xcode 16) compatible!
+            python3 - <<'PY'
+p = "macos/compile-c.sh"
+s = open(p).read()
+s = s.replace(" -fwrapv-pointer", "")
+probe = '\nif clang -fwrapv-pointer -x c -c /dev/null -o /dev/null 2>/dev/null; then flags+=(-fwrapv-pointer); fi\n'
+s = s.replace("\nprintf '%s\\0'", probe + "printf '%s\\0'")
+open(p, "w").write(s)
+PY
+            bash -n macos/compile-c.sh
+
             echo "=== Stage 0: mirc + antt ==="
             (cd ../antt && CARGO_TARGET_DIR="$PWD/../rattle/build/mirc" cargo build --release --locked --manifest-path ../rattle/macos/mirc/Cargo.toml)
-            (cd ../antt && cargo build --release --locked --package antt)
+            (cd ../antt && CARGO_PROFILE_RELEASE_LTO=thin cargo build --release --locked --package antt)
             generate_sources
             bootstrap/mounts/generate.sh
 
@@ -87,7 +99,7 @@ jobs:
             ln -sfn "$(realpath compiler/antt-facade)" "$folder/facade"
             cp macos/image/{Cargo.toml,lib.rs} ../antt/Cargo.lock "$folder/"
             cp "$native/stage2/antt.shims" "$folder/"
-            (cd ../antt && cargo rustc --release --manifest-path "../rattle/$folder/Cargo.toml" --example image)
+            (cd ../antt && CARGO_PROFILE_RELEASE_LTO=thin cargo rustc --release --manifest-path "../rattle/$folder/Cargo.toml" --example image)
             require_same_crates "$folder/Cargo.lock"
 
             rm -rf "$native/rattle.new.c" && mkdir -p "$native/rattle.new.c"
