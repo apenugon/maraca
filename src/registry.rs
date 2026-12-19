@@ -209,7 +209,7 @@ impl Registry {
             base: base.trim_end_matches('/').to_string(),
             token,
             agent: ureq::AgentBuilder::new()
-                .timeout(std::time::Duration::from_secs(120))
+                .timeout(std::time::Duration::from_secs(600))
                 .build(),
         }
     }

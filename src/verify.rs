@@ -52,12 +52,12 @@ fn is_hole_line(stripped: &str) -> bool {
         let before_ok = stripped[..i]
             .chars()
             .next_back()
-            .map(|c| !(c.is_alphanumeric() || c == '_' || c == ':'))
+            .map(|c| c.is_whitespace() || matches!(c, '(' | '[' | '{' | ',' | ';'))
             .unwrap_or(true);
         let after_ok = stripped[i + c.len_utf8()..]
             .chars()
             .next()
-            .map(|c| !(c.is_alphanumeric() || c == '_'))
+            .map(|c| c.is_whitespace() || matches!(c, ')' | ']' | '}' | ',' | ';'))
             .unwrap_or(true);
         if before_ok && after_ok {
             return true;
@@ -354,8 +354,9 @@ mod tests {
         let holed = "theorem bar : True\nproof\n  ?\n";
         assert_eq!(audit_contents(holed).proof_holes, 1);
 
-        // `?` glued to an identifier (e.g. `a?b`) is not a hole; `a : ?` is.
+        // `?` glued to an identifier or operator (e.g. `a?b`, `◌<?◌`, `◌≤?◌`) is not a hole; `exact ?` is.
         assert_eq!(audit_contents("check a?b\n").proof_holes, 0);
+        assert_eq!(audit_contents("infix 40 ◌<?◌\nabbrev pub ◌≤?◌ : ℕ → ℕ → Bool\n").proof_holes, 0);
         assert_eq!(audit_contents("exact ?\n").proof_holes, 1);
         assert_eq!(audit_contents("exact ? goal\n").proof_holes, 1);
     }

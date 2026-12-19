@@ -99,25 +99,66 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     } else {
         "rattle_library"
     };
+    let (has_rt, has_tests) = scan_rattle_src(&ctx.root.join("src"));
+    let include_tests = !has_rt || has_tests;
     let mut out = String::new();
     out.push_str(GENERATION_MARKER);
     out.push('\n');
-    out.push_str(&format!(
-        "load(\"@rattle//bazel:rules.bzl\", \"{}\", \"rattle_test\")\n\n",
-        rule
-    ));
+    if include_tests {
+        out.push_str(&format!(
+            "load(\"@rattle//bazel:rules.bzl\", \"{}\", \"rattle_test\")\n\n",
+            rule
+        ));
+    } else {
+        out.push_str(&format!(
+            "load(\"@rattle//bazel:rules.bzl\", \"{}\")\n\n",
+            rule
+        ));
+    }
     out.push_str("package(default_visibility = [\"//visibility:public\"])\n\n");
     out.push_str(&format!("{}(\n    name = \"{}\",\n    deps = [\n", rule, ctx.name));
     out.push_str("        \"@rattle//library/std\",\n");
     for (dep, _) in &ctx.deps {
         out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep));
     }
-    out.push_str("    ],\n)\n\n");
-    out.push_str(&format!(
-        "rattle_test(\n    name = \"{}_test\",\n    size = \"small\",\n    crate = \":{}\",\n)\n",
-        ctx.name, ctx.name
-    ));
+    out.push_str("    ],\n)\n");
+    if include_tests {
+        out.push_str(&format!(
+            "\nrattle_test(\n    name = \"{}_test\",\n    size = \"small\",\n    crate = \":{}\",\n)\n",
+            ctx.name, ctx.name
+        ));
+    }
     out
+}
+
+fn scan_rattle_src(dir: &Path) -> (bool, bool) {
+    let mut has_rt = false;
+    let mut has_tests = false;
+    let Ok(entries) = fs::read_dir(dir) else {
+        return (false, false);
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            let (r, t) = scan_rattle_src(&p);
+            has_rt |= r;
+            has_tests |= t;
+        } else if p.extension().and_then(|e| e.to_str()) == Some("rt") {
+            has_rt = true;
+            if !has_tests {
+                if let Ok(text) = fs::read_to_string(&p) {
+                    for line in text.lines() {
+                        let t = line.trim_start();
+                        if !t.starts_with("//") && t.contains("#[test]") {
+                            has_tests = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (has_rt, has_tests)
 }
 
 /// Whether the host appears to be NixOS (`/etc/NIXOS` exists).
