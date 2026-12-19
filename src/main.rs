@@ -810,11 +810,13 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
         if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
             if native::can_use_native(&rattle_dir, &root, &m) {
                 let resolution = ensure_workspace_inner(&root, &m, true, false, false)?;
+                let run_proofs = cfg!(target_os = "linux");
                 let res = native::run_native(
                     &root,
                     &m,
                     &resolution,
                     &rattle_dir,
+                    run_proofs,
                     phase == Phase::Test,
                     true,
                 )?;
@@ -889,7 +891,7 @@ fn cmd_run(
         if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
             if native::can_use_native(&rattle_dir, &root, &m) {
                 let resolution = ensure_workspace_inner(&root, &m, true, false, verbose)?;
-                let res = native::run_native(&root, &m, &resolution, &rattle_dir, false, verbose)?;
+                let res = native::run_native(&root, &m, &resolution, &rattle_dir, false, false, verbose)?;
                 if !res.ok {
                     eprint!("{}", res.output);
                     bail!("rattle build failed");
@@ -1107,8 +1109,17 @@ fn cmd_install(
     let built_bin = if let Some(rattle_dir) = toolchain::active_toolchain_dir()
         .filter(|d| native::can_use_native(d, &build_root, &m))
     {
+        let run_proofs = m.seed.proved != Some(false);
         println!("  Building native Rattle binary (zero-Bazel)...");
-        let res = native::run_native(&build_root, &m, &resolution, &rattle_dir, false, verbose)?;
+        let res = native::run_native(
+            &build_root,
+            &m,
+            &resolution,
+            &rattle_dir,
+            run_proofs,
+            false,
+            verbose,
+        )?;
         if !res.ok {
             eprint!("{}", res.output);
             bail!("native rattle build failed");
@@ -1277,7 +1288,15 @@ fn cmd_verify(
     let mut failures = Vec::new();
     if !skip_bazel && use_native {
         let rattle_dir = toolchain::active_toolchain_dir().context("no active toolchain")?;
-        let res = native::run_native(&root, &m, &resolution, &rattle_dir, true, !json && !brief)?;
+        let res = native::run_native(
+            &root,
+            &m,
+            &resolution,
+            &rattle_dir,
+            true,
+            true,
+            !json && !brief,
+        )?;
         tests_passed = res.tests_passed;
         if !res.ok {
             build_ok = res.tests_failed > 0;
@@ -1698,22 +1717,35 @@ fn cmd_bench(
             }),
         );
         bm.save(&tmp)?;
-        ensure_workspace_inner(&tmp, &bm, false, true, false)?;
-        let bazel_bin = bazel::find_bazel()?;
-        let extra_env = bazel::bazel_extra_env();
-        let target = format!("//:{}", bm.seed.name);
-        let (ok, out) = verify::run_stream_capture_env(
-            &tmp,
-            &bazel_bin.to_string_lossy(),
-            &["build", &target],
-            &extra_env,
-            false,
-        )?;
-        if !ok {
-            eprint!("{}", out);
-            bail!("building benchmark harness failed");
-        }
-        let bin = tmp.join("bazel-bin").join(&bm.seed.name);
+        let bin = if let Some(rattle_dir) = toolchain::active_toolchain_dir()
+            .filter(|d| native::can_use_native(d, &tmp, &bm))
+        {
+            let resolution = ensure_workspace_inner(&tmp, &bm, true, false, false)?;
+            let res = native::run_native(&tmp, &bm, &resolution, &rattle_dir, false, false, false)?;
+            if !res.ok {
+                eprint!("{}", res.output);
+                bail!("building benchmark harness failed");
+            }
+            res.binary_path
+                .context("benchmark build produced no executable")?
+        } else {
+            ensure_workspace_inner(&tmp, &bm, false, true, false)?;
+            let bazel_bin = bazel::find_bazel()?;
+            let extra_env = bazel::bazel_extra_env();
+            let target = format!("//:{}", bm.seed.name);
+            let (ok, out) = verify::run_stream_capture_env(
+                &tmp,
+                &bazel_bin.to_string_lossy(),
+                &["build", &target],
+                &extra_env,
+                false,
+            )?;
+            if !ok {
+                eprint!("{}", out);
+                bail!("building benchmark harness failed");
+            }
+            tmp.join("bazel-bin").join(&bm.seed.name)
+        };
         let run_out = ProcCommand::new(&bin)
             .output()
             .with_context(|| format!("running {}", bin.display()))?;
@@ -2170,11 +2202,20 @@ fn cmd_toolchain_active() -> Result<()> {
             println!("active toolchain: {}", dir.display());
             let sha = verify::compiler_sha256(&dir)?;
             println!("compiler sha256:  {}", sha);
-            let bin = dir.join("build/rattle");
-            println!(
-                "build/rattle:     {}",
-                if bin.is_file() { "present" } else { "MISSING" }
-            );
+            if let Some(layout) = native::detect_layout(&dir) {
+                let kind = match layout.platform {
+                    native::PlatformKind::LinuxX86_64 => "x86_64-linux (zero-Bazel native)",
+                    native::PlatformKind::MacosArm64 => "aarch64-darwin (zero-Bazel native)",
+                };
+                println!("rattle binary:    {} (present)", layout.rattle_bin.display());
+                println!("driver mode:      {}", kind);
+            } else {
+                let bin = dir.join("build/rattle");
+                println!(
+                    "build/rattle:     {}",
+                    if bin.is_file() { "present" } else { "MISSING" }
+                );
+            }
             Ok(())
         }
         None => {

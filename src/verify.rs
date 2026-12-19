@@ -134,16 +134,22 @@ pub fn audit_project(root: &Path) -> Result<Audit> {
 }
 
 /// SHA-256 of the Rattle compiler binary inside the active toolchain
-/// (`<toolchain>/build/rattle`).
+/// (`<toolchain>/build/rattle` on Linux x86-64, or
+/// `<toolchain>/rattle/build/native/rattle` on macOS Apple Silicon).
 pub fn compiler_sha256(rattle_dir: &Path) -> Result<String> {
-    let bin = rattle_dir.join("build/rattle");
-    if bin.is_file() {
-        crate::archive::hash_file(&bin)
-    } else {
-        // Fall back to an empty digest so certificates remain computable for
-        // projects that have not installed a toolchain yet.
-        Ok(crate::archive::hash_bytes(b""))
+    for rel in [
+        "build/rattle",
+        "rattle/build/native/rattle",
+        "build/native/rattle",
+    ] {
+        let bin = rattle_dir.join(rel);
+        if bin.is_file() {
+            return crate::archive::hash_file(&bin);
+        }
     }
+    // Fall back to an empty digest so certificates remain computable for
+    // projects that have not installed a toolchain yet.
+    Ok(crate::archive::hash_bytes(b""))
 }
 
 /// The machine-readable Verification Certificate.
