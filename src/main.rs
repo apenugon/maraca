@@ -1132,6 +1132,34 @@ fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool) -> Result
             println!("  deps: {}", names.join(", "));
         }
     }
+    if let Some(ps) = iface.get("proof_summary") {
+        if let Some(label) = ps["proof_tier_label"].as_str() {
+            println!("\nProof Tier: {}", label);
+        }
+        if let Some(expl) = ps["proof_tier_explanation"].as_str() {
+            if !expl.is_empty() {
+                println!("  {}", expl);
+            }
+        }
+        if let Some(gs) = ps["guarantees"].as_array() {
+            println!("\nWhat Is Proven:");
+            for g in gs {
+                if let Some(s) = g.as_str() {
+                    println!("  ✓ {}", s);
+                }
+            }
+        }
+        if let Some(np) = ps["not_proven"].as_array() {
+            if !np.is_empty() {
+                println!("\nScope / Not Proved by AnTT:");
+                for n in np {
+                    if let Some(s) = n.as_str() {
+                        println!("  ℹ {}", s);
+                    }
+                }
+            }
+        }
+    }
     if let Some(exports) = iface["exports"].as_array() {
         for file_obj in exports {
             let file = file_obj["file"].as_str().unwrap_or("src/lib.rt");
