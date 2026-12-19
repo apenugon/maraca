@@ -1,0 +1,396 @@
+//! Static proof audit and the Verification Certificate.
+//!
+//! `maraca verify` / `maraca shake` counts proof holes, admitted axioms and
+//! unproved modules across the project's `.antt` spec and proof files, builds
+//! and tests via Bazel, and prints a formatted certificate (or JSON).
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::{Context, Result};
+use serde::Serialize;
+
+/// Result of the static Antt audit.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Audit {
+    /// `.antt` files under `specs/`.
+    pub spec_files: u32,
+    /// `.antt` files under `proofs/`.
+    pub proof_files: u32,
+    /// Files with at least one unproved module (`proved = False` /
+    /// `unproved` marker).
+    pub unproved_modules: u32,
+    /// Standalone `?` proof holes.
+    pub proof_holes: u32,
+    /// Explicitly admitted axioms.
+    pub axioms: u32,
+}
+
+impl Audit {
+    pub fn proved(&self) -> bool {
+        self.unproved_modules == 0 && self.proof_holes == 0 && self.axioms == 0
+    }
+}
+
+/// Strip `--` line comments (respecting nothing fancy — Antt uses `--`).
+fn strip_comments(line: &str) -> &str {
+    match line.find("--") {
+        Some(i) => &line[..i],
+        None => line,
+    }
+}
+
+/// A `?` counts as a proof hole when it stands alone as a proof term:
+/// the line contains `?` with no identifier immediately before or after it.
+fn is_hole_line(stripped: &str) -> bool {
+    for (i, c) in stripped.char_indices() {
+        if c != '?' {
+            continue;
+        }
+        let before_ok = stripped[..i]
+            .chars()
+            .next_back()
+            .map(|c| !(c.is_alphanumeric() || c == '_' || c == ':'))
+            .unwrap_or(true);
+        let after_ok = stripped[i + c.len_utf8()..]
+            .chars()
+            .next()
+            .map(|c| !(c.is_alphanumeric() || c == '_'))
+            .unwrap_or(true);
+        if before_ok && after_ok {
+            return true;
+        }
+    }
+    false
+}
+
+/// Audit a single `.antt` file's contents.
+pub fn audit_contents(text: &str) -> Audit {
+    let mut a = Audit::default();
+    let mut unproved = false;
+    for line in text.lines() {
+        let s = strip_comments(line);
+        let lower = s.to_lowercase();
+        if lower.contains("proved") && (lower.contains("false") || lower.contains("unproved")) {
+            unproved = true;
+        }
+        a.axioms += lower.matches("axiom").count() as u32;
+        if is_hole_line(s) {
+            a.proof_holes += 1;
+        }
+    }
+    if unproved {
+        a.unproved_modules = 1;
+    }
+    a
+}
+
+/// Collect every `.antt` file under `dir` (skipping `bazel-*`, `.git`,
+/// `target`).
+pub fn collect_antt_files(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let walker = walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_entry(|e| {
+            let name = e.file_name().to_string_lossy();
+            !(name.starts_with("bazel-") || name == ".git" || name == "target")
+        });
+    for entry in walker.flatten() {
+        if entry.file_type().is_file() && entry.path().extension().map(|x| x == "antt").unwrap_or(false)
+        {
+            out.push(entry.path().to_path_buf());
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Audit the whole project directory.
+pub fn audit_project(root: &Path) -> Result<Audit> {
+    let mut total = Audit::default();
+    for f in collect_antt_files(root) {
+        let text = fs::read_to_string(&f)
+            .with_context(|| format!("reading {}", f.display()))?;
+        let rel = f.strip_prefix(root).unwrap_or(&f);
+        let is_spec = rel.components().next().map(|c| c.as_os_str() == "specs").unwrap_or(false);
+        let is_proof = rel
+            .components()
+            .next()
+            .map(|c| c.as_os_str() == "proofs")
+            .unwrap_or(false);
+        if is_spec {
+            total.spec_files += 1;
+        } else if is_proof {
+            total.proof_files += 1;
+        }
+        let a = audit_contents(&text);
+        total.unproved_modules += a.unproved_modules;
+        total.proof_holes += a.proof_holes;
+        total.axioms += a.axioms;
+    }
+    Ok(total)
+}
+
+/// SHA-256 of the Rattle compiler binary inside the active toolchain
+/// (`<toolchain>/build/rattle`).
+pub fn compiler_sha256(rattle_dir: &Path) -> Result<String> {
+    let bin = rattle_dir.join("build/rattle");
+    if bin.is_file() {
+        crate::archive::hash_file(&bin)
+    } else {
+        // Fall back to an empty digest so certificates remain computable for
+        // projects that have not installed a toolchain yet.
+        Ok(crate::archive::hash_bytes(b""))
+    }
+}
+
+/// The machine-readable Verification Certificate.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct Certificate {
+    pub seed: String,
+    pub version: String,
+    pub proved: bool,
+    pub axioms: u32,
+    pub unproved_modules: u32,
+    pub proof_holes: u32,
+    pub spec_files: u32,
+    pub proof_files: u32,
+    pub tests_passed: u32,
+    pub rattle_version: String,
+    pub compiler_sha256: String,
+    pub verified_at: String,
+    pub build_ok: bool,
+    pub test_ok: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failures: Vec<String>,
+}
+
+impl Certificate {
+    /// Does this certificate certify a fully-verified seed?
+    pub fn is_valid(&self) -> bool {
+        self.proved && self.build_ok && self.test_ok && self.failures.is_empty()
+    }
+}
+
+/// Count passing tests from `bazel test //... --test_output=all` output.
+/// Prefers individual Rattle unit-test summary lines (`19 passed, 0 failed`);
+/// falls back to counting Bazel `PASSED` test targets (e.g. for AnTT roots).
+pub fn count_passed_tests(output: &str) -> u32 {
+    let mut unit_passed: u32 = 0;
+    let mut targets = BTreeSet::new();
+    for line in output.lines() {
+        let l = line.trim();
+        if let Some(rest) = l.strip_suffix(" failed") {
+            if let Some((left, _)) = rest.split_once(" passed, ") {
+                if let Ok(n) = left.trim().parse::<u32>() {
+                    unit_passed += n;
+                }
+            }
+        }
+        if l.contains("PASSED") && l.contains("_test") {
+            if let Some(target) = l.split_whitespace().next() {
+                targets.insert(target.to_string());
+            }
+        }
+    }
+    if unit_passed > 0 {
+        unit_passed
+    } else {
+        targets.len() as u32
+    }
+}
+
+/// Run a command in `dir`, capturing stdout+stderr merged.
+pub fn run_capture(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
+    let out = Command::new(program)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .with_context(|| format!("spawning {} {:?}", program, args))?;
+    let mut text = String::from_utf8_lossy(&out.stdout).to_string();
+    text.push_str(&String::from_utf8_lossy(&out.stderr));
+    Ok((out.status.success(), text))
+}
+
+/// Render the human-readable certificate.
+pub fn render_certificate(cert: &Certificate) -> String {
+    let bar = "=".repeat(62);
+    let mut out = String::new();
+    out.push_str(&format!("\n{}\n", bar));
+    out.push_str("          MARACA VERIFICATION CERTIFICATE\n");
+    out.push_str(&format!("{}\n", bar));
+    out.push_str(&format!(
+        "  Seed:            {} v{}\n",
+        cert.seed, cert.version
+    ));
+    out.push_str(&format!(
+        "  Status:          {}\n",
+        if cert.is_valid() { "VERIFIED ✔" } else { "NOT VERIFIED ✘" }
+    ));
+    out.push_str(&format!("{}\n", bar));
+    out.push_str(&format!(
+        "  proved           : {}\n",
+        cert.proved
+    ));
+    out.push_str(&format!("  axioms           : {}\n", cert.axioms));
+    out.push_str(&format!(
+        "  unproved modules : {}\n",
+        cert.unproved_modules
+    ));
+    out.push_str(&format!("  proof holes      : {}\n", cert.proof_holes));
+    out.push_str(&format!("  spec files       : {}\n", cert.spec_files));
+    out.push_str(&format!("  proof files      : {}\n", cert.proof_files));
+    out.push_str(&format!(
+        "  tests passed     : {}\n",
+        cert.tests_passed
+    ));
+    out.push_str(&format!(
+        "  bazel build      : {}\n",
+        if cert.build_ok { "ok" } else { "FAILED" }
+    ));
+    out.push_str(&format!(
+        "  bazel test       : {}\n",
+        if cert.test_ok { "ok" } else { "FAILED" }
+    ));
+    out.push_str(&format!(
+        "  rattle version   : {}\n",
+        cert.rattle_version
+    ));
+    out.push_str(&format!(
+        "  compiler sha256  : {}\n",
+        cert.compiler_sha256
+    ));
+    out.push_str(&format!("  verified at      : {}\n", cert.verified_at));
+    if !cert.failures.is_empty() {
+        out.push_str(&format!("{}\n", bar));
+        for f in &cert.failures {
+            out.push_str(&format!("  ✘ {}\n", f));
+        }
+    }
+    out.push_str(&format!("{}\n", bar));
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use chrono::Utc;
+
+    #[test]
+    fn detects_proof_holes() {
+        let clean = "theorem foo : True\nproof\n  intro x\n  trivial\n";
+        assert_eq!(audit_contents(clean).proof_holes, 0);
+
+        let holed = "theorem bar : True\nproof\n  ?\n";
+        assert_eq!(audit_contents(holed).proof_holes, 1);
+
+        // `?` glued to an identifier (e.g. `a?b`) is not a hole; `a : ?` is.
+        assert_eq!(audit_contents("check a?b\n").proof_holes, 0);
+        assert_eq!(audit_contents("exact ?\n").proof_holes, 1);
+        assert_eq!(audit_contents("exact ? goal\n").proof_holes, 1);
+    }
+
+    #[test]
+    fn comments_ignored() {
+        let text = "-- axiom of choice, we promise\ntheorem t : True := ? -- hole\n";
+        let a = audit_contents(text);
+        // The `axiom` word is inside a comment -> not counted.
+        assert_eq!(a.axioms, 0);
+        assert_eq!(a.proof_holes, 1);
+    }
+
+    #[test]
+    fn counts_axioms_and_unproved() {
+        let a = audit_contents("admit axiom sorry_count\naxiom nat_zero : Nat\n");
+        assert_eq!(a.axioms, 2);
+        let u = audit_contents("module Foo\nproved = False\n");
+        assert_eq!(u.unproved_modules, 1);
+        assert!(u.proved() == false);
+    }
+
+    #[test]
+    fn proved_flag() {
+        let mut a = Audit::default();
+        assert!(a.proved());
+        a.axioms = 1;
+        assert!(!a.proved());
+    }
+
+    #[test]
+    fn audit_project_counts_spec_and_proof_files() {
+        let d = std::env::temp_dir().join("maraca-test-audit");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("specs")).unwrap();
+        fs::create_dir_all(d.join("proofs")).unwrap();
+        fs::create_dir_all(d.join("bazel-out/specs")).unwrap();
+        fs::write(d.join("specs/Lib.antt"), "spec here\n").unwrap();
+        fs::write(d.join("proofs/Lib.antt"), "proof here\n").unwrap();
+        fs::write(d.join("bazel-out/specs/Junk.antt"), "junk ?\n").unwrap();
+        let a = audit_project(&d).unwrap();
+        assert_eq!(a.spec_files, 1);
+        assert_eq!(a.proof_files, 1);
+        assert_eq!(a.proof_holes, 0); // bazel-out excluded
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn counts_passed_tests() {
+        let out = "//t:a_test PASSED in 0.1s\n//t:b_test PASSED in 0.2s\n//t:a_test PASSED in 0.1s\n//t:lib build clean\n";
+        assert_eq!(count_passed_tests(out), 2);
+        assert_eq!(count_passed_tests("nothing"), 0);
+    }
+
+    #[test]
+    fn certificate_rendering_and_json() {
+        let cert = Certificate {
+            seed: "fin_money".into(),
+            version: "0.1.0".into(),
+            proved: true,
+            axioms: 0,
+            unproved_modules: 0,
+            proof_holes: 0,
+            spec_files: 1,
+            proof_files: 1,
+            tests_passed: 3,
+            rattle_version: "0.1.0".into(),
+            compiler_sha256: "ab".into(),
+            verified_at: Utc::now().to_rfc3339(),
+            build_ok: true,
+            test_ok: true,
+            failures: vec![],
+        };
+        assert!(cert.is_valid());
+        let text = render_certificate(&cert);
+        assert!(text.contains("VERIFIED"));
+        assert!(text.contains("fin_money"));
+        let json = serde_json::to_string(&cert).unwrap();
+        assert!(json.contains("\"proved\":true"));
+
+        let mut bad = cert.clone();
+        bad.axioms = 2;
+        bad.failures.push("2 axioms admitted".into());
+        assert!(!bad.is_valid());
+        assert!(render_certificate(&bad).contains("NOT VERIFIED"));
+    }
+
+    #[test]
+    fn compiler_sha_missing_binary() {
+        let d = std::env::temp_dir().join("maraca-test-compiler");
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        // No build/rattle -> empty digest.
+        assert_eq!(
+            compiler_sha256(&d).unwrap(),
+            crate::archive::hash_bytes(b"")
+        );
+        fs::create_dir_all(d.join("build")).unwrap();
+        fs::write(d.join("build/rattle"), b"bin").unwrap();
+        assert_eq!(
+            compiler_sha256(&d).unwrap(),
+            crate::archive::hash_bytes(b"bin")
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+}

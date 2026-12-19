@@ -1,0 +1,531 @@
+//! Registry HTTP client for the maraca-registry wire protocol.
+//!
+//! Everything talks to a base URL (default `https://maraca.dev`), overridable
+//! per-command via `--registry` or the `MARACA_REGISTRY` env var.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+use anyhow::{bail, Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_REGISTRY: &str = "https://maraca.dev";
+
+/// Resolve the registry URL: explicit flag > `MARACA_REGISTRY` env > config file.
+pub fn resolve_registry(flag: Option<&str>, config: Option<&Config>) -> String {
+    if let Some(v) = flag {
+        return v.trim_end_matches('/').to_string();
+    }
+    if let Ok(v) = std::env::var("MARACA_REGISTRY") {
+        if !v.trim().is_empty() {
+            return v.trim_end_matches('/').to_string();
+        }
+    }
+    if let Some(c) = config.and_then(|c| c.registry.as_deref()) {
+        return c.trim_end_matches('/').to_string();
+    }
+    DEFAULT_REGISTRY.to_string()
+}
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Health {
+    pub status: String,
+    pub total_seeds: u64,
+    pub verified_seeds: u64,
+    pub total_downloads: u64,
+    pub toolchains: u64,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedSummary {
+    pub name: String,
+    pub latest_version: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub downloads: u64,
+    #[serde(default, alias = "proved")]
+    pub verified: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedSearchResponse {
+    pub seeds: Vec<SeedSummary>,
+    pub total: usize,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedVersionDetail {
+    pub version: String,
+    #[serde(default)]
+    pub edition: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default)]
+    pub dependencies: Vec<DepSummary>,
+    #[serde(default)]
+    pub verification: Option<Verification>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct DepSummary {
+    pub name: String,
+    #[serde(default)]
+    pub version_req: String,
+    #[serde(default)]
+    pub optional: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct Verification {
+    pub proved: bool,
+    #[serde(default)]
+    pub axioms: u32,
+    #[serde(default)]
+    pub unproved_modules: u32,
+    #[serde(default)]
+    pub proof_holes: u32,
+    #[serde(default)]
+    pub spec_files: u32,
+    #[serde(default)]
+    pub proof_files: u32,
+    #[serde(default)]
+    pub tests_passed: u32,
+    #[serde(default)]
+    pub rattle_version: String,
+    #[serde(default)]
+    pub compiler_sha256: String,
+    #[serde(default)]
+    pub verified_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedDetail {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default)]
+    pub license: String,
+    #[serde(default)]
+    pub repository: String,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+    #[serde(default)]
+    pub downloads: u64,
+    pub latest_version: String,
+    #[serde(default)]
+    pub versions: Vec<SeedVersionDetail>,
+    #[serde(default)]
+    pub readme: String,
+}
+
+/// `PUT /api/v1/seeds/publish` request body.
+#[derive(Debug, Clone, Serialize)]
+pub struct PublishRequest {
+    pub name: String,
+    pub version: String,
+    pub edition: String,
+    pub kind: String,
+    pub description: String,
+    pub license: String,
+    pub repository: String,
+    pub keywords: Vec<String>,
+    pub readme: String,
+    pub dependencies: Vec<DepSummary>,
+    pub verification: Verification,
+    pub tarball_base64: String,
+    pub tarball_sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PublishResponse {
+    #[allow(dead_code)] // part of the wire protocol
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ToolchainRelease {
+    pub version: String,
+    pub target: String,
+    pub rattle_sha256: String,
+    #[serde(default)]
+    pub antt_sha256: String,
+    pub archive_sha256: String,
+    pub size_bytes: u64,
+    #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
+    pub download_url: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ToolchainListResponse {
+    pub toolchains: Vec<ToolchainRelease>,
+}
+
+// ---------------------------------------------------------------------------
+// Client
+// ---------------------------------------------------------------------------
+
+pub struct Registry {
+    pub base: String,
+    token: Option<String>,
+    agent: ureq::Agent,
+}
+
+impl Registry {
+    pub fn new(base: &str, token: Option<String>) -> Registry {
+        Registry {
+            base: base.trim_end_matches('/').to_string(),
+            token,
+            agent: ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_secs(120))
+                .build(),
+        }
+    }
+
+    fn request(&self, method: &str, path: &str) -> ureq::Request {
+        let req = self.agent.request(method, &format!("{}{}", self.base, path));
+        match &self.token {
+            Some(t) => req.set("Authorization", &format!("Bearer {}", t)),
+            None => req,
+        }
+    }
+
+    fn get_json<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
+        let resp = self
+            .request("GET", path)
+            .call()
+            .with_context(|| format!("GET {}/{}", self.base, path))?;
+        let body: T = resp
+            .into_json::<T>()
+            .with_context(|| format!("decoding JSON from GET {}", path))?;
+        Ok(body)
+    }
+
+    pub fn health(&self) -> Result<Health> {
+        self.get_json("/api/v1/health")
+    }
+
+    pub fn search(&self, query: &str, verified_only: bool) -> Result<SeedSearchResponse> {
+        let mut q: BTreeMap<String, String> = BTreeMap::new();
+        if !query.is_empty() {
+            q.insert("q".into(), query.to_string());
+        }
+        if verified_only {
+            q.insert("verified".into(), "true".to_string());
+        }
+        let qs: Vec<String> = q
+            .into_iter()
+            .map(|(k, v)| format!("{}={}", k, urlencode(&v)))
+            .collect();
+        let path = if qs.is_empty() {
+            "/api/v1/seeds".to_string()
+        } else {
+            format!("/api/v1/seeds?{}", qs.join("&"))
+        };
+        self.get_json(&path)
+    }
+
+    pub fn seed_detail(&self, name: &str) -> Result<SeedDetail> {
+        self.get_json(&format!("/api/v1/seeds/{}", urlencode(name)))
+    }
+
+    /// Download a seed tarball; returns `(bytes, sha256_hex)` with the
+    /// `X-Seed-Sha256` header verified when present.
+    pub fn download_seed(&self, name: &str, version: &str) -> Result<(Vec<u8>, String)> {
+        let path = format!(
+            "/api/v1/seeds/{}/{}/download",
+            urlencode(name),
+            urlencode(version)
+        );
+        let resp = self
+            .request("GET", &path)
+            .call()
+            .with_context(|| format!("GET {}/{}", self.base, path))?;
+        let expected = resp
+            .header("X-Seed-Sha256")
+            .map(|h| h.trim().to_lowercase());
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        resp.into_reader()
+            .read_to_end(&mut bytes)
+            .context("reading seed tarball")?;
+        let actual = crate::archive::hash_bytes(&bytes);
+        if let Some(exp) = expected {
+            if !exp.is_empty() && exp != actual {
+                bail!(
+                    "seed {}:{} sha256 mismatch: header {} vs actual {}",
+                    name,
+                    version,
+                    exp,
+                    actual
+                );
+            }
+        }
+        Ok((bytes, actual))
+    }
+
+    pub fn publish(&self, req: &PublishRequest) -> Result<PublishResponse> {
+        let resp = self
+            .request("PUT", "/api/v1/seeds/publish")
+            .set("Content-Type", "application/json")
+            .send_json(req)
+            .context("PUT /api/v1/seeds/publish")?;
+        let body: PublishResponse = resp
+            .into_json()
+            .context("decoding publish response")?;
+        Ok(body)
+    }
+
+    pub fn toolchains(&self) -> Result<ToolchainListResponse> {
+        self.get_json("/api/v1/toolchains")
+    }
+
+    /// Upload a toolchain `.tar.zst` bundle.
+    pub fn publish_toolchain(
+        &self,
+        version: &str,
+        target: &str,
+        body: &[u8],
+        rattle_sha256: &str,
+        antt_sha256: &str,
+        archive_sha256: &str,
+    ) -> Result<()> {
+        self.request("PUT", &format!("/api/v1/toolchains/{}/{}", urlencode(version), urlencode(target)))
+            .set("Content-Type", "application/zstd")
+            .set("X-Rattle-Sha256", rattle_sha256)
+            .set("X-Antt-Sha256", antt_sha256)
+            .set("X-Archive-Sha256", archive_sha256)
+            .send_bytes(body)
+            .with_context(|| {
+                format!(
+                    "PUT {}/api/v1/toolchains/{}/{}",
+                    self.base,
+                    version,
+                    target
+                )
+            })?;
+        Ok(())
+    }
+
+    /// Download a toolchain bundle, verifying the SHA-256 announced in
+    /// `GET /api/v1/toolchains`.
+    pub fn download_toolchain(&self, rel: &ToolchainRelease) -> Result<Vec<u8>> {
+        let path = format!(
+            "/api/v1/toolchains/{}/{}/download",
+            urlencode(&rel.version),
+            urlencode(&rel.target)
+        );
+        let resp = self
+            .request("GET", &path)
+            .call()
+            .with_context(|| format!("GET {}/{}", self.base, path))?;
+        let mut bytes = Vec::new();
+        use std::io::Read;
+        resp.into_reader()
+            .read_to_end(&mut bytes)
+            .context("reading toolchain archive")?;
+        let actual = crate::archive::hash_bytes(&bytes);
+        if actual != rel.archive_sha256 {
+            bail!(
+                "toolchain {}:{} archive sha256 mismatch: registry {} vs actual {}",
+                rel.version,
+                rel.target,
+                rel.archive_sha256,
+                actual
+            );
+        }
+        Ok(bytes)
+    }
+}
+
+/// Minimal percent-encoding for path/query segments.
+fn urlencode(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{:02X}", b)),
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// ~/.maraca/config.toml
+// ---------------------------------------------------------------------------
+
+/// The on-disk maraca config.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub registry: Option<String>,
+    pub token: Option<String>,
+    /// Name (`rattle-<version>-<target>`) of the active toolchain directory.
+    pub active_toolchain: Option<String>,
+}
+
+impl Config {
+    pub fn path() -> PathBuf {
+        maraca_home().join("config.toml")
+    }
+
+    pub fn load() -> Config {
+        let p = Config::path();
+        match fs::read_to_string(&p) {
+            Ok(text) => toml::from_str(&text).unwrap_or_default(),
+            Err(_) => Config::default(),
+        }
+    }
+
+    pub fn save(&self) -> Result<()> {
+        let dir = maraca_home();
+        fs::create_dir_all(&dir).context("creating ~/.maraca")?;
+        let text = toml::to_string_pretty(self).context("serializing config.toml")?;
+        fs::write(Config::path(), text).context("writing ~/.maraca/config.toml")
+    }
+
+    /// Set (or clear) the active toolchain entry and persist.
+    pub fn set_active(&mut self, name: &str) -> Result<()> {
+        self.active_toolchain = Some(name.to_string());
+        self.save()
+    }
+}
+
+/// `~/.maraca`, honoring `MARACA_HOME` for tests.
+pub fn maraca_home() -> PathBuf {
+    if let Ok(h) = std::env::var("MARACA_HOME") {
+        if !h.is_empty() {
+            return PathBuf::from(h);
+        }
+    }
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
+    PathBuf::from(home).join(".maraca")
+}
+
+pub fn toolchains_dir() -> PathBuf {
+    maraca_home().join("toolchains")
+}
+
+pub fn seeds_cache_dir() -> PathBuf {
+    maraca_home().join("cache").join("seeds")
+}
+
+/// Directory of an installed toolchain.
+pub fn toolchain_dir(version: &str, target: &str) -> PathBuf {
+    toolchains_dir().join(format!("rattle-{}-{}", version, target))
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Serializes tests that mutate process-global env vars.
+    pub(crate) fn env_lock() -> &'static Mutex<()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn urlencode_basics() {
+        assert_eq!(urlencode("fin_money"), "fin_money");
+        assert_eq!(urlencode("a b"), "a%20b");
+        assert_eq!(urlencode("0.1.0"), "0.1.0");
+        assert_eq!(urlencode("x/y"), "x%2Fy");
+    }
+
+    #[test]
+    fn registry_resolution_priority() {
+        assert_eq!(
+            resolve_registry(Some("http://flag/"), None),
+            "http://flag"
+        );
+        assert_eq!(resolve_registry(None, None), DEFAULT_REGISTRY);
+    }
+
+    #[test]
+    fn config_roundtrip() {
+        let _g = env_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join("maraca-test-config");
+        let _ = fs::remove_dir_all(&dir);
+        std::env::set_var("MARACA_HOME", &dir);
+        let mut c = Config {
+            registry: Some("http://127.0.0.1:8787".into()),
+            token: Some("tok".into()),
+            active_toolchain: None,
+        };
+        c.save().unwrap();
+        let loaded = Config::load();
+        assert_eq!(loaded.registry.as_deref(), Some("http://127.0.0.1:8787"));
+        assert_eq!(loaded.token.as_deref(), Some("tok"));
+        c.set_active("rattle-0.1.0-x86_64-linux").unwrap();
+        let loaded = Config::load();
+        assert_eq!(
+            loaded.active_toolchain.as_deref(),
+            Some("rattle-0.1.0-x86_64-linux")
+        );
+        std::env::remove_var("MARACA_HOME");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn toolchain_dir_layout() {
+        let _g = env_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join("maraca-test-home2");
+        std::env::set_var("MARACA_HOME", &dir);
+        assert_eq!(
+            toolchain_dir("0.1.0", "x86_64-linux"),
+            dir.join("toolchains/rattle-0.1.0-x86_64-linux")
+        );
+        assert_eq!(
+            seeds_cache_dir(),
+            dir.join("cache/seeds")
+        );
+        std::env::remove_var("MARACA_HOME");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wire_types_deserialize() {
+        let health: Health = serde_json::from_str(
+            r#"{"status":"ok","total_seeds":3,"verified_seeds":1,"total_downloads":9,"toolchains":1}"#,
+        )
+        .unwrap();
+        assert_eq!(health.total_seeds, 3);
+
+        let detail: SeedDetail = serde_json::from_str(
+            r#"{"name":"s","description":"d","license":"Apache-2.0","repository":"",
+                "keywords":[],"downloads":0,"latest_version":"0.1.0","versions":[],"readme":""}"#,
+        )
+        .unwrap();
+        assert_eq!(detail.name, "s");
+
+        let rel: ToolchainRelease = serde_json::from_str(
+            r#"{"version":"0.1.0","target":"x86_64-linux","rattle_sha256":"aa",
+                "antt_sha256":"bb","archive_sha256":"cc","size_bytes":10,
+                "published_at":"","download_url":""}"#,
+        )
+        .unwrap();
+        assert_eq!(rel.version, "0.1.0");
+    }
+}

@@ -1,0 +1,452 @@
+//! Toolchain packaging, publishing, installation and resolution.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use serde::Serialize;
+
+use crate::registry::{Registry, ToolchainRelease};
+
+/// Files and directories bundled into a toolchain archive: exactly what a
+/// downstream seed needs to build & verify with Rattle + Antt.
+pub const TOOLCHAIN_FILES: &[&str] = &[
+    "build/rattle",
+    "build/cargo/release/antt",
+    "bazel",
+    "library",
+    "logic",
+    "antt",
+    "third_party",
+    "MODULE.bazel",
+    "MODULE.bazel.lock",
+    "BUILD.bazel",
+    "REPO.bazel",
+    ".bazelrc",
+    ".bazelversion",
+    "LICENSE",
+    "NOTICE",
+    "user.bazelrc",
+];
+
+/// Default build target triple.
+pub fn default_target() -> String {
+    if cfg!(target_os = "linux") && cfg!(target_arch = "x86_64") {
+        "x86_64-linux".to_string()
+    } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        "aarch64-darwin".to_string()
+    } else {
+        // Best effort via rustc's host triple.
+        match std::process::Command::new("rustc")
+            .args(["-vV"])
+            .output()
+        {
+            Ok(out) => {
+                let text = String::from_utf8_lossy(&out.stdout).to_string();
+                text.lines()
+                    .find(|l| l.starts_with("host: "))
+                    .and_then(|l| l.strip_prefix("host: "))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_else(|| "x86_64-unknown-linux-gnu".to_string())
+            }
+            Err(_) => "x86_64-unknown-linux-gnu".to_string(),
+        }
+    }
+}
+
+/// Info printed after `maraca toolchain package`.
+#[derive(Debug, Serialize)]
+pub struct PackageInfo {
+    pub version: String,
+    pub target: String,
+    pub archive: String,
+    pub rattle_sha256: String,
+    pub antt_sha256: String,
+    pub archive_sha256: String,
+    pub size_bytes: u64,
+}
+
+/// Bundle the files listed in [`TOOLCHAIN_FILES`] that exist in `rattle_dir`
+/// into a `.tar.zst` and write it to `out`.
+pub fn package(
+    rattle_dir: &Path,
+    version: &str,
+    target: &str,
+    out: &Path,
+) -> Result<PackageInfo> {
+    if !rattle_dir.join("build/rattle").is_file() {
+        bail!(
+            "{} does not look like a Rattle checkout (missing build/rattle); \
+             run `bazel build //build:rattle` inside it first",
+            rattle_dir.display()
+        );
+    }
+    let mut present: Vec<&Path> = Vec::new();
+    let mut missing: Vec<String> = Vec::new();
+    for f in TOOLCHAIN_FILES {
+        let p = Path::new(f);
+        if rattle_dir.join(p).exists() {
+            present.push(p);
+        } else {
+            missing.push(f.to_string());
+        }
+    }
+    if !missing.is_empty() {
+        eprintln!(
+            "note: {} optional toolchain file(s) not present: {}",
+            missing.len(),
+            missing.join(", ")
+        );
+    }
+
+    let rattle_sha256 = crate::archive::hash_file(&rattle_dir.join("build/rattle"))?;
+    let antt_sha256 = if rattle_dir.join("build/cargo/release/antt").is_file() {
+        crate::archive::hash_file(&rattle_dir.join("build/cargo/release/antt"))?
+    } else {
+        crate::archive::hash_bytes(b"")
+    };
+
+    let mut extras: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(parent) = rattle_dir.canonicalize().ok().and_then(|p| p.parent().map(|q| q.to_path_buf())) {
+        if parent.join("x86-model").is_dir() {
+            extras.push((parent.clone(), "x86-model".to_string()));
+        }
+        let sibling_antt = parent.join("antt");
+        if sibling_antt.join("Cargo.toml").is_file() {
+            for rel in ["antt/Cargo.toml", "antt/Cargo.lock", "antt/crates", "antt/kernels"] {
+                if parent.join(rel).exists() {
+                    extras.push((parent.clone(), rel.to_string()));
+                }
+            }
+        }
+    }
+
+    let archive = crate::archive::create_tar_zst_with_extras(rattle_dir, &present, &extras)?;
+    let archive_sha256 = crate::archive::hash_bytes(&archive);
+    if let Some(parent) = out.parent() {
+        fs::create_dir_all(parent).context("creating output dir")?;
+    }
+    fs::write(out, &archive)
+        .with_context(|| format!("writing {}", out.display()))?;
+
+    Ok(PackageInfo {
+        version: version.to_string(),
+        target: target.to_string(),
+        archive: out.display().to_string(),
+        rattle_sha256,
+        antt_sha256,
+        archive_sha256,
+        size_bytes: archive.len() as u64,
+    })
+}
+
+/// Result of `maraca toolchain install`.
+#[derive(Debug)]
+pub struct InstallReport {
+    pub dir: PathBuf,
+    pub version: String,
+    pub target: String,
+    pub rattle_sha256: String,
+    #[allow(dead_code)] // informational
+    pub already_installed: bool,
+}
+
+/// Install a toolchain release: download, verify, extract, activate.
+pub fn install(
+    registry: &Registry,
+    version: &str,
+    target: &str,
+) -> Result<InstallReport> {
+    let listing = registry.toolchains()?;
+    let rel = listing
+        .toolchains
+        .iter()
+        .find(|t| t.version == version && t.target == target)
+        .or_else(|| {
+            // Fall back to any release matching the version.
+            listing.toolchains.iter().find(|t| t.version == version)
+        })
+        .with_context(|| {
+            format!(
+                "no toolchain {} for target {} at {}",
+                version,
+                target,
+                registry.base
+            )
+        })?
+        .clone();
+
+    let dir = crate::registry::toolchain_dir(&rel.version, &rel.target);
+    let already = dir.join("build/rattle").is_file();
+    let rattle_sha256 = rel.rattle_sha256.clone();
+
+    if !already {
+        let bytes = registry.download_toolchain(&rel)?;
+        // Extract into a staging dir, then move into place atomically-ish.
+        let staging = dir.with_file_name(format!(".{}.staging", dir.file_name().unwrap().to_string_lossy()));
+        let _ = fs::remove_dir_all(&staging);
+        crate::archive::extract_tar_zst(&bytes, &staging)
+            .context("extracting toolchain archive")?;
+        verify_extracted(&staging, &rattle_sha256)?;
+        let _ = fs::remove_dir_all(&dir);
+        fs::rename(&staging, &dir)
+            .with_context(|| format!("moving toolchain into {}", dir.display()))?;
+    } else {
+        eprintln!(
+            "toolchain {}:{} already installed at {}",
+            rel.version,
+            rel.target,
+            dir.display()
+        );
+    }
+
+    let mut config = crate::registry::Config::load();
+    config.set_active(&format!(
+        "rattle-{}-{}",
+        rel.version, rel.target
+    ))?;
+
+    Ok(InstallReport {
+        dir,
+        version: rel.version,
+        target: rel.target,
+        rattle_sha256,
+        already_installed: already,
+    })
+}
+
+fn verify_extracted(dir: &Path, expected_rattle_sha: &str) -> Result<()> {
+    let bin = dir.join("build/rattle");
+    if !bin.is_file() {
+        bail!("extracted archive has no build/rattle");
+    }
+    let actual = crate::archive::hash_file(&bin)?;
+    if !expected_rattle_sha.is_empty() && actual != expected_rattle_sha {
+        bail!(
+            "extracted build/rattle sha256 mismatch: expected {} got {}",
+            expected_rattle_sha,
+            actual
+        );
+    }
+    Ok(())
+}
+
+/// A toolchain visible to maraca on this machine.
+#[derive(Debug)]
+pub struct InstalledToolchain {
+    pub name: String,
+    pub dir: PathBuf,
+    pub version: Option<String>,
+    pub target: Option<String>,
+    pub active: bool,
+}
+
+/// List installed toolchains (directories `rattle-<version>-<target>` under
+/// `~/.maraca/toolchains`).
+pub fn list_installed() -> Result<Vec<InstalledToolchain>> {
+    let dir = crate::registry::toolchains_dir();
+    let config = crate::registry::Config::load();
+    let mut out = Vec::new();
+    if let Ok(entries) = fs::read_dir(&dir) {
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("rattle-") {
+                    Some(name)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        names.sort();
+        for name in names {
+            let rest = &name["rattle-".len()..];
+            // `rattle-<version>-<target>`: split on the first `-` after version.
+            let (version, target) = match rest.split_once('-') {
+                Some((v, t)) => (Some(v.to_string()), Some(t.to_string())),
+                None => (Some(rest.to_string()), None),
+            };
+            let d = dir.join(&name);
+            let is_active = config.active_toolchain.as_deref() == Some(name.as_str());
+            out.push(InstalledToolchain {
+                name,
+                dir: d,
+                version,
+                target,
+                active: is_active,
+            });
+        }
+    }
+    Ok(out)
+}
+
+/// Locate the active Rattle toolchain directory.
+///
+/// Priority: `MARACA_RATTLE_DIR` env > `~/.maraca/config.toml` active entry >
+/// single-installed-toolchain fallback > `/home/akul/DevProjects/rattle/rattle`.
+pub fn active_toolchain_dir() -> Option<PathBuf> {
+    if let Ok(d) = std::env::var("MARACA_RATTLE_DIR") {
+        if !d.is_empty() {
+            let p = PathBuf::from(d);
+            if p.is_dir() {
+                return Some(p);
+            }
+        }
+    }
+    let config = crate::registry::Config::load();
+    if let Some(name) = config.active_toolchain.as_deref() {
+        let p = crate::registry::toolchains_dir().join(name);
+        if p.is_dir() {
+            return Some(p);
+        }
+    }
+    // Convenience: exactly one installed toolchain -> use it.
+    let installed = list_installed().unwrap_or_default();
+    if installed.len() == 1 {
+        return Some(installed[0].dir.clone());
+    }
+    let fallback = PathBuf::from("/home/akul/DevProjects/rattle/rattle");
+    if fallback.is_dir() {
+        return Some(fallback);
+    }
+    None
+}
+
+#[allow(dead_code)] // used by `toolchain install` resolution tests
+/// Pick the toolchain release for a project's `[toolchain] rattle = "<ver>"`.
+pub fn resolve_release(listing: &[ToolchainRelease], version: &str, target: &str) -> Option<ToolchainRelease> {
+    listing
+        .iter()
+        .find(|t| t.version == version && t.target == target)
+        .or_else(|| listing.iter().find(|t| t.version == version))
+        .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{Mutex, OnceLock};
+
+    /// Serializes tests that mutate process-global env vars.
+    fn env_lock() -> &'static Mutex<()> {
+        crate::registry::tests::env_lock()
+    }
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maraca-test-toolchain-{}", name));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn package_bundles_required_files() {
+        let d = tmpdir("pkg");
+        fs::create_dir_all(d.join("build/cargo/release")).unwrap();
+        fs::write(d.join("build/rattle"), b"compiler").unwrap();
+        fs::write(d.join("build/cargo/release/antt"), b"prover").unwrap();
+        fs::create_dir_all(d.join("library")).unwrap();
+        fs::write(d.join("library/std.rt"), b"std").unwrap();
+        fs::write(d.join("MODULE.bazel"), b"module(name=\"rattle\")").unwrap();
+        fs::write(d.join(".bazelversion"), b"9.3.1\n").unwrap();
+        // Junk that must NOT be bundled:
+        fs::create_dir_all(d.join("compiler")).unwrap();
+        fs::write(d.join("compiler/main.rs"), b"source").unwrap();
+
+        let out = tmpdir("pkg-out");
+        let info = package(&d, "0.1.0", "x86_64-linux", &out.join("bundle.tar.zst")).unwrap();
+        assert_eq!(info.version, "0.1.0");
+        assert_eq!(info.size_bytes, out.join("bundle.tar.zst").metadata().unwrap().len());
+        assert_eq!(
+            info.rattle_sha256,
+            crate::archive::hash_bytes(b"compiler")
+        );
+        assert_eq!(
+            info.antt_sha256,
+            crate::archive::hash_bytes(b"prover")
+        );
+        // Extract and confirm layout + absence of junk.
+        let ex = tmpdir("pkg-extract");
+        let bytes = fs::read(out.join("bundle.tar.zst")).unwrap();
+        crate::archive::extract_tar_zst(&bytes, &ex).unwrap();
+        assert!(ex.join("build/rattle").is_file());
+        assert!(ex.join("library/std.rt").is_file());
+        assert!(ex.join("MODULE.bazel").is_file());
+        assert!(!ex.join("compiler").exists());
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(&ex);
+    }
+
+    #[test]
+    fn package_requires_compiler() {
+        let d = tmpdir("pkg-bad");
+        let out = tmpdir("pkg-bad-out");
+        assert!(package(&d, "0.1.0", "x86_64-linux", &out.join("b.tar.zst")).is_err());
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn list_and_active_with_maraca_home() {
+        let _g = env_lock().lock().unwrap();
+        let home = tmpdir("home");
+        std::env::set_var("MARACA_HOME", &home);
+        std::env::remove_var("MARACA_RATTLE_DIR");
+
+        let tc = home.join("toolchains/rattle-0.1.0-x86_64-linux");
+        fs::create_dir_all(&tc).unwrap();
+
+        let installed = list_installed().unwrap();
+        assert_eq!(installed.len(), 1);
+        assert!(installed[0].active == false);
+
+        // No active config, but exactly one installed -> fallback picks it.
+        assert_eq!(active_toolchain_dir(), Some(tc.clone()));
+
+        // Explicit config entry wins.
+        let mut c = crate::registry::Config::load();
+        c.set_active("rattle-0.1.0-x86_64-linux").unwrap();
+        let installed = list_installed().unwrap();
+        assert!(installed[0].active);
+        assert_eq!(active_toolchain_dir(), Some(tc.clone()));
+
+        // Env var wins over everything.
+        let env_dir = tmpdir("env-rattle");
+        std::env::set_var("MARACA_RATTLE_DIR", &env_dir);
+        assert_eq!(active_toolchain_dir(), Some(env_dir.clone()));
+        std::env::remove_var("MARACA_RATTLE_DIR");
+
+        std::env::remove_var("MARACA_HOME");
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&env_dir);
+    }
+
+    #[test]
+    fn resolve_release_prefers_exact_target() {
+        let mk = |v: &str, t: &str| ToolchainRelease {
+            version: v.into(),
+            target: t.into(),
+            rattle_sha256: "a".into(),
+            antt_sha256: "b".into(),
+            archive_sha256: "c".into(),
+            size_bytes: 1,
+            published_at: String::new(),
+            download_url: String::new(),
+        };
+        let listing = vec![mk("0.1.0", "aarch64-linux"), mk("0.1.0", "x86_64-linux")];
+        let r = resolve_release(&listing, "0.1.0", "x86_64-linux").unwrap();
+        assert_eq!(r.target, "x86_64-linux");
+        let r = resolve_release(&listing, "0.1.0", "riscv64-linux").unwrap();
+        assert_eq!(r.target, "aarch64-linux"); // any release with the version
+        assert!(resolve_release(&listing, "9.9.9", "x86_64-linux").is_none());
+    }
+
+    #[test]
+    fn default_target_is_sane() {
+        let t = default_target();
+        assert!(t.contains("linux") || t.contains("darwin"));
+    }
+}
