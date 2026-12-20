@@ -255,8 +255,8 @@ Projects can enforce granular verification policies on every direct and transiti
 # Trust levels:
 #   "strict"          — 0 axioms/holes/unproved/foreign/unsafe/unconfined + 100% pub fns functionally proved
 #   "full_functional" — 0 axioms/holes/unproved/foreign + 100% pub fns functionally proved
-#   "used_functional" — 0 axioms/holes/unproved/foreign + every dep function *called* by your crate is functionally proved
-#   "proved"          — (default) 0 axioms/holes/unproved/foreign (Rattle-proved memory safe)
+#   "used_functional" — (default) 0 axioms/holes/unproved/foreign + every dep function *called* by your crate is functionally proved
+#   "proved"          — 0 axioms/holes/unproved/foreign (Rattle-proved memory safe)
 #   "permissive"      — allows unproved deps while still reporting all trust assumptions
 level = "used_functional"
 

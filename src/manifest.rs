@@ -135,12 +135,12 @@ pub enum TrustLevel {
     /// Zero axioms, 0 holes, 0 unproved, 0 foreign, AND 100% of every dependency's
     /// public functions must carry functional AnTT contracts.
     FullFunctional,
-    /// Zero axioms, 0 holes, 0 unproved, 0 foreign, AND every dependency function
+    /// Default: 0 axioms, 0 holes, 0 unproved, 0 foreign, AND every dependency function
     /// actually called by your crate must carry functional AnTT contracts
     /// (partially verified crates are allowed as long as the functions you call are verified).
-    UsedFunctional,
-    /// Default: 0 axioms, 0 holes, 0 unproved, 0 foreign (Rattle-proved memory/bounds safe).
     #[default]
+    UsedFunctional,
+    /// 0 axioms, 0 holes, 0 unproved, 0 foreign (Rattle-proved memory/bounds safe).
     Proved,
     /// Allows unproved/compiled-only dependencies while still reporting all trust assumptions.
     Permissive,
@@ -214,7 +214,7 @@ pub struct AuditPolicy {
 impl Default for AuditPolicy {
     fn default() -> Self {
         AuditPolicy {
-            level: TrustLevel::Proved,
+            level: TrustLevel::UsedFunctional,
             allow_axioms: Vec::new(),
             allow_foreign: Vec::new(),
             allow_unproved: Vec::new(),
