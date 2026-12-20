@@ -645,6 +645,30 @@ fn analyze_rt_source(src: &str) -> RtSourceInfo {
 
         // Detect `pub [async|unsafe|const] fn <name>(`
         if let Some(fn_name) = parse_pub_fn_name(line) {
+            // Skip unit-test functions (`#[test] pub fn ...`) from public API exports & proof counts,
+            // matching `spec_strength.rs` and the registry verifier.
+            let mut is_test_fn = false;
+            let mut back = i;
+            let mut steps = 0usize;
+            while back > 0 && steps < 8 {
+                let prev = lines[back - 1].trim();
+                if prev.starts_with("#[") {
+                    if prev == "#[test]" || prev.contains("#[test]") {
+                        is_test_fn = true;
+                        break;
+                    }
+                    back -= 1;
+                    steps += 1;
+                } else if prev.is_empty() {
+                    back -= 1;
+                    steps += 1;
+                } else {
+                    break;
+                }
+            }
+            if is_test_fn {
+                continue;
+            }
             if !info.pub_fns.contains(&fn_name) {
                 info.pub_fns.push(fn_name.clone());
             }
