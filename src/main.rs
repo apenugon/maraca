@@ -3505,6 +3505,8 @@ fn cmd_publish(
                 "bytes": tarball.len(),
                 "sha256": resp.sha256,
                 "registry": url,
+                "server_verified": resp.server_verified,
+                "verification_report": resp.verification_report,
             }))?
         );
     } else {
@@ -3512,6 +3514,62 @@ fn cmd_publish(
             "published {} v{} ({} bytes, sha256 {})",
             resp.name, resp.version, tarball.len(), resp.sha256
         );
+        if let Some(ref rep) = resp.verification_report {
+            let icon = match rep.proof_tier.as_str() {
+                "full_spec" => "★",
+                "proof_root" | "verified_bin" => "✔",
+                "unproved_bin" => "!",
+                _ => "◐",
+            };
+            let sandbox_tag = if resp.server_verified {
+                "sandbox-verified"
+            } else {
+                "graded"
+            };
+            println!(
+                "\nVerification verdict ({}): {} {} ({})",
+                sandbox_tag, icon, rep.proof_tier_label, rep.proof_tier
+            );
+            if !rep.summary.is_empty() {
+                println!("  {}", rep.summary);
+            }
+            if rep.pub_fn_count > 0 {
+                println!(
+                    "  Specs: {}/{} full_spec · {} bounds-only · {} unannotated · {} axioms · {} proof holes",
+                    rep.full_spec_fn_count,
+                    rep.pub_fn_count,
+                    rep.bounds_only_fn_count,
+                    rep.unannotated_fn_count,
+                    rep.axioms,
+                    rep.proof_holes
+                );
+            }
+            if !rep.weak_functions.is_empty() {
+                println!("\n  Functions needing stronger specs to reach `full_spec`:");
+                for f in rep.weak_functions.iter().take(8) {
+                    println!(
+                        "    - {} ({}) [{}]: {}",
+                        f.name, f.file, f.strength, f.reason
+                    );
+                }
+                let total_weak =
+                    rep.bounds_only_fn_count + rep.vacuous_fn_count + rep.unannotated_fn_count;
+                if total_weak > 8 {
+                    println!(
+                        "    ... and {} more (run `maraca audit --level full_spec` for full list)",
+                        total_weak - 8
+                    );
+                }
+            }
+            if !rep.upgrade_hints.is_empty() {
+                println!("\n  How to reach ★ Fully Spec-Verified (`full_spec`):");
+                for h in &rep.upgrade_hints {
+                    println!("    -> {}", h);
+                }
+            } else if !rep.seed_url.is_empty() {
+                println!("  Live package & proof certificate: {}", rep.seed_url);
+            }
+        }
     }
     Ok(())
 }

@@ -182,6 +182,54 @@ pub struct UserProfile {
     pub active_tokens: u64,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct WeakContractFn {
+    #[serde(default)]
+    pub file: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub strength: String,
+    #[serde(default)]
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct PublishVerificationReport {
+    #[serde(default)]
+    pub proof_tier: String,
+    #[serde(default)]
+    pub proof_tier_label: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub proved: bool,
+    #[serde(default)]
+    pub axioms: u64,
+    #[serde(default)]
+    pub proof_holes: u64,
+    #[serde(default)]
+    pub unproved_modules: u64,
+    #[serde(default)]
+    pub pub_fn_count: usize,
+    #[serde(default)]
+    pub full_spec_fn_count: usize,
+    #[serde(default)]
+    pub bounds_only_fn_count: usize,
+    #[serde(default)]
+    pub vacuous_fn_count: usize,
+    #[serde(default)]
+    pub unannotated_fn_count: usize,
+    #[serde(default)]
+    pub weak_functions: Vec<WeakContractFn>,
+    #[serde(default)]
+    pub upgrade_hints: Vec<String>,
+    #[serde(default)]
+    pub docs_url: String,
+    #[serde(default)]
+    pub seed_url: String,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct PublishResponse {
     #[allow(dead_code)] // part of the wire protocol
@@ -193,6 +241,10 @@ pub struct PublishResponse {
     pub version: String,
     #[serde(default)]
     pub sha256: String,
+    #[serde(default)]
+    pub server_verified: bool,
+    #[serde(default)]
+    pub verification_report: Option<PublishVerificationReport>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
