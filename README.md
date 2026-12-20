@@ -1,74 +1,283 @@
-# maraca
+<div align="center">
 
-> **Unofficial.** This project and [maraca.dev](https://maraca.dev) are community-built and not affiliated with, sponsored by, or endorsed by Anthropic. Rattle is a research preview that is not security audited and not intended for production use.
+<a href="https://maraca.dev">
+  <img src="docs/banner.svg" alt="maraca — Package manager, zero-Bazel native driver, and verified registry for Rattle and AnTT" width="100%" />
+</a>
 
-Cargo-like package manager, zero-Bazel native build/prove/test/bench driver, and source registry ([maraca.dev](https://maraca.dev)) for Anthropic's **Rattle** language and **AnTT** proof assistant.
+<br />
+<br />
 
-## What It Does
+[![CI](https://github.com/apenugon/maraca/actions/workflows/ci.yml/badge.svg)](https://github.com/apenugon/maraca/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/apenugon/maraca?color=f7ca48&label=release)](https://github.com/apenugon/maraca/releases/latest)
+[![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)
+[![Registry](https://img.shields.io/badge/registry-maraca.dev-1d3c27)](https://maraca.dev)
+[![Platforms](https://img.shields.io/badge/platforms-Linux%20x86__64%20%7C%20macOS%20ARM64-334155)](#platform-support)
+[![Runtime Deps](https://img.shields.io/badge/runtime%20deps-zero%20(no%20Bazel)-4ade80)](#architecture)
 
-- **Package & dependency management (`Seed.toml` / `Seed.lock`)**: Resolves and pins versioned dependencies from [maraca.dev](https://maraca.dev) (or a local/self-hosted registry) for three package kinds:
-  - **Seeds** (`kind = "lib"`): Proof-carrying Rattle libraries (`.rt` + `specs/*.antt` + `proofs/*.antt`).
-  - **Programs** (`kind = "bin"`): Installable Rattle applications (`maraca install <name>` compiles and proves from source and installs the executable to `~/.local/bin`).
-  - **Roots** (`kind = "root"`): Standalone AnTT proof and mathematics libraries (`antt-project.json` + `src/*.antt`).
-- **Zero-Bazel native driver ([`src/native.rs`](src/native.rs))**: Drives `rattle` and `antt` directly for `build`, `run`, `test`, `shake` (verify), `install`, `bench`, and `publish` — no Bazel, Homebrew, Python, Rust, or external `zstd` required at runtime.
-- **Verification certificates & public-function coverage**: `maraca shake` checks every proof obligation, counts axioms and holes, tracks per-function contract coverage, runs tests, and records compiler SHA-256 metadata.
-- **Cross-platform**: Static release binaries for **Linux x86-64** (full end-to-end proofs down to the x86-64 ELF binary) and **Apple Silicon macOS** (built on [jiayaoqijia/rattle-arm](https://github.com/jiayaoqijia/rattle-arm) — see its README for ARM64/Darwin backend verification scope). Both targets are tested in CI in clean environments (`PATH=/usr/bin:/bin` on macOS, isolated PATH on Linux).
+<p>
+  <strong>The Cargo + rustup toolchain and package manager for Anthropic's formally verified <a href="https://github.com/anthropics/rattle">Rattle</a> language and AnTT proof assistant.</strong>
+</p>
 
-## Trust Model & Using Your Own Compiler
+<p>
+  <a href="https://maraca.dev">Website</a> &nbsp;&middot;&nbsp;
+  <a href="https://maraca.dev/#/seeds">Browse Seeds</a> &nbsp;&middot;&nbsp;
+  <a href="https://maraca.dev/#/programs">Programs</a> &nbsp;&middot;&nbsp;
+  <a href="https://maraca.dev/#/roots">AnTT Roots</a> &nbsp;&middot;&nbsp;
+  <a href="https://maraca.dev/#/toolchains">Toolchains</a> &nbsp;&middot;&nbsp;
+  <a href="https://maraca.dev/#/docs">Docs</a> &nbsp;&middot;&nbsp;
+  <a href="https://github.com/apenugon/maraca/releases">Releases</a>
+</p>
 
-Rattle's compiler is part of what you trust. You do **not** need to use a prebuilt toolchain:
+</div>
 
-```bash
-# Point maraca at your own locally bootstrapped checkout of anthropics/rattle
+> [!NOTE]
+> **Unofficial & Research Preview.** `maraca` and [maraca.dev](https://maraca.dev) are independent community projects and are not affiliated with, sponsored by, or endorsed by Anthropic. Upstream Rattle and AnTT are unaudited research previews with known holes — do not use them in production or to verify untrusted code. See [Trust Model & Using Your Own Compiler](#trust-model--using-your-own-compiler).
+
+---
+
+## Highlights
+
+- **Zero runtime dependencies** — [`src/native.rs`](src/native.rs) drives `rattle` and `antt` directly for `build`, `run`, `test`, `shake`, `install`, `bench`, `publish`, and standalone AnTT roots. No Bazel, Homebrew, Rust, Python, or external `zstd` required.
+- **Proof-carrying package management** — `Seed.toml` manifests and deterministic `Seed.lock` lockfiles backed by [maraca.dev](https://maraca.dev) (or any self-hosted [`maraca-registry`](https://github.com/apenugon/maraca-registry)).
+- **Three first-class package kinds**:
+  - **Seeds** (`kind = "lib"`) — Formally verified Rattle libraries (`.rt` + `specs/*.antt` + `proofs/*.antt`).
+  - **Programs** (`kind = "bin"`) — Installable Rattle CLI applications (`maraca install <name>` compiles and proves from source into `~/.local/bin`).
+  - **Roots** (`kind = "root"`) — Standalone AnTT proof and mathematics libraries (`antt-project.json` + `src/*.antt`) that seeds grow from.
+- **Verification certificates & contract auditing** — `maraca shake` proves all obligations, checks for 0 axioms / 0 proof holes, runs tests, and prints a reproducible Verification Certificate pinned to compiler SHA-256.
+- **Bring your own compiler** — Point `MARACA_RATTLE_DIR` at your own locally bootstrapped checkout of `anthropics/rattle`, or optionally install SHA-256-verified prebuilt Stage-5 toolchains for quick experimentation.
+- **Built for humans and AI coding agents** — Machine-readable `--json` output, `maraca inspect <seed>` for instant public API & contract extraction, and agent discovery endpoints at [`maraca.dev/llms.txt`](https://maraca.dev/llms.txt) and [`maraca.dev/skill.md`](https://maraca.dev/skill.md).
+
+---
+
+## Quick Start
+
+### Option 1: One-line install (Linux x86-64 & macOS Apple Silicon)
+
+```sh
+curl -fsSL https://maraca.dev/install.sh | sh
+```
+
+This downloads the static `maraca` binary (SHA-256 verified) into `~/.local/bin/maraca` and installs the matching prebuilt Rattle + AnTT toolchain bundle.
+
+### Option 2: Bring your own locally bootstrapped compiler (recommended for maximum trust)
+
+```sh
+# Build maraca from source
+cargo install --git https://github.com/apenugon/maraca
+
+# Point maraca at your own locally bootstrapped anthropics/rattle checkout
 export MARACA_RATTLE_DIR=/path/to/rattle/rattle
 maraca toolchain active
 ```
 
-For quick experimentation, `maraca toolchain install` can also download SHA-256-verified prebuilt Stage-5 toolchains (x86-64 Linux and Apple Silicon macOS) from `maraca.dev` / GitHub Releases.
+---
 
-## Quick Start
+## 60-Second Tour
 
-```bash
-# Option A: Use your own locally bootstrapped Rattle checkout
-export MARACA_RATTLE_DIR=/path/to/rattle/rattle
+```sh
+# 1. Create a new verified Rattle project (--lib for a library, --root for an AnTT library)
+maraca new hello_rattle && cd hello_rattle
 
-# Option B: Or download an optional prebuilt toolchain (research preview)
-maraca toolchain install 0.1.0
-
-# Create a new verified Rattle seed (or --bin for a program, --root for an AnTT library)
-maraca new my_wallet --lib
-cd my_wallet
-
-# Add verified dependencies from https://maraca.dev
+# 2. Add verified dependencies from maraca.dev
 maraca add fin_money
-maraca add fin_allocate
+maraca add sha256
 
-# Build, prove (0 axioms, 0 holes), run tests, and print a Verification Certificate
+# 3. Build, prove all contracts (0 axioms, 0 holes), and run tests
 maraca shake
 
-# Install a verified Rattle program from source
+# 4. Run your compiled binary
+maraca run
+
+# 5. Install a published Rattle program directly from source
 maraca install rattle_frost
 
-# Run benchmarks locally (or publish with a token)
+# 6. Measure and optionally publish hardware-tagged benchmarks
 maraca bench
 
-# Publish a verified package to maraca.dev
-maraca login --registry https://maraca.dev --token <TOKEN>
+# 7. Publish your verified package to maraca.dev
+maraca login --token <TOKEN>    # mint a token at https://maraca.dev/#/tokens
 maraca publish
 ```
 
-## Build & Test
+### Example `maraca shake` Verification Certificate
 
-```bash
+```text
+==============================================================
+          MARACA VERIFICATION CERTIFICATE
+==============================================================
+  Seed:            hello_rattle v0.1.0
+  Status:          VERIFIED ✓
+==============================================================
+  proved           : true
+  axioms           : 0
+  unproved modules : 0
+  proof holes      : 0
+  spec files       : 1
+  proof files      : 1
+  tests passed     : 2
+  rattle version   : 0.1.0
+  compiler sha256  : f33002fbf311d44a0c1d4df229dbcbed5bdb06e401a992fb12f615fdc35747e0
+  verified at      : 2026-12-20T01:32:15Z
+==============================================================
+```
+
+<div align="center">
+  <a href="https://maraca.dev">
+    <img src="docs/maraca-dev-preview.png" alt="maraca.dev live registry preview" width="96%" />
+  </a>
+  <br />
+  <sub>Live package registry at <a href="https://maraca.dev">maraca.dev</a> — Seeds, Programs, AnTT Roots, proof coverage, and hardware benchmarks.</sub>
+</div>
+
+---
+
+## Architecture
+
+Every command runs through [`src/native.rs`](src/native.rs) directly against the `rattle` compiler and `antt` proof checker, with in-process pure-Rust `.tar.zst` extraction (`ruzstd`) and cached standard-library contracts so incremental `maraca shake` runs take ~2 seconds.
+
+```mermaid
+flowchart LR
+    A["Seed.toml + Seed.lock<br/>src/*.rt · specs/*.antt · proofs/*.antt"] --> B["maraca CLI<br/>(src/native.rs)"]
+    B --> C["Local Toolchain<br/>rattle + antt<br/>(MARACA_RATTLE_DIR or installed)"]
+    C --> D["Verification Certificate<br/>0 axioms · 0 holes · compiler SHA-256"]
+    D -->|"maraca publish"| E["maraca.dev Server<br/>Sandboxed x86-64 Verifier"]
+    E -->|"Re-checks proofs + deps"| F["Verified Together<br/>Public Source Registry"]
+    F -->|"maraca add / install"| B
+```
+
+---
+
+## Platform Support
+
+Both supported targets are tested end-to-end in clean-room CI environments with **no external build tools** (`PATH=/usr/bin:/bin` on macOS, isolated PATH on Linux):
+
+| Platform | `maraca` CLI | Rattle Proofs | Native Execution | Toolchain Source |
+|---|---|---|---|---|
+| **Linux `x86_64`** | Static binary | End-to-end (down to x86-64 ELF) | Static ELF, zero libc | Upstream `anthropics/rattle` Stage-5 |
+| **macOS `aarch64` (Apple Silicon)** | Native Mach-O | Program & contract proofs via AnTT | Native arm64 Mach-O | [`jiayaoqijia/rattle-arm`](https://github.com/jiayaoqijia/rattle-arm) *(unverified arm64 codegen; see repo caveat)* |
+| **Linux `aarch64`** | Build from source (`cargo`) | Planned | Planned | Tracking community arm64 Linux host ports |
+
+---
+
+## Command Reference
+
+| Command | Alias | Description |
+|---|---|---|
+| `maraca new <name> [--lib \| --bin \| --root]` | — | Scaffold a new verified Rattle Seed, Program, or standalone AnTT Root |
+| `maraca init` | — | Initialize a `Seed.toml` manifest in the current directory |
+| `maraca add <name>[@version]` | — | Add a verified Seed or Root dependency from the registry |
+| `maraca remove <name>` | — | Remove a dependency from `Seed.toml` and update `Seed.lock` |
+| `maraca build` | — | Compile the current project natively (no Bazel required) |
+| `maraca test` | — | Compile and execute the project's test suite |
+| `maraca run [-- <args>]` | — | Build and run the binary seed (prints program output only unless `-v`) |
+| `maraca verify [--brief \| --json]` | `shake` | Check proofs, audit axioms/holes, run tests, print Verification Certificate |
+| `maraca install <program>` | — | Download, prove/compile from source, and install a binary program to `~/.local/bin` |
+| `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
+| `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
+| `maraca info <name>` | — | Display version history, proof metadata, and dependencies |
+| `maraca inspect <name>` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` |
+| `maraca publish` | — | Verify and upload a signed package archive to the registry |
+| `maraca yank <name>[@version]` | — | Remove a package or version you own from the registry |
+| `maraca toolchain <install\|list\|active\|package>` | — | Manage local or prebuilt Rattle + AnTT toolchains |
+| `maraca login` / `maraca whoami` | — | Authenticate with `maraca.dev` via scoped API token (`~/.maraca/config.toml`) |
+
+---
+
+## `Seed.toml` Manifest Format
+
+<details>
+<summary><strong>Click to expand examples for Seeds (<code>lib</code>), Programs (<code>bin</code>), and AnTT Roots (<code>root</code>)</strong></summary>
+
+### Verified Library (`kind = "lib"`)
+
+```toml
+[seed]
+name = "my_crypto"
+version = "0.1.0"
+edition = "2026"
+kind = "lib"
+description = "Formally verified cryptographic primitive with AnTT functional contracts."
+license = "Apache-2.0"
+repository = "https://github.com/you/my_crypto"
+keywords = ["crypto", "verified"]
+
+[toolchain]
+rattle = "0.1.0"
+require_proved = true
+
+[dependencies]
+sha256 = "^0.1.0"
+```
+
+### Installable Program (`kind = "bin"`)
+
+```toml
+[seed]
+name = "my_cli"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+description = "Formally verified CLI utility installable via maraca install."
+license = "Apache-2.0"
+
+[toolchain]
+rattle = "0.1.0"
+```
+
+### Standalone AnTT Proof Library (`kind = "root"`)
+
+```toml
+[seed]
+name = "my_theorems"
+version = "0.1.0"
+edition = "2026"
+kind = "root"
+description = "Reusable AnTT lemmas and algebraic structures."
+license = "Apache-2.0"
+
+[toolchain]
+rattle = "0.1.0"
+```
+
+</details>
+
+---
+
+## Trust Model & Using Your Own Compiler
+
+Rattle's compiler and proof checker are part of the trusted computing base (see upstream [`THREAT_MODEL.md`](https://github.com/anthropics/rattle/blob/main/rattle/docs/THREAT_MODEL.md)):
+
+1. **You never have to trust a prebuilt compiler.** Set `MARACA_RATTLE_DIR` to your own locally bootstrapped checkout of [`anthropics/rattle`](https://github.com/anthropics/rattle) — `MARACA_RATTLE_DIR` always takes precedence over any installed toolchain.
+2. **Server-side independent verification on publish.** When a package is published to `maraca.dev`, the registry re-unpacks the source tarball and all transitive dependencies into a clean sandbox and independently re-runs Rattle/AnTT proof verification with a pinned Stage-5 compiler before marking it **✓ Verified**.
+3. **Transparent proof claims.** `maraca.dev` distinguishes between:
+   - **Verified Together** — proved end-to-end with 0 axioms, 0 holes, and verified transitive dependencies under the same compiler hash.
+   - **Compiled · Unproved** — compiles cleanly as a Rattle program without full formal proofs (clearly badged so users are never misled).
+
+---
+
+## Building from Source & Testing
+
+```sh
+git clone https://github.com/apenugon/maraca.git
+cd maraca
 cargo test
 cargo build --release
 ```
 
+---
+
 ## Related Repositories
 
-- Registry server & web frontend: [apenugon/maraca-registry](https://github.com/apenugon/maraca-registry)
-- Upstream Rattle language & AnTT prover: [anthropics/rattle](https://github.com/anthropics/rattle)
+| Repository | Description |
+|---|---|
+| [`apenugon/maraca-registry`](https://github.com/apenugon/maraca-registry) | Rust (`axum` + SQLite) registry backend, sandboxed verifier, and Elm 0.19.1 frontend powering [maraca.dev](https://maraca.dev) |
+| [`anthropics/rattle`](https://github.com/anthropics/rattle) | Upstream Rattle compiler, AnTT proof assistant, and formal x86-64/Linux model |
+| [`jiayaoqijia/rattle-arm`](https://github.com/jiayaoqijia/rattle-arm) | Apple Silicon (`aarch64-darwin`) port powering the macOS toolchain bundle |
 
-## License
+---
+
+## Contributing & License
+
+Contributions, bug reports, and verified Rattle packages are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 Licensed under the [Apache License, Version 2.0](LICENSE).

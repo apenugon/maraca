@@ -1,0 +1,28 @@
+name: Bug Report
+description: Report a bug in the maraca CLI, native driver, or toolchain installer
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and what you expected to happen.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      description: Commands run (e.g. `maraca shake`, `maraca publish`) and relevant `Seed.toml`.
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Environment
+      placeholder: |
+        - OS & arch (e.g. Ubuntu 24.04 x86_64, macOS 15 Apple Silicon):
+        - `maraca --version`:
+        - Toolchain (`maraca toolchain active` or `MARACA_RATTLE_DIR`):
+    validations:
+      required: true

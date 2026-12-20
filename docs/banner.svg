@@ -1,0 +1,81 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 280" width="1200" height="280" role="img" aria-label="maraca — Package manager, zero-Bazel driver, and verified source registry for Rattle and AnTT">
+  <defs>
+    <clipPath id="card-clip">
+      <rect width="1200" height="280" rx="18"/>
+    </clipPath>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#142b1c"/>
+      <stop offset="55%" stop-color="#1d3c27"/>
+      <stop offset="100%" stop-color="#163022"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f7ca48"/>
+      <stop offset="100%" stop-color="#e3a826"/>
+    </linearGradient>
+    <linearGradient id="accent-bar" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#f7ca48"/>
+      <stop offset="55%" stop-color="#4ade80"/>
+      <stop offset="100%" stop-color="#f7ca48"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="15%" cy="50%" r="42%">
+      <stop offset="0%" stop-color="#f7ca48" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#f7ca48" stop-opacity="0"/>
+    </radialGradient>
+    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
+      <path d="M 32 0 L 0 0 0 32" fill="none" stroke="#d1fae5" stroke-opacity="0.055" stroke-width="1"/>
+    </pattern>
+  </defs>
+
+  <g clip-path="url(#card-clip)">
+    <!-- Background -->
+    <rect width="1200" height="280" fill="url(#bg)"/>
+    <rect width="1200" height="280" fill="url(#grid)"/>
+    <rect width="1200" height="280" fill="url(#glow)"/>
+
+    <!-- Subtle top-right decorative proof rings -->
+    <circle cx="1115" cy="52" r="110" fill="none" stroke="#4ade80" stroke-opacity="0.07" stroke-width="1.5"/>
+    <circle cx="1115" cy="52" r="155" fill="none" stroke="#f7ca48" stroke-opacity="0.06" stroke-width="1.5"/>
+
+    <!-- Emblem: maraca + proof check mark -->
+    <g transform="translate(82, 62)">
+      <rect x="0" y="0" width="152" height="152" rx="30" fill="#102317" stroke="url(#gold)" stroke-width="2.5"/>
+      <g transform="translate(76, 72) rotate(-30)">
+        <ellipse cx="0" cy="-16" rx="31" ry="37" fill="#173322" stroke="url(#gold)" stroke-width="4.5"/>
+        <path d="M -28 -18 Q 0 -5 28 -18" fill="none" stroke="#f7ca48" stroke-width="2.4" stroke-opacity="0.75"/>
+        <path d="M -25 -3 Q 0 9 25 -3" fill="none" stroke="#4ade80" stroke-width="2.4" stroke-opacity="0.8"/>
+        <rect x="-6.5" y="21" width="13" height="35" rx="6.5" fill="url(#gold)"/>
+        <!-- Verification check mark -->
+        <path d="M -11 -27 L -3 -19 L 13 -35" fill="none" stroke="#4ade80" stroke-width="4.5" stroke-linecap="round" stroke-linejoin="round"/>
+      </g>
+    </g>
+
+    <!-- Wordmark & domain pill -->
+    <text x="272" y="126" fill="#f8fafc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="68" font-weight="800" letter-spacing="-1.6">maraca</text>
+    <rect x="526" y="82" width="128" height="32" rx="16" fill="#2c4f37" stroke="#f7ca48" stroke-opacity="0.7" stroke-width="1.4"/>
+    <text x="590" y="103" text-anchor="middle" fill="#fde68a" font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="14" font-weight="700">maraca.dev</text>
+
+    <!-- Tagline -->
+    <text x="274" y="166" fill="#d6e7da" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif" font-size="22" font-weight="500">Package manager, zero-Bazel native driver &amp; verified registry for Rattle and AnTT</text>
+
+    <!-- Feature pills (generous padding) -->
+    <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="13.5" font-weight="600">
+      <rect x="274" y="190" width="168" height="32" rx="8" fill="#102317" stroke="#2f5a3e" stroke-width="1.2"/>
+      <text x="358" y="211" text-anchor="middle" fill="#4ade80">✓ 0-Axiom Proofs</text>
+
+      <rect x="454" y="190" width="150" height="32" rx="8" fill="#102317" stroke="#2f5a3e" stroke-width="1.2"/>
+      <text x="529" y="211" text-anchor="middle" fill="#f7ca48">⚡ Zero Bazel</text>
+
+      <rect x="616" y="190" width="248" height="32" rx="8" fill="#102317" stroke="#2f5a3e" stroke-width="1.2"/>
+      <text x="740" y="211" text-anchor="middle" fill="#cbd5e1">Linux x86-64 · macOS ARM64</text>
+
+      <rect x="876" y="190" width="234" height="32" rx="8" fill="#102317" stroke="#2f5a3e" stroke-width="1.2"/>
+      <text x="993" y="211" text-anchor="middle" fill="#fde68a">Seeds · Programs · Roots</text>
+    </g>
+
+    <!-- Clipped bottom accent bar -->
+    <rect x="0" y="274" width="1200" height="6" fill="url(#accent-bar)"/>
+  </g>
+
+  <!-- Crisp border -->
+  <rect x="1" y="1" width="1198" height="278" rx="17" fill="none" stroke="#366546" stroke-opacity="0.8" stroke-width="1.5"/>
+</svg>
