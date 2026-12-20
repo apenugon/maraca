@@ -321,12 +321,16 @@ pub fn parse_antt_exports(
 
     while i < lines.len() {
         let raw = lines[i];
-        // Only consider top-level (unindented) declarations.
-        if raw.is_empty() || raw.starts_with(' ') || raw.starts_with('\t') || raw.starts_with("--") {
+        let trimmed_start = raw.trim_start();
+        if trimmed_start.is_empty() || trimmed_start.starts_with("--") {
             i += 1;
             continue;
         }
-        let line = raw.trim_end();
+        // In AnTT, `pub` declarations appear either at column 0 or indented inside
+        // `mod ... where` blocks. Match declarations at any indent level and collect
+        // continuation lines that are indented strictly deeper than the header.
+        let indent = raw.len() - trimmed_start.len();
+        let line = trimmed_start.trim_end();
 
         let parsed = parse_decl_header(line);
         if let Some((kind, name, sig_first)) = parsed {
@@ -335,17 +339,18 @@ pub fn parse_antt_exports(
                 i += 1;
                 continue;
             }
-            // Collect indented continuation lines of the type signature.
+            // Collect strictly-more-indented continuation lines of the type signature.
             let mut sig = sig_first.trim().to_string();
             let mut j = i + 1;
             while j < lines.len() {
                 let next = lines[j];
-                if next.starts_with("  ") || next.starts_with('\t') {
-                    let t = next.trim();
-                    if t.is_empty() || t.starts_with("--") || t.starts_with('|') {
+                let next_trim = next.trim_start();
+                let next_indent = next.len() - next_trim.len();
+                if next_indent > indent && !next_trim.is_empty() {
+                    let t = next_trim.trim_end();
+                    if t.starts_with("--") || t.starts_with('|') {
                         break;
                     }
-                    // Stop if we hit a `where` clause body for `data` / `record`.
                     if kind == "data" || kind == "record" {
                         break;
                     }
