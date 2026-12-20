@@ -1738,6 +1738,17 @@ fn cmd_audit(
         audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref());
     }
     let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
+    let effective_level = override_level.unwrap_or(m.policy.level);
+    if effective_level == manifest::TrustLevel::FullSpec
+        && m.seed.kind != manifest::SeedKind::Root
+        && !spec_rep.is_fully_spec_verified()
+    {
+        report.passed = false;
+        report.violations.push(format!(
+            "root crate `{}` fails `full_spec` policy: {}/{} public functions meet full mathematical spec compliance",
+            m.seed.name, spec_rep.full_spec_count, spec_rep.pub_fn_count
+        ));
+    }
     let mutation_rep = if run_mutate {
         let rattle_dir = toolchain::active_toolchain_dir()
             .context("`--mutate` requires an active Rattle toolchain (`maraca toolchain install`)")?;
@@ -2359,6 +2370,15 @@ fn cmd_verify(
     }
 
     let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
+    if m.policy.level == manifest::TrustLevel::FullSpec
+        && m.seed.kind != manifest::SeedKind::Root
+        && !spec_rep.is_fully_spec_verified()
+    {
+        failures.push(format!(
+            "policy `full_spec` requires 100% value-level mathematical contracts ({}/{} full_spec)",
+            spec_rep.full_spec_count, spec_rep.pub_fn_count
+        ));
+    }
     let mutation_rep = if run_mutate && build_ok && proved {
         if let Some(ref tc_dir) = rattle_dir {
             if !json {

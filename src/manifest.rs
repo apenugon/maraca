@@ -138,10 +138,14 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
-/// Verification trust level enforced by `[policy]` (or `[audit]`) in `Seed.toml`.
+/// Verification trust level enforced by `[policy]` (or `[audit]`) in `maraca.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum TrustLevel {
+    /// Highest tier: everything in `Strict` PLUS every public function in the root
+    /// crate and every dependency must pass static `full_spec` compliance (true
+    /// mathematical value-level contracts, zero bounds/shape-only stubs).
+    FullSpec,
     /// Zero axioms, 0 holes, 0 unproved, 0 foreign, 0 unsafe, 0 unconfined,
     /// AND 100% of every dependency's public functions must carry functional AnTT contracts.
     Strict,
@@ -162,6 +166,7 @@ pub enum TrustLevel {
 impl TrustLevel {
     pub fn as_str(&self) -> &'static str {
         match self {
+            TrustLevel::FullSpec => "full_spec",
             TrustLevel::Strict => "strict",
             TrustLevel::FullFunctional => "full_functional",
             TrustLevel::UsedFunctional => "used_functional",
@@ -172,13 +177,14 @@ impl TrustLevel {
 
     pub fn parse(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "full_spec" | "spec" => Ok(TrustLevel::FullSpec),
             "strict" => Ok(TrustLevel::Strict),
             "full_functional" | "full" => Ok(TrustLevel::FullFunctional),
             "used_functional" | "used" => Ok(TrustLevel::UsedFunctional),
             "proved" | "safe" => Ok(TrustLevel::Proved),
             "permissive" | "any" => Ok(TrustLevel::Permissive),
             other => bail!(
-                "unknown trust policy level `{}` (expected strict, full_functional, used_functional, proved, or permissive)",
+                "unknown trust policy level `{}` (expected full_spec, strict, full_functional, used_functional, proved, or permissive)",
                 other
             ),
         }

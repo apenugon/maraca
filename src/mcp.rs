@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::{audit, diff, docgen, lockfile, manifest, registry, workspace};
+use crate::{diff, docgen, lockfile, manifest, registry, workspace};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -140,23 +140,27 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "maraca_shake",
-            "description": "Run Rattle proof verification and executable tests in a project directory, returning structured certificate & compact diagnostics.",
+            "description": "Run Rattle proof verification, executable tests, [policy] enforcement, static spec-compliance grading, and optional AnTT proof-level mutation testing (`mutate: true`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" }
+                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" },
+                    "mutate": { "type": "boolean", "description": "Run AnTT proof-level mutation testing to detect weak contracts" },
+                    "max_mutants": { "type": "integer", "description": "Maximum mutants to test when mutate=true (default 24)" }
                 }
             }
         },
         {
             "name": "maraca_audit",
-            "description": "Run a zero-trust dependency audit against [policy]/[audit] in maraca.toml (defaults to used_functional).",
+            "description": "Run a zero-trust dependency audit + static spec-compliance grading against [policy]/[audit] in maraca.toml (defaults to used_functional).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Project directory (defaults to cwd)" },
-                    "level": { "type": "string", "description": "Optional override: strict | full_functional | used_functional | proved | permissive" },
-                    "online": { "type": "boolean", "description": "Check lockfile provenance & yanks against maraca.dev" }
+                    "level": { "type": "string", "description": "Optional override: full_spec | strict | full_functional | used_functional | proved | permissive" },
+                    "online": { "type": "boolean", "description": "Check lockfile provenance & yanks against maraca.dev" },
+                    "mutate": { "type": "boolean", "description": "Also run AnTT proof-level mutation testing on the root crate" },
+                    "max_mutants": { "type": "integer", "description": "Maximum mutants to test when mutate=true (default 24)" }
                 }
             }
         },
@@ -243,10 +247,15 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
         "maraca_shake" => {
             let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
             let exe = std::env::current_exe()?;
-            let out = Command::new(exe)
-                .args(["verify", "--json", "--brief"])
-                .current_dir(&dir)
-                .output()?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["verify", "--json", "--brief"]);
+            if args.get("mutate").and_then(|v| v.as_bool()).unwrap_or(false) {
+                cmd.arg("--mutate");
+                if let Some(n) = args.get("max_mutants").and_then(|v| v.as_u64()) {
+                    cmd.args(["--max-mutants", &n.to_string()]);
+                }
+            }
+            let out = cmd.current_dir(&dir).output()?;
             let stdout = String::from_utf8_lossy(&out.stdout).to_string();
             let stderr = String::from_utf8_lossy(&out.stderr).to_string();
             if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
@@ -261,21 +270,35 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
         }
         "maraca_audit" => {
             let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
-            let root = manifest::find_manifest_dir(&dir)
-                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
-            let m = manifest::Manifest::load(&root)?;
-            let lvl = match args.get("level").and_then(|v| v.as_str()) {
-                Some(s) if !s.is_empty() => Some(manifest::TrustLevel::parse(s)?),
-                _ => None,
-            };
-            let online = args.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
-            let mut lock = lockfile::LockStore::load(&root)?;
-            let res = lock.resolve_all(&root, &m)?;
-            let mut rep = audit::audit_workspace(&root, &m, &res, lvl, None)?;
-            if online {
-                audit::apply_online_checks(&mut rep, &res, &reg_url, config.token.as_deref());
+            let exe = std::env::current_exe()?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["audit", "--json"]);
+            if let Some(s) = args.get("level").and_then(|v| v.as_str()) {
+                if !s.is_empty() {
+                    cmd.args(["--level", s]);
+                }
             }
-            Ok(serde_json::to_value(rep)?)
+            if args.get("online").and_then(|v| v.as_bool()).unwrap_or(false) {
+                cmd.arg("--online");
+            }
+            if args.get("mutate").and_then(|v| v.as_bool()).unwrap_or(false) {
+                cmd.arg("--mutate");
+                if let Some(n) = args.get("max_mutants").and_then(|v| v.as_u64()) {
+                    cmd.args(["--max-mutants", &n.to_string()]);
+                }
+            }
+            let out = cmd.current_dir(&dir).output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
+                Ok(parsed)
+            } else {
+                Ok(json!({
+                    "ok": out.status.success(),
+                    "stdout": stdout,
+                    "stderr": stderr
+                }))
+            }
         }
         "maraca_diff" => {
             if let (Some(od), Some(nd)) = (

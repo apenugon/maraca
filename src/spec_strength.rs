@@ -65,6 +65,12 @@ pub struct CrateSpecReport {
     pub functions: Vec<FnContractReport>,
 }
 
+impl CrateSpecReport {
+    pub fn is_fully_spec_verified(&self) -> bool {
+        self.pub_fn_count == 0 || self.full_spec_count == self.pub_fn_count
+    }
+}
+
 /// Analyze `specs/*.antt` files and return the set of spec identifiers whose
 /// definitions are pure shape/length/range predicates (e.g. `Digest32 n = n ≡ 32`,
 /// `ProgBound n = (1 ≤ n) × (n ≤ 1024)`), rather than value-level computations.

@@ -192,8 +192,8 @@ pub fn evaluate_dep_policy(
         ));
     }
 
-    // 4. Unsafe blocks (enforced in `strict` or when `deny_unsafe = true`)
-    if (policy.level == TrustLevel::Strict || policy.deny_unsafe)
+    // 4. Unsafe blocks (enforced in `full_spec` / `strict` or when `deny_unsafe = true`)
+    if (matches!(policy.level, TrustLevel::FullSpec | TrustLevel::Strict) || policy.deny_unsafe)
         && facts.unsafe_count > 0
         && !list_contains(&policy.allow_unsafe, &facts.name)
     {
@@ -203,8 +203,8 @@ pub fn evaluate_dep_policy(
         ));
     }
 
-    // 5. Unconfined IO functions (enforced in `strict` or when `deny_unconfined = true`)
-    if (policy.level == TrustLevel::Strict || policy.deny_unconfined)
+    // 5. Unconfined IO functions (enforced in `full_spec` / `strict` or when `deny_unconfined = true`)
+    if (matches!(policy.level, TrustLevel::FullSpec | TrustLevel::Strict) || policy.deny_unconfined)
         && facts.unconfined_count > 0
         && !list_contains(&policy.allow_unconfined, &facts.name)
     {
@@ -228,7 +228,9 @@ pub fn evaluate_dep_policy(
     }
 
     // 6b. Vacuous / trivial contracts (`ensures { true }`, `ensures { ⊤ }`, `requires { false }`)
-    if (policy.level == TrustLevel::Strict || policy.deny_vacuous) && !facts.vacuous_contracts.is_empty() {
+    if (matches!(policy.level, TrustLevel::FullSpec | TrustLevel::Strict) || policy.deny_vacuous)
+        && !facts.vacuous_contracts.is_empty()
+    {
         for vf in &facts.vacuous_contracts {
             facts.violations.push(format!(
                 "vacuous contract on `{}::{}` ({}:{}): `{} {{ {} }}`",
@@ -240,6 +242,31 @@ pub fn evaluate_dep_policy(
     // 7. Functional verification tiers (skip pure AnTT roots — roots are already 100% theorem libraries)
     if facts.kind != "root" && !list_contains(&policy.allow_partial_deps, &facts.name) {
         match policy.level {
+            TrustLevel::FullSpec => {
+                let spec_rep = crate::spec_strength::analyze_crate_spec_strength(Path::new(&facts.source_dir));
+                if !spec_rep.is_fully_spec_verified() {
+                    let weak: Vec<String> = spec_rep
+                        .functions
+                        .iter()
+                        .filter(|f| f.strength != crate::spec_strength::ContractStrength::FullSpec)
+                        .take(5)
+                        .map(|f| format!("{} [{}]", f.name, f.strength.as_str()))
+                        .collect();
+                    let total_weak = spec_rep.pub_fn_count.saturating_sub(spec_rep.full_spec_count);
+                    let more = if total_weak > 5 {
+                        format!(" (+{} more)", total_weak - 5)
+                    } else {
+                        String::new()
+                    };
+                    facts.violations.push(format!(
+                        "policy `full_spec` requires true value-level mathematical contracts on 100% of public functions; {}/{} full_spec, weak/missing on: {}{}",
+                        spec_rep.full_spec_count,
+                        spec_rep.pub_fn_count,
+                        weak.join(", "),
+                        more
+                    ));
+                }
+            }
             TrustLevel::Strict | TrustLevel::FullFunctional => {
                 let missing: Vec<&str> = facts
                     .pub_fns
@@ -296,8 +323,12 @@ pub fn evaluate_dep_policy(
             .iter()
             .filter(|c| !c.functionally_verified)
             .count();
+        let planner_level = match policy.level {
+            TrustLevel::FullSpec => "strict",
+            other => other.as_str(),
+        };
         if let Some(false) = crate::planner::verified_audit_dep(
-            policy.level.as_str(),
+            planner_level,
             facts.proved,
             facts.axioms.len(),
             facts.proof_holes as usize,
