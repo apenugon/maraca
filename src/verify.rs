@@ -141,7 +141,7 @@ pub fn audit_project(root: &Path) -> Result<Audit> {
         let is_proof = rel
             .components()
             .next()
-            .map(|c| c.as_os_str() == "proofs")
+            .map(|c| c.as_os_str() == "proofs" || c.as_os_str() == "lemmas")
             .unwrap_or(false);
         if is_spec {
             total.spec_files += 1;

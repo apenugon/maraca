@@ -27,9 +27,11 @@ mod docgen;
 mod lockfile;
 mod manifest;
 mod mcp;
+mod mutate;
 mod native;
 mod planner;
 mod registry;
+mod spec_strength;
 mod toolchain;
 mod verify;
 mod workspace;
@@ -268,8 +270,14 @@ enum Command {
         /// Independently re-verify theorem outputs with the elaborator-free `antt-core` second kernel
         #[arg(long)]
         recheck_core: bool,
+        /// Run AnTT proof-level mutation testing to detect weak or under-specified contracts
+        #[arg(long)]
+        mutate: bool,
+        /// Maximum number of proof mutants to test with --mutate (default: 24)
+        #[arg(long, default_value_t = 24)]
+        max_mutants: usize,
     },
-    /// Run a zero-trust dependency audit against [policy] / [audit] in maraca.toml
+    /// Run a zero-trust dependency policy, contract-strength, and optional proof-mutation audit
     Audit {
         /// Audit every member in `[workspace]`
         #[arg(long)]
@@ -283,6 +291,12 @@ enum Command {
         /// Registry URL (used with --online)
         #[arg(long)]
         registry: Option<String>,
+        /// Run AnTT proof-level mutation testing on this crate's public contracts
+        #[arg(long)]
+        mutate: bool,
+        /// Maximum number of proof mutants to test with --mutate (default: 24)
+        #[arg(long, default_value_t = 24)]
+        max_mutants: usize,
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
@@ -651,30 +665,30 @@ fn run_cli() -> Result<()> {
         Command::Run { no_gen, regen, recheck_std, verbose, args } => {
             cmd_run(no_gen, regen, recheck_std, verbose, &args)
         }
-        Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core } => {
+        Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core);
+                    let r = cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core)
+                cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants)
             }
         }
-        Command::Audit { workspace, level, online, registry, json } => {
+        Command::Audit { workspace, level, online, registry, mutate, max_mutants, json } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_audit(level.as_deref(), online, &registry, json);
+                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, json);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_audit(level.as_deref(), online, &registry, json)
+                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, json)
             }
         }
         Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
@@ -1651,10 +1665,55 @@ where
     Ok(())
 }
 
+fn print_spec_strength_summary(spec_rep: &spec_strength::CrateSpecReport) {
+    if spec_rep.pub_fn_count == 0 {
+        return;
+    }
+    println!(
+        "  spec compliance  : {}/{} full_spec — {}",
+        spec_rep.full_spec_count, spec_rep.pub_fn_count, spec_rep.proof_tier_label
+    );
+    let weak: Vec<&spec_strength::FnContractReport> = spec_rep
+        .functions
+        .iter()
+        .filter(|f| f.strength != spec_strength::ContractStrength::FullSpec)
+        .collect();
+    if !weak.is_empty() {
+        for f in weak.iter().take(12) {
+            println!(
+                "    • {} ({}) [{}]: {}",
+                f.name,
+                f.file,
+                f.strength.as_str(),
+                f.reason
+            );
+        }
+        if weak.len() > 12 {
+            println!("    … and {} more function(s)", weak.len() - 12);
+        }
+    }
+}
+
+fn print_mutation_summary(mrep: &mutate::MutationReport) {
+    let icon = if mrep.survived == 0 { "✔" } else { "✘" };
+    println!(
+        "  proof mutation   : {}/{} mutants killed ({:.1}%) {}",
+        mrep.killed, mrep.total_mutants, mrep.kill_rate_pct, icon
+    );
+    for r in mrep.results.iter().filter(|r| !r.killed) {
+        println!(
+            "    ✘ SURVIVED: {}::{} ({}) — contract allowed sabotaged body to pass AnTT!",
+            r.file, r.fn_name, r.mutation
+        );
+    }
+}
+
 fn cmd_audit(
     level_flag: Option<&str>,
     online: bool,
     registry_flag: &Option<String>,
+    run_mutate: bool,
+    max_mutants: usize,
     json: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
@@ -1678,12 +1737,44 @@ fn cmd_audit(
         let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
         audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref());
     }
+    let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
+    let mutation_rep = if run_mutate {
+        let rattle_dir = toolchain::active_toolchain_dir()
+            .context("`--mutate` requires an active Rattle toolchain (`maraca toolchain install`)")?;
+        if !json {
+            eprintln!("Running AnTT proof-level mutation testing (up to {} mutants)...", max_mutants);
+        }
+        Some(mutate::run_proof_mutation(
+            &root,
+            &m,
+            &resolution,
+            &rattle_dir,
+            max_mutants,
+            json,
+        )?)
+    } else {
+        None
+    };
+
+    let mutation_failed = mutation_rep.as_ref().map(|r| r.survived > 0).unwrap_or(false);
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "policy_audit": report,
+                "spec_strength": spec_rep,
+                "mutation": mutation_rep,
+                "passed": report.passed && !mutation_failed,
+            }))?
+        );
     } else {
         audit::print_report(&report);
+        print_spec_strength_summary(&spec_rep);
+        if let Some(ref mr) = mutation_rep {
+            print_mutation_summary(mr);
+        }
     }
-    if !report.passed {
+    if !report.passed || mutation_failed {
         std::process::exit(1);
     }
     Ok(())
@@ -2089,6 +2180,7 @@ fn cmd_update(
 // verify
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_verify(
     json: bool,
     brief: bool,
@@ -2097,6 +2189,8 @@ fn cmd_verify(
     regen: bool,
     recheck_std: bool,
     recheck_core: bool,
+    run_mutate: bool,
+    max_mutants: usize,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
@@ -2264,6 +2358,27 @@ fn cmd_verify(
         }
     }
 
+    let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
+    let mutation_rep = if run_mutate && build_ok && proved {
+        if let Some(ref tc_dir) = rattle_dir {
+            if !json {
+                eprintln!("Running AnTT proof-level mutation testing (up to {} mutants)...", max_mutants);
+            }
+            let mr = mutate::run_proof_mutation(&root, &m, &resolution, tc_dir, max_mutants, json)?;
+            if mr.survived > 0 {
+                failures.push(format!(
+                    "proof mutation testing: {}/{} sabotaged mutant(s) survived AnTT (contracts too weak)",
+                    mr.survived, mr.total_mutants
+                ));
+            }
+            Some(mr)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let cert = verify::Certificate {
         seed: m.seed.name.clone(),
         version: m.seed.version.clone(),
@@ -2283,9 +2398,20 @@ fn cmd_verify(
     };
 
     if json {
-        println!("{}", serde_json::to_string_pretty(&cert)?);
+        let mut val = serde_json::to_value(&cert)?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("spec_strength".to_string(), serde_json::to_value(&spec_rep)?);
+            if let Some(ref mr) = mutation_rep {
+                obj.insert("mutation".to_string(), serde_json::to_value(mr)?);
+            }
+        }
+        println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
         print!("{}", verify::render_certificate(&cert));
+        print_spec_strength_summary(&spec_rep);
+        if let Some(ref mr) = mutation_rep {
+            print_mutation_summary(mr);
+        }
     }
 
     if !cert.is_valid() {
