@@ -1,0 +1,355 @@
+//! Built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server (`maraca mcp`).
+//!
+//! Lets AI coding agents and multi-agent swarms (Claude Code, Codex, Cursor,
+//! Antigravity) natively discover, inspect, prove, audit, diff, and plan Rattle
+//! packages with structured JSON outputs — zero extra packages or Node.js needed.
+
+use std::io::{BufRead, Write};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use anyhow::Result;
+use serde_json::{json, Value};
+
+use crate::{audit, diff, docgen, lockfile, manifest, registry, workspace};
+
+const PROTOCOL_VERSION: &str = "2024-11-05";
+
+/// Run the stdio MCP server loop until EOF.
+pub fn run_stdio() -> Result<()> {
+    let stdin = std::io::stdin();
+    let stdout = std::io::stdout();
+    let mut reader = stdin.lock();
+    let mut writer = stdout.lock();
+    serve_stream(&mut reader, &mut writer)
+}
+
+/// Process newline-delimited JSON-RPC 2.0 requests from `reader` and write responses to `writer`.
+pub fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let req: Value = match serde_json::from_str(trimmed) {
+            Ok(v) => v,
+            Err(e) => {
+                let err = json!({
+                    "jsonrpc": "2.0",
+                    "id": Value::Null,
+                    "error": { "code": -32700, "message": format!("parse error: {}", e) }
+                });
+                writeln!(writer, "{}", serde_json::to_string(&err)?)?;
+                writer.flush()?;
+                continue;
+            }
+        };
+        if let Some(resp) = handle_request(&req) {
+            writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
+            writer.flush()?;
+        }
+    }
+    Ok(())
+}
+
+/// Handle a single JSON-RPC 2.0 message. Returns `None` for notifications.
+pub fn handle_request(req: &Value) -> Option<Value> {
+    let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+    let id = req.get("id").cloned();
+
+    // JSON-RPC notifications have no `id` and expect no reply.
+    if id.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id = id.unwrap();
+
+    let result = match method {
+        "initialize" => Ok(json!({
+            "protocolVersion": PROTOCOL_VERSION,
+            "capabilities": { "tools": {} },
+            "serverInfo": {
+                "name": "maraca",
+                "version": env!("CARGO_PKG_VERSION")
+            }
+        })),
+        "ping" => Ok(json!({})),
+        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/call" => {
+            let params = req.get("params").cloned().unwrap_or(Value::Null);
+            let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match dispatch_tool(name, &args) {
+                Ok(payload) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                    }],
+                    "isError": false
+                })),
+                Err(e) => Ok(json!({
+                    "content": [{
+                        "type": "text",
+                        "text": format!("error: {:#}", e)
+                    }],
+                    "isError": true
+                })),
+            }
+        }
+        other => Err((-32601, format!("method not found: {}", other))),
+    };
+
+    Some(match result {
+        Ok(res) => json!({ "jsonrpc": "2.0", "id": id, "result": res }),
+        Err((code, msg)) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": { "code": code, "message": msg }
+        }),
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "maraca_search",
+            "description": "Search formally verified Rattle Seeds, Programs, and AnTT Roots on maraca.dev.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search query (e.g. 'async', 'sha256', 'http')" },
+                    "verified_only": { "type": "boolean", "description": "Only return proof-verified packages" }
+                }
+            }
+        },
+        {
+            "name": "maraca_inspect",
+            "description": "Inspect a package's public .rt API signatures, requires/ensures contracts, proof tier, and specs/*.antt.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["name"],
+                "properties": {
+                    "name": { "type": "string", "description": "Package name on maraca.dev" }
+                }
+            }
+        },
+        {
+            "name": "maraca_shake",
+            "description": "Run Rattle proof verification and executable tests in a project directory, returning structured certificate & compact diagnostics.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" }
+                }
+            }
+        },
+        {
+            "name": "maraca_audit",
+            "description": "Run a zero-trust dependency audit against [policy]/[audit] in maraca.toml (defaults to used_functional).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" },
+                    "level": { "type": "string", "description": "Optional override: strict | full_functional | used_functional | proved | permissive" },
+                    "online": { "type": "boolean", "description": "Check lockfile provenance & yanks against maraca.dev" }
+                }
+            }
+        },
+        {
+            "name": "maraca_diff",
+            "description": "Semantically diff public contracts (requires/ensures) and AnTT specs between two versions or local directories to detect contract weakening.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "old_version": { "type": "string" },
+                    "new_version": { "type": "string" },
+                    "old_dir": { "type": "string" },
+                    "new_dir": { "type": "string" }
+                }
+            }
+        },
+        {
+            "name": "maraca_plan",
+            "description": "Compute deterministic topological parallel execution waves for a [workspace] so multi-agent swarms can build/prove crates in parallel.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Workspace root directory (defaults to cwd)" }
+                }
+            }
+        },
+        {
+            "name": "maraca_doc",
+            "description": "Generate contract-first Markdown or HTML API docs for a Rattle package.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string" },
+                    "html": { "type": "boolean" }
+                }
+            }
+        }
+    ])
+}
+
+fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(None, Some(&config));
+    let reg = registry::Registry::new(&reg_url, config.token.clone());
+
+    match name {
+        "maraca_search" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let verified_only = args.get("verified_only").and_then(|v| v.as_bool()).unwrap_or(false);
+            let seeds = reg.search(q, verified_only)?;
+            Ok(serde_json::to_value(seeds)?)
+        }
+        "maraca_inspect" => {
+            let pkg = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing `name`"))?;
+            let iface = reg.seed_interface(pkg)?;
+            Ok(iface)
+        }
+        "maraca_shake" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let exe = std::env::current_exe()?;
+            let out = Command::new(exe)
+                .args(["verify", "--json", "--brief"])
+                .current_dir(&dir)
+                .output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
+                Ok(parsed)
+            } else {
+                Ok(json!({
+                    "ok": out.status.success(),
+                    "stdout": stdout,
+                    "stderr": stderr
+                }))
+            }
+        }
+        "maraca_audit" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir)
+                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
+            let m = manifest::Manifest::load(&root)?;
+            let lvl = match args.get("level").and_then(|v| v.as_str()) {
+                Some(s) if !s.is_empty() => Some(manifest::TrustLevel::parse(s)?),
+                _ => None,
+            };
+            let online = args.get("online").and_then(|v| v.as_bool()).unwrap_or(false);
+            let mut lock = lockfile::LockStore::load(&root)?;
+            let res = lock.resolve_all(&root, &m)?;
+            let mut rep = audit::audit_workspace(&root, &m, &res, lvl, None)?;
+            if online {
+                audit::apply_online_checks(&mut rep, &res, &reg_url, config.token.as_deref());
+            }
+            Ok(serde_json::to_value(rep)?)
+        }
+        "maraca_diff" => {
+            if let (Some(od), Some(nd)) = (
+                args.get("old_dir").and_then(|v| v.as_str()),
+                args.get("new_dir").and_then(|v| v.as_str()),
+            ) {
+                let s1 = diff::snapshot_package_dir(Path::new(od))?;
+                let s2 = diff::snapshot_package_dir(Path::new(nd))?;
+                let pname = args.get("name").and_then(|v| v.as_str()).unwrap_or("package");
+                let rep = diff::diff_snapshots(pname, od, nd, &s1, &s2);
+                Ok(serde_json::to_value(rep)?)
+            } else {
+                let pkg = args
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("pass `name` + `old_version` + `new_version` (or `old_dir` + `new_dir`)"))?;
+                let ov = args
+                    .get("old_version")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing `old_version`"))?;
+                let nv = args
+                    .get("new_version")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| anyhow::anyhow!("missing `new_version`"))?;
+                let tmp = std::env::temp_dir().join(format!("maraca-mcp-diff-{}-{}", pkg, std::process::id()));
+                let _ = std::fs::remove_dir_all(&tmp);
+                let d1 = tmp.join("old");
+                let d2 = tmp.join("new");
+                std::fs::create_dir_all(&d1)?;
+                std::fs::create_dir_all(&d2)?;
+                let (b1, _) = reg.download_seed(pkg, ov)?;
+                let (b2, _) = reg.download_seed(pkg, nv)?;
+                crate::archive::extract_tar_gz(&b1, &d1)?;
+                crate::archive::extract_tar_gz(&b2, &d2)?;
+                let s1 = diff::snapshot_package_dir(&d1)?;
+                let s2 = diff::snapshot_package_dir(&d2)?;
+                let _ = std::fs::remove_dir_all(&tmp);
+                let rep = diff::diff_snapshots(pkg, ov, nv, &s1, &s2);
+                Ok(serde_json::to_value(rep)?)
+            }
+        }
+        "maraca_plan" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir)
+                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
+            let plan = workspace::compute_parallel_plan(&root)?;
+            Ok(serde_json::to_value(plan)?)
+        }
+        "maraca_doc" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir)
+                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
+            let m = manifest::Manifest::load(&root)?;
+            let html = args.get("html").and_then(|v| v.as_bool()).unwrap_or(false);
+            let out_path = docgen::generate_docs(&root, &m, &root.join("target/doc"), html)?;
+            Ok(json!({ "generated": out_path.display().to_string() }))
+        }
+        other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
+    }
+}
+
+fn resolve_dir(opt: Option<&str>) -> Result<PathBuf> {
+    match opt {
+        Some(s) if !s.trim().is_empty() => Ok(PathBuf::from(s)),
+        _ => Ok(std::env::current_dir()?),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn mcp_initialize_and_tools_list() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}\n"
+        );
+        let mut reader = Cursor::new(input.as_bytes());
+        let mut output = Vec::new();
+        serve_stream(&mut reader, &mut output).unwrap();
+        let out_str = String::from_utf8(output).unwrap();
+        let lines: Vec<&str> = out_str.lines().collect();
+        assert_eq!(lines.len(), 3); // notification produces no response
+
+        let r1: Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(r1["result"]["serverInfo"]["name"], "maraca");
+
+        let r2: Value = serde_json::from_str(lines[1]).unwrap();
+        let tools = r2["result"]["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "maraca_shake"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_audit"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_plan"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_diff"));
+    }
+}

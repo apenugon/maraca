@@ -13,6 +13,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use serde::Serialize;
 
 use crate::manifest::{self, Manifest};
 
@@ -22,6 +23,72 @@ pub struct WorkspaceMember {
     pub version: String,
     pub dir: PathBuf,
     pub manifest: Manifest,
+}
+
+/// A parallel execution wave of independent workspace members for agent swarms / CI.
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanWave {
+    pub wave: usize,
+    pub members: Vec<PlanNode>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct PlanNode {
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub dir: String,
+    pub workspace_deps: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WorkspacePlan {
+    pub total_members: usize,
+    pub waves: Vec<PlanWave>,
+}
+
+/// Compute deterministic parallel execution waves (level-order topological DAG).
+/// All members in wave `k` depend strictly on members in waves `< k` and may be
+/// built, proved, or tested concurrently by parallel workers.
+pub fn compute_parallel_plan(root: &Path) -> Result<WorkspacePlan> {
+    let ordered = load_workspace_ordered(root)?;
+    let member_names: BTreeSet<String> = ordered.iter().map(|m| m.name.clone()).collect();
+    let mut depth_of: BTreeMap<String, usize> = BTreeMap::new();
+    let mut wave_map: BTreeMap<usize, Vec<PlanNode>> = BTreeMap::new();
+
+    for m in &ordered {
+        let mut ws_deps: Vec<String> = m
+            .manifest
+            .dependencies
+            .keys()
+            .filter(|d| member_names.contains(*d))
+            .cloned()
+            .collect();
+        ws_deps.sort();
+        let w = ws_deps
+            .iter()
+            .filter_map(|d| depth_of.get(d))
+            .max()
+            .map(|x| x + 1)
+            .unwrap_or(0);
+        depth_of.insert(m.name.clone(), w);
+        wave_map.entry(w).or_default().push(PlanNode {
+            name: m.name.clone(),
+            version: m.version.clone(),
+            kind: m.manifest.seed.kind.as_str().to_string(),
+            dir: m.dir.display().to_string(),
+            workspace_deps: ws_deps,
+        });
+    }
+
+    let waves = wave_map
+        .into_iter()
+        .map(|(wave, members)| PlanWave { wave, members })
+        .collect();
+    Ok(WorkspacePlan {
+        total_members: ordered.len(),
+        waves,
+    })
 }
 
 /// Discover all workspace members starting from `root` and return them in

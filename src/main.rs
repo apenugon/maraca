@@ -26,6 +26,7 @@ mod diff;
 mod docgen;
 mod lockfile;
 mod manifest;
+mod mcp;
 mod native;
 mod registry;
 mod toolchain;
@@ -318,6 +319,29 @@ enum Command {
         #[arg(long)]
         html: bool,
     },
+    /// Compute deterministic parallel workspace execution waves for CI and AI agent swarms
+    Plan {
+        /// Emit machine-readable JSON DAG plan
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upgrade dependencies with automatic contract-weakening checks (Proof-Checked SemVer)
+    Update {
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Show planned upgrades and contract diffs without modifying maraca.toml
+        #[arg(long)]
+        dry_run: bool,
+        /// Allow upgrades even if a contract was weakened (NOT recommended)
+        #[arg(long)]
+        allow_weakening: bool,
+        /// Emit machine-readable JSON report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents
+    Mcp,
     /// Search the seed registry
     Search {
         /// Query string
@@ -472,7 +496,59 @@ enum ToolchainCommand {
     Active,
 }
 
-fn main() -> Result<()> {
+fn main() {
+    if let Err(err) = run_cli() {
+        print_structured_error(&err);
+        std::process::exit(1);
+    }
+}
+
+fn print_structured_error(err: &anyhow::Error) {
+    let msg = format!("{:#}", err);
+    let lower = msg.to_ascii_lowercase();
+    let (code, fix) = if lower.contains("dependency audit failed") || lower.contains("policy") {
+        (
+            "E2001",
+            "Run `maraca audit` to inspect trust violations, or adjust `[policy]` in maraca.toml.",
+        )
+    } else if lower.contains("contract weakening") || lower.contains("vacuous") {
+        (
+            "E2002",
+            "Review changes with `maraca diff <pkg> <old> <new>` before accepting the upgrade.",
+        )
+    } else if lower.contains("verification failed") || lower.contains("theorem") || lower.contains("proof") {
+        (
+            "E3001",
+            "Run `maraca shake --brief` for compact file:line goals and proof stubs.",
+        )
+    } else if lower.contains("no active toolchain") || lower.contains("rattle binary") || lower.contains("antt-core") {
+        (
+            "E4001",
+            "Run `maraca toolchain install 0.1.0` or set `MARACA_RATTLE_DIR=/path/to/rattle/rattle`.",
+        )
+    } else if lower.contains("no maraca.toml") || lower.contains("no seed.toml") || lower.contains("invalid maraca.toml") {
+        (
+            "E1001",
+            "Run `maraca init` or `maraca new <name>` to create a valid maraca.toml.",
+        )
+    } else if lower.contains("cyclic workspace") || lower.contains("workspace") {
+        (
+            "E6001",
+            "Inspect `[workspace].members` in maraca.toml and run `maraca plan`.",
+        )
+    } else if lower.contains("http") || lower.contains("registry") || lower.contains("token") {
+        (
+            "E5001",
+            "Check connectivity to maraca.dev or run `maraca login --token <TOKEN>`.",
+        )
+    } else {
+        ("E0001", "Run with `--help` or `maraca shake --brief` for details.")
+    };
+    eprintln!("error[{}]: {}", code, msg);
+    eprintln!("  fix: {}", fix);
+}
+
+fn run_cli() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
@@ -584,6 +660,11 @@ fn main() -> Result<()> {
         }
         Command::Fmt { check } => cmd_fmt(check),
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
+        Command::Plan { json } => cmd_plan(json),
+        Command::Update { registry, dry_run, allow_weakening, json } => {
+            cmd_update(&registry, dry_run, allow_weakening, json)
+        }
+        Command::Mcp => mcp::run_stdio(),
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
@@ -1651,6 +1732,178 @@ fn cmd_doc(out_flag: Option<&Path>, html: bool) -> Result<()> {
         .unwrap_or_else(|| root.join("target/doc"));
     let written = docgen::generate_docs(&root, &m, &out_dir, html)?;
     println!("generated contract docs: {}", written.display());
+    Ok(())
+}
+
+fn cmd_plan(json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let plan = workspace::compute_parallel_plan(&root)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&plan)?);
+    } else {
+        println!(
+            "Workspace parallel execution plan ({} member(s), {} wave(s)):",
+            plan.total_members,
+            plan.waves.len()
+        );
+        for wave in &plan.waves {
+            let names: Vec<String> = wave
+                .members
+                .iter()
+                .map(|m| format!("{} v{}", m.name, m.version))
+                .collect();
+            println!("  wave {}: {}", wave.wave, names.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn cmd_update(
+    registry_flag: &Option<String>,
+    dry_run: bool,
+    allow_weakening: bool,
+    json: bool,
+) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let mut m = Manifest::load(&root)?;
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&reg_url, config.token.clone());
+
+    let mut lock = lockfile::LockStore::load(&root)?;
+    let mut results = Vec::new();
+    let mut blocked = Vec::new();
+    let mut updated_count = 0usize;
+
+    let dep_names: Vec<String> = m.dependencies.keys().cloned().collect();
+    for dep_name in dep_names {
+        let Some(dep) = m.dependencies.get(&dep_name).cloned() else {
+            continue;
+        };
+        // Only check registry deps (skip path and git deps).
+        if matches!(&dep, Dependency::Table(t) if t.path.is_some() || t.git.is_some()) {
+            continue;
+        }
+        let current_ver = lock
+            .lock
+            .get(&dep_name)
+            .map(|e| e.version.clone())
+            .or_else(|| dep.version().map(|v| v.trim_start_matches(['^', '~', '=']).to_string()))
+            .unwrap_or_default();
+        let detail = match reg.seed_detail(&dep_name) {
+            Ok(d) => d,
+            Err(e) => {
+                results.push(serde_json::json!({
+                    "name": dep_name,
+                    "status": "error",
+                    "error": e.to_string()
+                }));
+                continue;
+            }
+        };
+        let latest = detail.latest_version.clone();
+        if current_ver == latest || current_ver.is_empty() {
+            results.push(serde_json::json!({
+                "name": dep_name,
+                "current": current_ver,
+                "latest": latest,
+                "status": "up_to_date"
+            }));
+            continue;
+        }
+
+        // Contract-aware upgrade check!
+        let tmp = std::env::temp_dir().join(format!(
+            "maraca-update-{}-{}",
+            dep_name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        let d_old = tmp.join("old");
+        let d_new = tmp.join("new");
+        fs::create_dir_all(&d_old)?;
+        fs::create_dir_all(&d_new)?;
+        let (b_old, _) = reg.download_seed(&dep_name, &current_ver)?;
+        let (b_new, _) = reg.download_seed(&dep_name, &latest)?;
+        archive::extract_tar_gz(&b_old, &d_old)?;
+        archive::extract_tar_gz(&b_new, &d_new)?;
+        let s_old = diff::snapshot_package_dir(&d_old)?;
+        let s_new = diff::snapshot_package_dir(&d_new)?;
+        let _ = fs::remove_dir_all(&tmp);
+
+        let diff_rep = diff::diff_snapshots(&dep_name, &current_ver, &latest, &s_old, &s_new);
+        if diff_rep.has_weakening && !allow_weakening {
+            blocked.push(format!("{} ({} -> {})", dep_name, current_ver, latest));
+            if !json {
+                diff::print_diff_report(&diff_rep);
+            }
+            results.push(serde_json::json!({
+                "name": dep_name,
+                "current": current_ver,
+                "latest": latest,
+                "status": "blocked_contract_weakening",
+                "diff": diff_rep
+            }));
+            continue;
+        }
+
+        if !dry_run {
+            let new_dep = match dep {
+                Dependency::Simple(_) => Dependency::Simple(latest.clone()),
+                Dependency::Table(mut t) => {
+                    t.version = Some(latest.clone());
+                    Dependency::Table(t)
+                }
+            };
+            m.add_dependency(&dep_name, new_dep);
+            updated_count += 1;
+        }
+        results.push(serde_json::json!({
+            "name": dep_name,
+            "current": current_ver,
+            "latest": latest,
+            "status": if dry_run { "would_update" } else { "updated" },
+            "has_weakening": diff_rep.has_weakening
+        }));
+    }
+
+    if !dry_run && updated_count > 0 {
+        m.save(&root)?;
+        let res = lock.resolve_all(&root, &m)?;
+        enforce_workspace_policy(&root, &m, &res)?;
+        lock.save(&root)?;
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "dry_run": dry_run,
+                "updated": updated_count,
+                "blocked": blocked,
+                "dependencies": results
+            }))?
+        );
+    } else {
+        for r in &results {
+            println!(
+                "  {} ({} -> {}): {}",
+                r["name"].as_str().unwrap_or(""),
+                r["current"].as_str().unwrap_or("-"),
+                r["latest"].as_str().unwrap_or("-"),
+                r["status"].as_str().unwrap_or("")
+            );
+        }
+        if !blocked.is_empty() {
+            bail!(
+                "contract weakening blocked {} upgrade(s): {}",
+                blocked.len(),
+                blocked.join(", ")
+            );
+        }
+    }
     Ok(())
 }
 
