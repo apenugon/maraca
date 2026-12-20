@@ -197,11 +197,23 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "maraca_doctor",
-            "description": "Check Rattle toolchain, compiler SHA-256, antt-core, formally verified maraca_planner ELF status, manifest, and policy health.",
+            "description": "Check Rattle toolchain, compiler SHA-256, antt-core, formally verified maraca_planner ELF status, manifest, lockfile, and policy health.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "dir": { "type": "string", "description": "Optional project directory (defaults to cwd)" }
+                }
+            }
+        },
+        {
+            "name": "maraca_lock",
+            "description": "Generate, refresh, or verify (--check) the proof-pinned maraca.lock lockfile with SHA-256 checksums and compiler provenance.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" },
+                    "check": { "type": "boolean", "description": "Verify maraca.lock is up-to-date without modifying it" },
+                    "frozen": { "type": "boolean", "description": "Require cache-only offline resolution" }
                 }
             }
         }
@@ -331,6 +343,12 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let antt_core = crate::verify::find_antt_core(tc.as_deref());
             let verified_planner = crate::planner::active_planner_info();
             let manifest_dir = manifest::find_manifest_dir(&dir);
+            let lock_file = manifest_dir.as_deref().and_then(manifest::lock_path);
+            let locked_count = manifest_dir
+                .as_deref()
+                .and_then(|d| manifest::Lockfile::load(d).ok())
+                .map(|l| l.seed.len())
+                .unwrap_or(0);
             let policy_level = manifest_dir
                 .as_deref()
                 .and_then(|d| manifest::Manifest::load(d).ok())
@@ -345,9 +363,32 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 "verified_planner_path": verified_planner.as_ref().map(|(p, _)| p.display().to_string()),
                 "verified_planner_version": verified_planner.as_ref().map(|(_, v)| v.clone()),
                 "manifest_found": manifest_dir.is_some(),
+                "lockfile": lock_file.map(|p| p.display().to_string()),
+                "locked_packages": locked_count,
                 "policy_level": policy_level,
                 "logged_in": config.token.is_some(),
                 "registry": reg_url
+            }))
+        }
+        "maraca_lock" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir)
+                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
+            let m = manifest::Manifest::load(&root)?;
+            let check = args.get("check").and_then(|v| v.as_bool()).unwrap_or(false);
+            let frozen = args.get("frozen").and_then(|v| v.as_bool()).unwrap_or(false);
+            let opts = lockfile::ResolveOptions { locked: check, frozen };
+            let mut store = lockfile::LockStore::load(&root)?;
+            let _res = store.resolve_all_with_options(&root, &m, opts)?;
+            if !opts.is_locked() {
+                store.save(&root)?;
+            }
+            Ok(json!({
+                "ok": true,
+                "checked": check,
+                "frozen": frozen,
+                "packages": store.lock.seed,
+                "compiler_sha256": store.lock.compiler_sha256
             }))
         }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),

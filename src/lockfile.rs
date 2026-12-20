@@ -9,8 +9,26 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
+
+static GLOBAL_LOCKED: AtomicBool = AtomicBool::new(false);
+static GLOBAL_FROZEN: AtomicBool = AtomicBool::new(false);
+
+/// Set process-wide `--locked` / `--frozen` flags parsed from the CLI.
+pub fn set_global_resolve_options(opts: ResolveOptions) {
+    GLOBAL_LOCKED.store(opts.locked, Ordering::Relaxed);
+    GLOBAL_FROZEN.store(opts.frozen, Ordering::Relaxed);
+}
+
+/// Read process-wide `--locked` / `--frozen` flags.
+pub fn global_resolve_options() -> ResolveOptions {
+    ResolveOptions {
+        locked: GLOBAL_LOCKED.load(Ordering::Relaxed),
+        frozen: GLOBAL_FROZEN.load(Ordering::Relaxed),
+    }
+}
 
 use crate::manifest::{
     Dependency, DepSource, LockEntry, Lockfile, Manifest,
@@ -26,7 +44,22 @@ pub struct Resolution {
     paths: BTreeMap<String, PathBuf>,
 }
 
-/// Loads/maintains `Seed.lock` and resolves the dependency graph.
+/// Controls how dependency resolution interacts with `maraca.lock` and network access.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ResolveOptions {
+    /// Fail if `maraca.lock` is missing or would be modified by resolution.
+    pub locked: bool,
+    /// Implies `locked`, and also forbids all network access (cache-only).
+    pub frozen: bool,
+}
+
+impl ResolveOptions {
+    pub fn is_locked(self) -> bool {
+        self.locked || self.frozen
+    }
+}
+
+/// Loads/maintains `maraca.lock` (legacy `Seed.lock`) and resolves the dependency graph.
 pub struct LockStore {
     pub lock: Lockfile,
 }
@@ -62,9 +95,18 @@ impl LockStore {
             .iter()
             .find(|v| v.version == version)
             .with_context(|| format!("version {} of {} not in registry detail", version, name))?;
-        let (proved, axioms) = match &version_detail.verification {
-            Some(v) => (v.proved, v.axioms),
-            None => (false, 0),
+        let (proved, axioms, proof_holes, compiler_sha256) = match &version_detail.verification {
+            Some(v) => (
+                v.proved,
+                v.axioms,
+                v.proof_holes,
+                if v.compiler_sha256.is_empty() {
+                    None
+                } else {
+                    Some(v.compiler_sha256.clone())
+                },
+            ),
+            None => (false, 0, 0, None),
         };
         let deps = version_detail
             .dependencies
@@ -83,6 +125,8 @@ impl LockStore {
             checksum: sha256.to_string(),
             proved,
             axioms,
+            proof_holes,
+            compiler_sha256,
             dependencies: deps,
         });
         Ok(())
@@ -95,9 +139,27 @@ impl LockStore {
     }
 
     /// Resolve the full transitive graph starting from the manifest's
-    /// `[dependencies]`. Fetches missing registry seeds into the cache and
-    /// updates the lock in memory.
+    /// `[dependencies]` with default (unlocked, online) options.
     pub fn resolve_all(&mut self, root: &Path, manifest: &Manifest) -> Result<Resolution> {
+        self.resolve_all_with_options(root, manifest, ResolveOptions::default())
+    }
+
+    /// Resolve the full transitive graph with explicit `--locked` / `--frozen` semantics.
+    pub fn resolve_all_with_options(
+        &mut self,
+        root: &Path,
+        manifest: &Manifest,
+        opts: ResolveOptions,
+    ) -> Result<Resolution> {
+        let had_lockfile = crate::manifest::lock_path(root).is_some();
+        if opts.is_locked() && !had_lockfile && !manifest.dependencies.is_empty() {
+            bail!(
+                "lockfile `maraca.lock` is missing (required by `--{}`); run `maraca lock` first",
+                if opts.frozen { "frozen" } else { "locked" }
+            );
+        }
+        let before = self.lock.clone();
+
         let mut res = Resolution::default();
         let mut visiting: BTreeSet<String> = BTreeSet::new();
         let config = crate::registry::Config::load();
@@ -111,10 +173,36 @@ impl LockStore {
                 dep,
                 &default_registry,
                 &config.token,
+                opts,
                 &mut visiting,
                 &mut res,
             )
             .with_context(|| format!("resolving dependency `{}`", name))?;
+        }
+
+        // Prune unreachable entries and record toolchain provenance.
+        let reachable: BTreeSet<String> = res.entries.keys().cloned().collect();
+        self.lock.retain_reachable(&reachable);
+        self.lock.rattle_version = Some(manifest.toolchain.rattle.clone());
+        if let Some(tc_dir) = crate::toolchain::active_toolchain_dir() {
+            if let Ok(sha) = crate::verify::compiler_sha256(&tc_dir) {
+                if !sha.is_empty() {
+                    self.lock.compiler_sha256 = Some(sha);
+                }
+            }
+        }
+
+        if opts.is_locked() {
+            let diffs = before.diff_against(&self.lock);
+            if !diffs.is_empty() {
+                // Restore untouched lockfile in memory and fail loudly.
+                self.lock = before;
+                bail!(
+                    "lockfile `maraca.lock` is out of date (`--{}` forbids modifying it):\n  - {}\nRun `maraca lock` to update it.",
+                    if opts.frozen { "frozen" } else { "locked" },
+                    diffs.join("\n  - ")
+                );
+            }
         }
         Ok(res)
     }
@@ -127,6 +215,7 @@ impl LockStore {
         dep: &Dependency,
         default_registry: &str,
         token: &Option<String>,
+        opts: ResolveOptions,
         visiting: &mut BTreeSet<String>,
         res: &mut Resolution,
     ) -> Result<()> {
@@ -149,6 +238,7 @@ impl LockStore {
                     t.rev.as_deref(),
                     t.branch.as_deref(),
                     t.subdir.as_deref(),
+                    opts,
                     res,
                 )?
             }
@@ -157,7 +247,7 @@ impl LockStore {
                     .version()
                     .with_context(|| format!("dependency `{}` has no version", name))?;
                 let registry_url = dep.registry().unwrap_or(default_registry);
-                self.resolve_registry(root, name, version_req, registry_url, token, res)?
+                self.resolve_registry(root, name, version_req, registry_url, token, opts, res)?
             }
         };
 
@@ -174,6 +264,7 @@ impl LockStore {
                     sub_dep,
                     default_registry,
                     &sub_config_token,
+                    opts,
                     visiting,
                     res,
                 )
@@ -186,6 +277,7 @@ impl LockStore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_registry(
         &mut self,
         _root: &Path,
@@ -193,6 +285,7 @@ impl LockStore {
         version_req: &str,
         registry_url: &str,
         token: &Option<String>,
+        opts: ResolveOptions,
         res: &mut Resolution,
     ) -> Result<Outcome> {
         // Already locked with a compatible version AND unpacked in cache? Reuse.
@@ -206,6 +299,14 @@ impl LockStore {
                     });
                 }
             }
+        }
+
+        if opts.frozen {
+            bail!(
+                "`--frozen` forbids network access, but `{}` ({}) is not cached locally; run `maraca lock` while online first",
+                name,
+                version_req
+            );
         }
 
         let reg = Registry::new(registry_url, token.clone());
@@ -258,9 +359,18 @@ impl LockStore {
             .iter()
             .find(|v| v.version == chosen)
             .context("version detail missing after download")?;
-        let (proved, axioms) = match &version_detail.verification {
-            Some(v) => (v.proved, v.axioms),
-            None => (false, 0),
+        let (proved, axioms, proof_holes, compiler_sha256) = match &version_detail.verification {
+            Some(v) => (
+                v.proved,
+                v.axioms,
+                v.proof_holes,
+                if v.compiler_sha256.is_empty() {
+                    None
+                } else {
+                    Some(v.compiler_sha256.clone())
+                },
+            ),
+            None => (false, 0, 0, None),
         };
         let entry = LockEntry {
             name: name.to_string(),
@@ -269,6 +379,8 @@ impl LockStore {
             checksum: sha,
             proved,
             axioms,
+            proof_holes,
+            compiler_sha256,
             dependencies: version_detail
                 .dependencies
                 .iter()
@@ -301,13 +413,16 @@ impl LockStore {
         let m = Manifest::load(&abs)
             .with_context(|| format!("`{}` at {} has no valid maraca.toml (or Seed.toml)", name, abs.display()))?;
         let checksum = hash_tree(&abs)?;
+        let audit = crate::verify::audit_project(&abs).unwrap_or_default();
         let entry = LockEntry {
             name: m.seed.name.clone(),
             version: m.seed.version.clone(),
             source: DepSource::path(&relativize_from(&abs, root)),
             checksum,
-            proved: true, // path seeds are audited live by `maraca verify`
-            axioms: 0,
+            proved: audit.proved() && m.seed.proved.unwrap_or(true),
+            axioms: audit.axioms,
+            proof_holes: audit.proof_holes,
+            compiler_sha256: None,
             dependencies: m.dependencies.keys().cloned().collect(),
         };
         let path_name = entry.name.clone();
@@ -328,6 +443,7 @@ impl LockStore {
         rev: Option<&str>,
         branch: Option<&str>,
         subdir: Option<&str>,
+        opts: ResolveOptions,
         res: &mut Resolution,
     ) -> Result<Outcome> {
         let locked_rev = self
@@ -349,6 +465,13 @@ impl LockStore {
         let repo_dir = cache_base.join(format!("{}-{}", name, url_hash));
 
         if !repo_dir.join(".git").exists() {
+            if opts.frozen {
+                bail!(
+                    "`--frozen` forbids network access, but git dependency `{}` ({}) is not cloned in cache",
+                    name,
+                    url
+                );
+            }
             let status = std::process::Command::new("git")
                 .args(["clone", "--quiet", url])
                 .arg(&repo_dir)
@@ -357,7 +480,7 @@ impl LockStore {
             if !status.success() {
                 bail!("git clone failed for `{}` ({})", name, url);
             }
-        } else {
+        } else if !opts.frozen {
             let _ = std::process::Command::new("git")
                 .args(["fetch", "--quiet", "--tags", "origin"])
                 .current_dir(&repo_dir)
@@ -405,6 +528,8 @@ impl LockStore {
             checksum,
             proved: audit.proved() && m.seed.proved.unwrap_or(true),
             axioms: audit.axioms,
+            proof_holes: audit.proof_holes,
+            compiler_sha256: None,
             dependencies: m.dependencies.keys().cloned().collect(),
         };
         let path_name = entry.name.clone();
@@ -435,6 +560,8 @@ impl Resolution {
                 checksum: String::new(),
                 proved,
                 axioms: 0,
+                proof_holes: 0,
+                compiler_sha256: None,
                 dependencies: Vec::new(),
             },
         );
@@ -698,6 +825,8 @@ dep_seed = { path = "../dep" }
             checksum: "c".into(),
             proved: false,
             axioms: 2,
+            proof_holes: 0,
+            compiler_sha256: None,
             dependencies: vec![],
         };
         assert!(!(entry.proved && entry.axioms == 0));
@@ -728,10 +857,69 @@ dep_seed = { path = "../dep" }
             checksum: "c".into(),
             proved: true,
             axioms: 0,
+            proof_holes: 0,
+            compiler_sha256: None,
             dependencies: vec![],
         });
         let mut store = LockStore { lock: l };
         store.purge("x").unwrap();
         assert!(store.lock.get("x").is_none());
+    }
+
+    #[test]
+    fn locked_and_frozen_enforce_lockfile_integrity() {
+        let _g = env_lock().lock().unwrap();
+        let home = tmp("home-locked");
+        std::env::set_var("MARACA_HOME", &home);
+        let root = tmp("root-locked");
+        let dep = tmp("dep-locked");
+        fs::create_dir_all(dep.join("src")).unwrap();
+        fs::create_dir_all(dep.join("specs")).unwrap();
+        fs::write(dep.join("maraca.toml"), "[package]\nname = \"dep_a\"\nversion = \"0.1.0\"\nkind = \"lib\"\n").unwrap();
+        fs::write(dep.join("src/lib.rt"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        fs::write(dep.join("specs/Lib.antt"), "-- ok\n").unwrap();
+
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("maraca.toml"),
+            format!(
+                "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\ndep_a = {{ path = \"{}\" }}\n",
+                dep.display()
+            ),
+        )
+        .unwrap();
+        let m = Manifest::load(&root).unwrap();
+
+        // 1. `--locked` fails when maraca.lock does not exist yet.
+        let mut store = LockStore::load(&root).unwrap();
+        assert!(store
+            .resolve_all_with_options(&root, &m, ResolveOptions { locked: true, frozen: false })
+            .is_err());
+
+        // 2. Unlocked resolve + save creates maraca.lock.
+        let _res = store.resolve_all(&root, &m).unwrap();
+        store.save(&root).unwrap();
+        assert!(root.join("maraca.lock").is_file());
+
+        // 3. `--locked` and `--frozen` now succeed cleanly!
+        let mut store2 = LockStore::load(&root).unwrap();
+        assert!(store2
+            .resolve_all_with_options(&root, &m, ResolveOptions { locked: true, frozen: true })
+            .is_ok());
+
+        // 4. Mutate dep source -> checksum drifts -> `--locked` MUST reject without mutating lockfile!
+        let before_text = fs::read_to_string(root.join("maraca.lock")).unwrap();
+        fs::write(dep.join("src/lib.rt"), "pub fn f() -> u32 { 2 }\n").unwrap();
+        let mut store3 = LockStore::load(&root).unwrap();
+        let err = store3
+            .resolve_all_with_options(&root, &m, ResolveOptions { locked: true, frozen: false })
+            .unwrap_err();
+        assert!(format!("{err}").contains("checksum drifted"));
+        assert_eq!(fs::read_to_string(root.join("maraca.lock")).unwrap(), before_text);
+
+        std::env::remove_var("MARACA_HOME");
+        for d in [&home, &root, &dep] {
+            let _ = fs::remove_dir_all(d);
+        }
     }
 }

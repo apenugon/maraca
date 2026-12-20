@@ -53,6 +53,12 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
                   maraca registry, and installs Rattle toolchains."
 )]
 struct Cli {
+    /// Assert that `maraca.lock` exists and is up-to-date without modifying it
+    #[arg(long, global = true)]
+    locked: bool,
+    /// Implies `--locked` and forbids any network access (cache-only reproducible builds)
+    #[arg(long, global = true)]
+    frozen: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -443,6 +449,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Generate, refresh, or verify the proof-pinned `maraca.lock` lockfile
+    Lock {
+        /// Verify `maraca.lock` is present and up-to-date without modifying it (exits 1 on drift)
+        #[arg(long)]
+        check: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -533,6 +548,11 @@ fn print_structured_error(err: &anyhow::Error) {
             "E4001",
             "Run `maraca toolchain install 0.1.0` or set `MARACA_RATTLE_DIR=/path/to/rattle/rattle`.",
         )
+    } else if lower.contains("maraca.lock") || lower.contains("lockfile") || lower.contains("--frozen") || lower.contains("--locked") {
+        (
+            "E1002",
+            "Run `maraca lock` to generate/refresh `maraca.lock`, or verify offline cache before using `--frozen`.",
+        )
     } else if lower.contains("no maraca.toml") || lower.contains("no seed.toml") || lower.contains("invalid maraca.toml") {
         (
             "E1001",
@@ -557,6 +577,10 @@ fn print_structured_error(err: &anyhow::Error) {
 
 fn run_cli() -> Result<()> {
     let cli = Cli::parse();
+    lockfile::set_global_resolve_options(lockfile::ResolveOptions {
+        locked: cli.locked,
+        frozen: cli.frozen,
+    });
     match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
         Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
@@ -705,6 +729,7 @@ fn run_cli() -> Result<()> {
         Command::Login { registry, token } => cmd_login(&registry, &token),
         Command::Whoami { registry } => cmd_whoami(&registry),
         Command::Doctor { json } => cmd_doctor(json),
+        Command::Lock { check, json } => cmd_lock(check, json),
     }
 }
 
@@ -1510,8 +1535,9 @@ fn ensure_workspace_inner(
 ) -> Result<lockfile::Resolution> {
     let config = registry::Config::load();
     let _registry_url = registry::resolve_registry(None, Some(&config));
+    let opts = lockfile::global_resolve_options();
     let mut lock = lockfile::LockStore::load(root)?;
-    let resolution = lock.resolve_all(root, m)?;
+    let resolution = lock.resolve_all_with_options(root, m, opts)?;
 
     // Enforce `[policy]` / `[audit]` zero-trust rules (and legacy require_proved when default policy).
     if m.policy.is_default() && m.toolchain.require_proved {
@@ -1551,7 +1577,9 @@ fn ensure_workspace_inner(
             );
         }
     }
-    lock.save(root)?;
+    if !opts.is_locked() {
+        lock.save(root)?;
+    }
     Ok(resolution)
 }
 
@@ -1636,9 +1664,12 @@ fn cmd_audit(
         Some(s) => Some(manifest::TrustLevel::parse(s)?),
         None => None,
     };
+    let opts = lockfile::global_resolve_options();
     let mut lock = lockfile::LockStore::load(&root)?;
-    let resolution = lock.resolve_all(&root, &m)?;
-    lock.save(&root)?;
+    let resolution = lock.resolve_all_with_options(&root, &m, opts)?;
+    if !opts.is_locked() {
+        lock.save(&root)?;
+    }
 
     let active_sha = active_compiler_sha256_opt();
     let mut report = audit::audit_workspace(&root, &m, &resolution, override_level, active_sha)?;
@@ -1784,6 +1815,14 @@ fn cmd_doctor(json: bool) -> Result<()> {
         .as_deref()
         .and_then(manifest::manifest_path)
         .map(|p| p.display().to_string());
+    let lock_file = manifest_dir
+        .as_deref()
+        .and_then(manifest::lock_path);
+    let locked_count = manifest_dir
+        .as_deref()
+        .and_then(|d| manifest::Lockfile::load(d).ok())
+        .map(|l| l.seed.len())
+        .unwrap_or(0);
     let policy_level = manifest_dir
         .as_deref()
         .and_then(|d| Manifest::load(d).ok())
@@ -1803,6 +1842,8 @@ fn cmd_doctor(json: bool) -> Result<()> {
                 "verified_planner_path": verified_planner.as_ref().map(|(p, _)| p.display().to_string()),
                 "verified_planner_version": verified_planner.as_ref().map(|(_, v)| v.clone()),
                 "manifest_file": manifest_file,
+                "lockfile": lock_file.as_ref().map(|p| p.display().to_string()),
+                "locked_packages": locked_count,
                 "policy_level": policy_level,
                 "logged_in": config.token.is_some(),
                 "registry": reg_url,
@@ -1826,11 +1867,71 @@ fn cmd_doctor(json: bool) -> Result<()> {
             (Some(mf), Some(pl)) => println!("  ✓ Project manifest   : {} ([policy] level = \"{}\")", mf, pl),
             _ => println!("  • Project manifest   : none in current directory"),
         }
+        match &lock_file {
+            Some(lf) => println!("  ✓ Lockfile           : {} ({} locked package(s))", lf.display(), locked_count),
+            None if manifest_file.is_some() => println!("  • Lockfile           : not generated yet (run `maraca lock`)"),
+            None => {}
+        }
         println!(
             "  {} Registry auth      : {} ({})",
             if config.token.is_some() { "✓" } else { "•" },
             if config.token.is_some() { "logged in" } else { "anonymous (read-only)" },
             reg_url
+        );
+    }
+    Ok(())
+}
+
+fn cmd_lock(check: bool, json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let m = Manifest::load(&root)?;
+    let mut opts = lockfile::global_resolve_options();
+    if check {
+        opts.locked = true;
+    }
+    let mut store = lockfile::LockStore::load(&root)?;
+    let _res = store.resolve_all_with_options(&root, &m, opts)?;
+    if !check && !opts.is_locked() {
+        store.save(&root)?;
+    }
+    let lock_target = manifest::lock_path(&root).unwrap_or_else(|| manifest::lock_save_path(&root));
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "checked": check,
+                "lockfile": lock_target.display().to_string(),
+                "version": store.lock.version,
+                "rattle_version": store.lock.rattle_version,
+                "compiler_sha256": store.lock.compiler_sha256,
+                "packages": store.lock.seed,
+            }))?
+        );
+    } else if check {
+        println!(
+            "✓ {} is up-to-date ({} locked package(s), compiler sha256: {})",
+            lock_target.display(),
+            store.lock.seed.len(),
+            store
+                .lock
+                .compiler_sha256
+                .as_deref()
+                .map(|s| &s[..s.len().min(12)])
+                .unwrap_or("none")
+        );
+    } else {
+        println!(
+            "Locked {} package(s) into {} (compiler sha256: {})",
+            store.lock.seed.len(),
+            lock_target.display(),
+            store
+                .lock
+                .compiler_sha256
+                .as_deref()
+                .map(|s| &s[..s.len().min(12)])
+                .unwrap_or("none")
         );
     }
     Ok(())
