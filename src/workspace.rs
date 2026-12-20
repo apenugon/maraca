@@ -44,19 +44,25 @@ pub struct PlanNode {
 #[derive(Debug, Clone, Serialize)]
 pub struct WorkspacePlan {
     pub total_members: usize,
+    pub verified_planner: bool,
     pub waves: Vec<PlanWave>,
 }
 
 /// Compute deterministic parallel execution waves (level-order topological DAG).
-/// All members in wave `k` depend strictly on members in waves `< k` and may be
-/// built, proved, or tested concurrently by parallel workers.
+/// Delegates wave assignment to the formally verified `maraca_planner` Rattle
+/// ELF when installed, falling back transparently to the identical Rust solver.
 pub fn compute_parallel_plan(root: &Path) -> Result<WorkspacePlan> {
     let ordered = load_workspace_ordered(root)?;
     let member_names: BTreeSet<String> = ordered.iter().map(|m| m.name.clone()).collect();
-    let mut depth_of: BTreeMap<String, usize> = BTreeMap::new();
-    let mut wave_map: BTreeMap<usize, Vec<PlanNode>> = BTreeMap::new();
+    let name_to_idx: BTreeMap<String, usize> = ordered
+        .iter()
+        .enumerate()
+        .map(|(i, m)| (m.name.clone(), i))
+        .collect();
 
-    for m in &ordered {
+    let mut edges: Vec<(usize, usize)> = Vec::new();
+    let mut ws_deps_per_member: Vec<Vec<String>> = Vec::with_capacity(ordered.len());
+    for (idx, m) in ordered.iter().enumerate() {
         let mut ws_deps: Vec<String> = m
             .manifest
             .dependencies
@@ -65,19 +71,45 @@ pub fn compute_parallel_plan(root: &Path) -> Result<WorkspacePlan> {
             .cloned()
             .collect();
         ws_deps.sort();
-        let w = ws_deps
-            .iter()
-            .filter_map(|d| depth_of.get(d))
-            .max()
-            .map(|x| x + 1)
-            .unwrap_or(0);
-        depth_of.insert(m.name.clone(), w);
-        wave_map.entry(w).or_default().push(PlanNode {
+        for d in &ws_deps {
+            if let Some(&dep_idx) = name_to_idx.get(d) {
+                edges.push((dep_idx, idx));
+            }
+        }
+        ws_deps_per_member.push(ws_deps);
+    }
+
+    let mut verified_planner = false;
+    let depths: Vec<usize> = match crate::planner::verified_dag_waves(ordered.len(), &edges) {
+        Some(Ok((_ord, waves))) if waves.len() == ordered.len() => {
+            verified_planner = true;
+            waves
+        }
+        _ => {
+            let mut depth_of: BTreeMap<String, usize> = BTreeMap::new();
+            let mut out = Vec::with_capacity(ordered.len());
+            for (idx, m) in ordered.iter().enumerate() {
+                let w = ws_deps_per_member[idx]
+                    .iter()
+                    .filter_map(|d| depth_of.get(d))
+                    .max()
+                    .map(|x| x + 1)
+                    .unwrap_or(0);
+                depth_of.insert(m.name.clone(), w);
+                out.push(w);
+            }
+            out
+        }
+    };
+
+    let mut wave_map: BTreeMap<usize, Vec<PlanNode>> = BTreeMap::new();
+    for (idx, m) in ordered.iter().enumerate() {
+        wave_map.entry(depths[idx]).or_default().push(PlanNode {
             name: m.name.clone(),
             version: m.version.clone(),
             kind: m.manifest.seed.kind.as_str().to_string(),
             dir: m.dir.display().to_string(),
-            workspace_deps: ws_deps,
+            workspace_deps: ws_deps_per_member[idx].clone(),
         });
     }
 
@@ -87,6 +119,7 @@ pub fn compute_parallel_plan(root: &Path) -> Result<WorkspacePlan> {
         .collect();
     Ok(WorkspacePlan {
         total_members: ordered.len(),
+        verified_planner,
         waves,
     })
 }

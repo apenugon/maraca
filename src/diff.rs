@@ -353,6 +353,32 @@ pub fn diff_snapshots(
         has_weakening = true;
     }
 
+    // Cross-check verdict with the formally verified `maraca_planner` Rattle ELF when installed.
+    let removed_ensures = changes
+        .iter()
+        .any(|c| c.detail.starts_with("ensures clause removed"));
+    let added_requires = changes
+        .iter()
+        .any(|c| c.detail.starts_with("new or modified requires"));
+    let lost_total = changes
+        .iter()
+        .any(|c| c.detail.contains("lost #[total]"));
+    let gained_unconfined = changes
+        .iter()
+        .any(|c| c.detail.contains("became #[unconfined]"));
+    let added_trust_risk = !new.axioms.difference(&old.axioms).next().is_none()
+        || new.foreign_count > old.foreign_count
+        || new.unsafe_count > old.unsafe_count;
+    if let Some(true) = crate::planner::verified_diff_weakened(
+        removed_ensures,
+        added_requires,
+        lost_total,
+        gained_unconfined,
+        added_trust_risk,
+    ) {
+        has_weakening = true;
+    }
+
     ContractDiffReport {
         name: name.to_string(),
         old_label: old_label.to_string(),

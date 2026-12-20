@@ -28,6 +28,7 @@ mod lockfile;
 mod manifest;
 mod mcp;
 mod native;
+mod planner;
 mod registry;
 mod toolchain;
 mod verify;
@@ -436,6 +437,12 @@ enum Command {
         #[arg(long)]
         registry: Option<String>,
     },
+    /// Inspect toolchain, compiler SHA-256, formally verified maraca_planner ELF, and project health
+    Doctor {
+        /// Emit machine-readable JSON health report
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -697,6 +704,7 @@ fn run_cli() -> Result<()> {
         },
         Command::Login { registry, token } => cmd_login(&registry, &token),
         Command::Whoami { registry } => cmd_whoami(&registry),
+        Command::Doctor { json } => cmd_doctor(json),
     }
 }
 
@@ -1743,9 +1751,10 @@ fn cmd_plan(json: bool) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&plan)?);
     } else {
         println!(
-            "Workspace parallel execution plan ({} member(s), {} wave(s)):",
+            "Workspace parallel execution plan ({} member(s), {} wave(s){}):",
             plan.total_members,
-            plan.waves.len()
+            plan.waves.len(),
+            if plan.verified_planner { ", verified Rattle planner: active" } else { "" }
         );
         for wave in &plan.waves {
             let names: Vec<String> = wave
@@ -1755,6 +1764,74 @@ fn cmd_plan(json: bool) -> Result<()> {
                 .collect();
             println!("  wave {}: {}", wave.wave, names.join(", "));
         }
+    }
+    Ok(())
+}
+
+fn cmd_doctor(json: bool) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(None, Some(&config));
+    let tc = toolchain::active_toolchain_dir();
+    let compiler_sha = tc
+        .as_deref()
+        .and_then(|d| verify::compiler_sha256(d).ok())
+        .unwrap_or_default();
+    let antt_core = verify::find_antt_core(tc.as_deref());
+    let verified_planner = planner::active_planner_info();
+    let manifest_dir = manifest::find_manifest_dir(&cwd);
+    let manifest_file = manifest_dir
+        .as_deref()
+        .and_then(manifest::manifest_path)
+        .map(|p| p.display().to_string());
+    let policy_level = manifest_dir
+        .as_deref()
+        .and_then(|d| Manifest::load(d).ok())
+        .map(|m| m.policy.level.as_str().to_string());
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "maraca_version": CLI_VERSION,
+                "toolchain_active": tc.is_some(),
+                "toolchain_dir": tc.as_ref().map(|p| p.display().to_string()),
+                "compiler_sha256": compiler_sha,
+                "antt_core_available": antt_core.is_some(),
+                "antt_core_path": antt_core.as_ref().map(|p| p.display().to_string()),
+                "verified_planner_active": verified_planner.is_some(),
+                "verified_planner_path": verified_planner.as_ref().map(|(p, _)| p.display().to_string()),
+                "verified_planner_version": verified_planner.as_ref().map(|(_, v)| v.clone()),
+                "manifest_file": manifest_file,
+                "policy_level": policy_level,
+                "logged_in": config.token.is_some(),
+                "registry": reg_url,
+            }))?
+        );
+    } else {
+        println!("maraca doctor (v{})", CLI_VERSION);
+        match &tc {
+            Some(d) => println!("  ✓ Rattle toolchain   : {} (sha256: {})", d.display(), &compiler_sha[..compiler_sha.len().min(12)]),
+            None => println!("  ✗ Rattle toolchain   : not installed (run `maraca toolchain install 0.1.0`)"),
+        }
+        match &verified_planner {
+            Some((p, v)) => println!("  ✓ Verified planner   : maraca_planner v{} ({}) [formally proved ELF]", v, p.display()),
+            None => println!("  • Verified planner   : not installed (optional: run `maraca install maraca_planner`)"),
+        }
+        match &antt_core {
+            Some(p) => println!("  ✓ Second kernel      : antt-core ({})", p.display()),
+            None => println!("  • Second kernel      : antt-core not on PATH (optional for `--recheck-core`)"),
+        }
+        match (&manifest_file, &policy_level) {
+            (Some(mf), Some(pl)) => println!("  ✓ Project manifest   : {} ([policy] level = \"{}\")", mf, pl),
+            _ => println!("  • Project manifest   : none in current directory"),
+        }
+        println!(
+            "  {} Registry auth      : {} ({})",
+            if config.token.is_some() { "✓" } else { "•" },
+            if config.token.is_some() { "logged in" } else { "anonymous (read-only)" },
+            reg_url
+        );
     }
     Ok(())
 }

@@ -194,6 +194,16 @@ fn tool_definitions() -> Value {
                     "html": { "type": "boolean" }
                 }
             }
+        },
+        {
+            "name": "maraca_doctor",
+            "description": "Check Rattle toolchain, compiler SHA-256, antt-core, formally verified maraca_planner ELF status, manifest, and policy health.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Optional project directory (defaults to cwd)" }
+                }
+            }
         }
     ])
 }
@@ -310,6 +320,35 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let html = args.get("html").and_then(|v| v.as_bool()).unwrap_or(false);
             let out_path = docgen::generate_docs(&root, &m, &root.join("target/doc"), html)?;
             Ok(json!({ "generated": out_path.display().to_string() }))
+        }
+        "maraca_doctor" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let tc = crate::toolchain::active_toolchain_dir();
+            let compiler_sha = tc
+                .as_deref()
+                .and_then(|d| crate::verify::compiler_sha256(d).ok())
+                .unwrap_or_default();
+            let antt_core = crate::verify::find_antt_core(tc.as_deref());
+            let verified_planner = crate::planner::active_planner_info();
+            let manifest_dir = manifest::find_manifest_dir(&dir);
+            let policy_level = manifest_dir
+                .as_deref()
+                .and_then(|d| manifest::Manifest::load(d).ok())
+                .map(|m| m.policy.level.as_str().to_string());
+            Ok(json!({
+                "maraca_version": env!("CARGO_PKG_VERSION"),
+                "toolchain_active": tc.is_some(),
+                "toolchain_dir": tc.map(|p| p.display().to_string()),
+                "compiler_sha256": compiler_sha,
+                "antt_core_available": antt_core.is_some(),
+                "verified_planner_active": verified_planner.is_some(),
+                "verified_planner_path": verified_planner.as_ref().map(|(p, _)| p.display().to_string()),
+                "verified_planner_version": verified_planner.as_ref().map(|(_, v)| v.clone()),
+                "manifest_found": manifest_dir.is_some(),
+                "policy_level": policy_level,
+                "logged_in": config.token.is_some(),
+                "registry": reg_url
+            }))
         }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
     }

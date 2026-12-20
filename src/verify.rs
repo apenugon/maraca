@@ -66,6 +66,27 @@ fn is_hole_line(stripped: &str) -> bool {
     false
 }
 
+/// Count standalone `axiom` keywords (not substrings inside identifiers like `axioms`).
+fn count_word(text: &str, word: &str) -> u32 {
+    let mut count = 0u32;
+    let bytes = text.as_bytes();
+    let wlen = word.len();
+    let mut start = 0;
+    while let Some(pos) = text[start..].find(word) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !(bytes[abs - 1].is_ascii_alphanumeric() || bytes[abs - 1] == b'_');
+        let after = abs + wlen;
+        let after_ok = after >= bytes.len()
+            || !(bytes[after].is_ascii_alphanumeric() || bytes[after] == b'_');
+        if before_ok && after_ok {
+            count += 1;
+        }
+        start = abs + wlen;
+    }
+    count
+}
+
 /// Audit a single `.antt` file's contents.
 pub fn audit_contents(text: &str) -> Audit {
     let mut a = Audit::default();
@@ -73,10 +94,12 @@ pub fn audit_contents(text: &str) -> Audit {
     for line in text.lines() {
         let s = strip_comments(line);
         let lower = s.to_lowercase();
-        if lower.contains("proved") && (lower.contains("false") || lower.contains("unproved")) {
+        if count_word(&lower, "proved") > 0
+            && (count_word(&lower, "false") > 0 || count_word(&lower, "unproved") > 0)
+        {
             unproved = true;
         }
-        a.axioms += lower.matches("axiom").count() as u32;
+        a.axioms += count_word(&lower, "axiom");
         if is_hole_line(s) {
             a.proof_holes += 1;
         }

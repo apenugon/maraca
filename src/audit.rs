@@ -282,6 +282,42 @@ pub fn evaluate_dep_policy(
             TrustLevel::Proved | TrustLevel::Permissive => {}
         }
     }
+
+    // Formally verified cross-check via `maraca_planner` ELF when no per-crate allowlist override applies.
+    let has_override = allow_unproved
+        || list_contains(&policy.allow_axioms, &facts.name)
+        || list_contains(&policy.allow_foreign, &facts.name)
+        || list_contains(&policy.allow_unsafe, &facts.name)
+        || list_contains(&policy.allow_unconfined, &facts.name)
+        || list_contains(&policy.allow_partial_deps, &facts.name);
+    if !has_override && facts.kind != "root" {
+        let unverified_called = facts
+            .called_fns
+            .iter()
+            .filter(|c| !c.functionally_verified)
+            .count();
+        if let Some(false) = crate::planner::verified_audit_dep(
+            policy.level.as_str(),
+            facts.proved,
+            facts.axioms.len(),
+            facts.proof_holes as usize,
+            facts.unproved_modules as usize,
+            facts.foreign_count,
+            facts.unsafe_count,
+            facts.unconfined_count,
+            facts.vacuous_contracts.len(),
+            facts.pub_fns.len(),
+            facts.contract_fns.len(),
+            unverified_called,
+        ) {
+            if facts.violations.is_empty() {
+                facts.violations.push(format!(
+                    "rejected by formally verified `maraca_planner` policy evaluator for level `{}`",
+                    policy.level.as_str()
+                ));
+            }
+        }
+    }
 }
 
 /// Inspect an unpacked dependency directory on disk to extract static proof & trust facts.
