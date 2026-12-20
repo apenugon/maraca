@@ -1,0 +1,1059 @@
+//! Zero-trust dependency audit & policy enforcement (`[policy]` / `[audit]` in `Seed.toml`).
+//!
+//! Enforces configurable trust tiers across all resolved dependencies (direct and
+//! transitive), always ignoring any `[policy]` declared inside a dependency itself:
+//!
+//! - `strict`: 0 axioms, 0 holes, 0 unproved, 0 foreign, 0 unsafe, 0 unconfined,
+//!   and 100% of every dependency's public functions carry functional AnTT contracts.
+//! - `full_functional`: 0 axioms, 0 holes, 0 unproved, 0 foreign, and 100% of every
+//!   dependency's public functions carry functional AnTT contracts.
+//! - `used_functional`: 0 axioms, 0 holes, 0 unproved, 0 foreign, and every dependency
+//!   function actually called by the root crate (scanned from `src/**/*.rt`) carries
+//!   machine-checked functional AnTT contracts (`requires`/`ensures`). Partially
+//!   verified crates are allowed as long as the functions you call are functionally verified.
+//! - `proved` (default): 0 axioms, 0 holes, 0 unproved, 0 foreign (Rattle-proved memory safe).
+//! - `permissive`: allows unproved/compiled-only deps while still reporting all trust items.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use anyhow::Result;
+use serde::Serialize;
+
+use crate::lockfile::Resolution;
+use crate::manifest::{AuditPolicy, Manifest, SeedKind, TrustLevel};
+use crate::verify;
+
+/// A single function call site inside the root crate targeting a dependency function.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CallSite {
+    pub dep_name: String,
+    pub fn_name: String,
+    pub file: String,
+    pub line: usize,
+    pub functionally_verified: bool,
+}
+
+/// Static trust findings extracted from a single dependency crate's source tree.
+#[derive(Debug, Clone, Serialize)]
+pub struct DepAuditFacts {
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub source_dir: String,
+    pub proved: bool,
+    pub axioms: Vec<String>,
+    pub proof_holes: usize,
+    pub unproved_modules: usize,
+    pub foreign_count: usize,
+    pub unsafe_count: usize,
+    pub unconfined_count: usize,
+    pub pub_fns: Vec<String>,
+    pub contract_fns: Vec<String>,
+    pub tier: String,
+    pub compiler_sha256: Option<String>,
+    pub called_fns: Vec<CallSite>,
+    pub violations: Vec<String>,
+}
+
+/// Full zero-trust audit report for a workspace.
+#[derive(Debug, Clone, Serialize)]
+pub struct AuditReport {
+    pub seed_name: String,
+    pub policy_level: String,
+    pub require_same_compiler: bool,
+    pub active_compiler_sha256: Option<String>,
+    pub passed: bool,
+    pub dependencies: Vec<DepAuditFacts>,
+    pub violations: Vec<String>,
+}
+
+/// Audit all resolved dependencies against the root project's `[policy]` (or an explicit override).
+pub fn audit_workspace(
+    project_root: &Path,
+    manifest: &Manifest,
+    resolved: &Resolution,
+    override_level: Option<TrustLevel>,
+    active_compiler_sha256: Option<String>,
+) -> Result<AuditReport> {
+    let mut policy = manifest.policy.clone();
+    if let Some(lvl) = override_level {
+        policy.level = lvl;
+    }
+
+    let dep_paths = resolved.dep_paths();
+    let dep_names: BTreeSet<String> = dep_paths.iter().map(|(n, _)| n.clone()).collect();
+    let call_sites = extract_called_dep_functions(project_root, &dep_names);
+
+    let mut dep_reports = Vec::new();
+    let mut all_violations = Vec::new();
+
+    for (name, source_dir) in dep_paths {
+        let entry = resolved.entries.get(&name);
+        let version = entry
+            .map(|e| e.version.clone())
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let mut facts = inspect_dep_dir(&name, &version, &source_dir, None)?;
+        if let Some(e) = entry {
+            if !e.proved {
+                facts.proved = false;
+                facts.tier = "unproved".to_string();
+            }
+        }
+        let contract_set: BTreeSet<&str> = facts.contract_fns.iter().map(|s| s.as_str()).collect();
+        let pub_set: BTreeSet<&str> = facts.pub_fns.iter().map(|s| s.as_str()).collect();
+
+        // Match call sites targeting this dependency.
+        for cs in &call_sites {
+            if cs.dep_name == name && pub_set.contains(cs.fn_name.as_str()) {
+                let mut site = cs.clone();
+                site.functionally_verified = contract_set.contains(cs.fn_name.as_str());
+                facts.called_fns.push(site);
+            }
+        }
+
+        evaluate_dep_policy(&policy, &mut facts, active_compiler_sha256.as_deref());
+        for v in &facts.violations {
+            all_violations.push(format!("{}: {}", facts.name, v));
+        }
+        dep_reports.push(facts);
+    }
+
+    Ok(AuditReport {
+        seed_name: manifest.seed.name.clone(),
+        policy_level: policy.level.as_str().to_string(),
+        require_same_compiler: policy.require_same_compiler,
+        active_compiler_sha256,
+        passed: all_violations.is_empty(),
+        dependencies: dep_reports,
+        violations: all_violations,
+    })
+}
+
+/// Evaluate a single dependency's facts against the root `[policy]` (ignoring any policy inside the dep).
+pub fn evaluate_dep_policy(
+    policy: &AuditPolicy,
+    facts: &mut DepAuditFacts,
+    active_compiler_sha256: Option<&str>,
+) {
+    facts.violations.clear();
+
+    if policy.level == TrustLevel::Permissive {
+        return;
+    }
+
+    // 1. Unproved package / unproved modules / proof holes
+    let allow_unproved = list_contains(&policy.allow_unproved, &facts.name);
+    if !facts.proved && !allow_unproved {
+        facts.violations.push(
+            "package is unproved (`proved = false`); add to `[policy].allow_unproved` or switch to a verified package"
+                .to_string(),
+        );
+    }
+    if facts.unproved_modules > 0 && !allow_unproved {
+        facts.violations.push(format!(
+            "contains {} unproved module(s); add to `[policy].allow_unproved` to allow",
+            facts.unproved_modules
+        ));
+    }
+    if facts.proof_holes > 0 && !allow_unproved {
+        facts.violations.push(format!(
+            "contains {} proof hole(s) (`?`/`sorry`)",
+            facts.proof_holes
+        ));
+    }
+
+    // 2. Axioms (allowlisted by exact axiom name OR by package name)
+    if !list_contains(&policy.allow_axioms, &facts.name) {
+        let disallowed: Vec<&str> = facts
+            .axioms
+            .iter()
+            .map(|s| s.as_str())
+            .filter(|ax| !list_contains(&policy.allow_axioms, ax))
+            .collect();
+        if !disallowed.is_empty() {
+            facts.violations.push(format!(
+                "declares unapproved axiom(s): {} (allow via `[policy].allow_axioms`)",
+                disallowed.join(", ")
+            ));
+        }
+    }
+
+    // 3. Foreign (extern FFI) code
+    if facts.foreign_count > 0 && !list_contains(&policy.allow_foreign, &facts.name) {
+        facts.violations.push(format!(
+            "uses foreign (`extern`) FFI ({} occurrence(s)); allow via `[policy].allow_foreign`",
+            facts.foreign_count
+        ));
+    }
+
+    // 4. Unsafe blocks (enforced in `strict` or when `deny_unsafe = true`)
+    if (policy.level == TrustLevel::Strict || policy.deny_unsafe)
+        && facts.unsafe_count > 0
+        && !list_contains(&policy.allow_unsafe, &facts.name)
+    {
+        facts.violations.push(format!(
+            "contains {} `unsafe` block(s) (disallowed by policy; allow via `[policy].allow_unsafe`)",
+            facts.unsafe_count
+        ));
+    }
+
+    // 5. Unconfined IO functions (enforced in `strict` or when `deny_unconfined = true`)
+    if (policy.level == TrustLevel::Strict || policy.deny_unconfined)
+        && facts.unconfined_count > 0
+        && !list_contains(&policy.allow_unconfined, &facts.name)
+    {
+        facts.violations.push(format!(
+            "declares {} `#[unconfined]` IO function(s) (disallowed by policy; allow via `[policy].allow_unconfined`)",
+            facts.unconfined_count
+        ));
+    }
+
+    // 6. Compiler SHA-256 ("Verified Together")
+    if policy.require_same_compiler {
+        if let (Some(active), Some(dep_sha)) = (active_compiler_sha256, facts.compiler_sha256.as_deref()) {
+            if !active.is_empty() && !dep_sha.is_empty() && active != dep_sha {
+                facts.violations.push(format!(
+                    "compiler SHA-256 mismatch (dep={}, active={})",
+                    &dep_sha[..dep_sha.len().min(12)],
+                    &active[..active.len().min(12)]
+                ));
+            }
+        }
+    }
+
+    // 7. Functional verification tiers (skip pure AnTT roots — roots are already 100% theorem libraries)
+    if facts.kind != "root" && !list_contains(&policy.allow_partial_deps, &facts.name) {
+        match policy.level {
+            TrustLevel::Strict | TrustLevel::FullFunctional => {
+                let missing: Vec<&str> = facts
+                    .pub_fns
+                    .iter()
+                    .map(|s| s.as_str())
+                    .filter(|f| !facts.contract_fns.iter().any(|c| c == f))
+                    .collect();
+                if facts.pub_fns.is_empty() {
+                    // Library with no pub fns (e.g. types-only): ok
+                } else if !missing.is_empty() {
+                    let preview = missing.iter().take(5).copied().collect::<Vec<_>>().join(", ");
+                    let more = if missing.len() > 5 {
+                        format!(" (+{} more)", missing.len() - 5)
+                    } else {
+                        String::new()
+                    };
+                    facts.violations.push(format!(
+                        "policy `{}` requires 100% functional contracts on public functions; {}/{} verified, missing on: {}{}",
+                        policy.level.as_str(),
+                        facts.contract_fns.len(),
+                        facts.pub_fns.len(),
+                        preview,
+                        more
+                    ));
+                }
+            }
+            TrustLevel::UsedFunctional => {
+                // Partially verified crates ARE allowed as long as every function ACTUALLY CALLED
+                // by the root crate has machine-checked functional contracts!
+                let mut seen_missing = BTreeSet::new();
+                for cs in &facts.called_fns {
+                    if !cs.functionally_verified && seen_missing.insert(cs.fn_name.clone()) {
+                        facts.violations.push(format!(
+                            "called function `{}::{}` ({}:{}) lacks a functional `ensures` contract (required by `used_functional`)",
+                            facts.name, cs.fn_name, cs.file, cs.line
+                        ));
+                    }
+                }
+            }
+            TrustLevel::Proved | TrustLevel::Permissive => {}
+        }
+    }
+}
+
+/// Inspect an unpacked dependency directory on disk to extract static proof & trust facts.
+pub fn inspect_dep_dir(
+    name: &str,
+    version: &str,
+    dir: &Path,
+    compiler_sha256: Option<String>,
+) -> Result<DepAuditFacts> {
+    let dep_manifest = Manifest::load(dir).ok();
+    let kind = dep_manifest
+        .as_ref()
+        .map(|m| m.seed.kind.as_str().to_string())
+        .unwrap_or_else(|| "lib".to_string());
+    let proved = dep_manifest
+        .as_ref()
+        .map(|m| m.seed.proved.unwrap_or(true) && (m.seed.kind != SeedKind::Bin || m.seed.proved != Some(false)))
+        .unwrap_or(true);
+
+    let audit = verify::audit_project(dir).unwrap_or_default();
+    let axioms = extract_axiom_names(dir);
+
+    let mut pub_fns = Vec::new();
+    let mut contract_fns = Vec::new();
+    let mut foreign_count = 0usize;
+    let mut unsafe_count = 0usize;
+    let mut unconfined_count = 0usize;
+
+    let mut rt_files = Vec::new();
+    collect_files_with_ext(&dir.join("src"), "rt", &mut rt_files);
+    rt_files.sort();
+
+    for path in rt_files {
+        if let Ok(text) = fs::read_to_string(&path) {
+            let file_info = analyze_rt_source(&text);
+            foreign_count += file_info.foreign_count;
+            unsafe_count += file_info.unsafe_count;
+            unconfined_count += file_info.unconfined_count;
+            for f in file_info.pub_fns {
+                if !pub_fns.contains(&f) {
+                    pub_fns.push(f);
+                }
+            }
+            for f in file_info.contract_fns {
+                if !contract_fns.contains(&f) {
+                    contract_fns.push(f);
+                }
+            }
+        }
+    }
+
+    let tier = if !proved {
+        "unproved".to_string()
+    } else if kind == "root" {
+        "root_verified".to_string()
+    } else if !pub_fns.is_empty() && contract_fns.len() >= pub_fns.len() {
+        "full_functional".to_string()
+    } else if !contract_fns.is_empty() {
+        "partial_functional".to_string()
+    } else {
+        "proved_safe".to_string()
+    };
+
+    Ok(DepAuditFacts {
+        name: name.to_string(),
+        version: version.to_string(),
+        kind,
+        source_dir: dir.display().to_string(),
+        proved,
+        axioms,
+        proof_holes: audit.proof_holes as usize,
+        unproved_modules: audit.unproved_modules as usize,
+        foreign_count,
+        unsafe_count,
+        unconfined_count,
+        pub_fns,
+        contract_fns,
+        tier,
+        compiler_sha256,
+        called_fns: Vec::new(),
+        violations: Vec::new(),
+    })
+}
+
+/// Print a human-readable Zero-Trust Audit Report.
+pub fn print_report(report: &AuditReport) {
+    println!("==================================================================");
+    println!("  MARACA ZERO-TRUST AUDIT  (policy: {})", report.policy_level);
+    println!("==================================================================");
+    if report.dependencies.is_empty() {
+        println!("  (no dependencies)");
+    } else {
+        for dep in &report.dependencies {
+            let status = if dep.violations.is_empty() { "PASS ✓" } else { "FAIL ✘" };
+            let cov = if dep.kind == "root" {
+                "AnTT root".to_string()
+            } else {
+                format!("{}/{} pub fns proved", dep.contract_fns.len(), dep.pub_fns.len())
+            };
+            println!(
+                "  [{}] {} v{}  ({}, {})",
+                status, dep.name, dep.version, dep.tier, cov
+            );
+            let mut flags = Vec::new();
+            if !dep.axioms.is_empty() {
+                flags.push(format!("axioms={}", dep.axioms.len()));
+            }
+            if dep.proof_holes > 0 {
+                flags.push(format!("holes={}", dep.proof_holes));
+            }
+            if dep.unproved_modules > 0 {
+                flags.push(format!("unproved_mods={}", dep.unproved_modules));
+            }
+            if dep.foreign_count > 0 {
+                flags.push(format!("foreign={}", dep.foreign_count));
+            }
+            if dep.unsafe_count > 0 {
+                flags.push(format!("unsafe={}", dep.unsafe_count));
+            }
+            if dep.unconfined_count > 0 {
+                flags.push(format!("unconfined={}", dep.unconfined_count));
+            }
+            if !flags.is_empty() {
+                println!("           trust surface: {}", flags.join(", "));
+            }
+            if !dep.called_fns.is_empty() {
+                let mut shown = BTreeSet::new();
+                for cs in &dep.called_fns {
+                    if shown.insert(cs.fn_name.clone()) {
+                        let mark = if cs.functionally_verified { "✓" } else { "✘" };
+                        let note = if cs.functionally_verified {
+                            "functionally verified"
+                        } else {
+                            "no ensures contract"
+                        };
+                        println!(
+                            "           call {} {}::{}  ({}:{} — {})",
+                            mark, dep.name, cs.fn_name, cs.file, cs.line, note
+                        );
+                    }
+                }
+            }
+            for v in &dep.violations {
+                println!("           ✘ {}", v);
+            }
+        }
+    }
+    println!("==================================================================");
+    if report.passed {
+        println!("  Result: PASSED ✓");
+    } else {
+        println!("  Result: FAILED ✘  ({} violation(s))", report.violations.len());
+    }
+    println!("==================================================================");
+}
+
+// ---------------------------------------------------------------------------
+// Static source analysis helpers
+// ---------------------------------------------------------------------------
+
+struct RtSourceInfo {
+    pub_fns: Vec<String>,
+    contract_fns: Vec<String>,
+    foreign_count: usize,
+    unsafe_count: usize,
+    unconfined_count: usize,
+}
+
+fn analyze_rt_source(src: &str) -> RtSourceInfo {
+    let mut info = RtSourceInfo {
+        pub_fns: Vec::new(),
+        contract_fns: Vec::new(),
+        foreign_count: 0,
+        unsafe_count: 0,
+        unconfined_count: 0,
+    };
+
+    let cleaned = strip_comments_and_strings(src);
+    let lines: Vec<&str> = cleaned.lines().collect();
+
+    for (i, raw_line) in lines.iter().enumerate() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if contains_word(line, "extern") {
+            info.foreign_count += 1;
+        }
+        if contains_word(line, "unsafe") {
+            info.unsafe_count += 1;
+        }
+        if line.contains("#[unconfined]") {
+            info.unconfined_count += 1;
+        }
+
+        // Detect `pub [async|unsafe|const] fn <name>(`
+        if let Some(fn_name) = parse_pub_fn_name(line) {
+            if !info.pub_fns.contains(&fn_name) {
+                info.pub_fns.push(fn_name.clone());
+            }
+            // Scan forward from this line until the opening `{` of the function body
+            // (skipping `{ ... }` blocks belonging to `requires { ... }` / `ensures { ... }`).
+            if header_has_functional_contract(&lines, i) && !info.contract_fns.contains(&fn_name) {
+                info.contract_fns.push(fn_name);
+            }
+        }
+    }
+
+    info
+}
+
+fn parse_pub_fn_name(line: &str) -> Option<String> {
+    let tokens: Vec<&str> = line.split_whitespace().collect();
+    if tokens.first().copied() != Some("pub") {
+        return None;
+    }
+    let fn_pos = tokens.iter().position(|t| *t == "fn")?;
+    // Ensure only valid qualifiers appear between `pub` and `fn`.
+    for q in &tokens[1..fn_pos] {
+        if !matches!(*q, "async" | "unsafe" | "const" | "extern") && !q.starts_with('"') {
+            return None;
+        }
+    }
+    let after = tokens.get(fn_pos + 1)?;
+    let name: String = after
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn header_has_functional_contract(lines: &[&str], start_idx: usize) -> bool {
+    let mut paren_depth: i32 = 0;
+    let mut seen_lparen = false;
+    let mut has_contract = false;
+    let mut in_contract_braces = 0i32;
+
+    for raw in lines.iter().skip(start_idx).take(40) {
+        let s = raw.trim();
+        let bytes = s.as_bytes();
+        let mut idx = 0;
+        while idx < bytes.len() {
+            let b = bytes[idx];
+            if in_contract_braces > 0 {
+                if b == b'{' {
+                    in_contract_braces += 1;
+                } else if b == b'}' {
+                    in_contract_braces -= 1;
+                }
+                idx += 1;
+                continue;
+            }
+            if b == b'(' {
+                seen_lparen = true;
+                paren_depth += 1;
+                idx += 1;
+                continue;
+            }
+            if b == b')' {
+                paren_depth -= 1;
+                idx += 1;
+                continue;
+            }
+            if seen_lparen && paren_depth == 0 {
+                // Check for `ensures` or `requires` keyword before the body `{`
+                if starts_with_word(&s[idx..], "ensures") || starts_with_word(&s[idx..], "requires") {
+                    has_contract = true;
+                    let kw_len = if starts_with_word(&s[idx..], "ensures") { 7 } else { 8 };
+                    idx += kw_len;
+                    while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+                        idx += 1;
+                    }
+                    if idx < bytes.len() && bytes[idx] == b'{' {
+                        in_contract_braces = 1;
+                        idx += 1;
+                    }
+                    continue;
+                }
+                if b == b'{' || b == b';' {
+                    return has_contract;
+                }
+            }
+            idx += 1;
+        }
+    }
+    has_contract
+}
+
+/// Extract every call from `project_root/src/**/*.rt` into any dependency in `dep_names`.
+pub fn extract_called_dep_functions(
+    project_root: &Path,
+    dep_names: &BTreeSet<String>,
+) -> Vec<CallSite> {
+    if dep_names.is_empty() {
+        return Vec::new();
+    }
+    let mut rt_files = Vec::new();
+    collect_files_with_ext(&project_root.join("src"), "rt", &mut rt_files);
+    rt_files.sort();
+
+    let mut sites = Vec::new();
+    for path in rt_files {
+        let rel = path
+            .strip_prefix(project_root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        if let Ok(text) = fs::read_to_string(&path) {
+            extract_calls_from_source(&rel, &text, dep_names, &mut sites);
+        }
+    }
+    sites
+}
+
+fn extract_calls_from_source(
+    rel_file: &str,
+    src: &str,
+    dep_names: &BTreeSet<String>,
+    out: &mut Vec<CallSite>,
+) {
+    let cleaned = strip_comments_and_strings(src);
+
+    // 1. Collect `use <dep>::...;` aliases -> (local_name -> (dep_name, target_fn_name))
+    let mut imported: BTreeMap<String, (String, String)> = BTreeMap::new();
+    for line in cleaned.lines() {
+        let trimmed = line.trim();
+        let Some(rest) = trimmed.strip_prefix("use ") else {
+            continue;
+        };
+        let rest = rest.trim_end_matches(';').trim();
+        parse_use_tree(rest, dep_names, &mut imported);
+    }
+
+    // 2. Scan each line for qualified calls `<dep>::[mod::]*<ident>(` and imported calls `<alias>(`.
+    for (line_idx, line) in cleaned.lines().enumerate() {
+        let line_no = line_idx + 1;
+        let trimmed = line.trim();
+        if trimmed.starts_with("use ") || trimmed.starts_with("pub use ") {
+            continue;
+        }
+        // Scan path calls: ident(::ident)* followed by optional `::<...>` and `(`
+        let chars: Vec<char> = line.chars().collect();
+        let mut i = 0;
+        while i < chars.len() {
+            if is_ident_start(chars[i]) {
+                let start = i;
+                let mut segments = Vec::new();
+                loop {
+                    let seg_start = i;
+                    while i < chars.len() && is_ident_continue(chars[i]) {
+                        i += 1;
+                    }
+                    segments.push(chars[seg_start..i].iter().collect::<String>());
+                    if i + 1 < chars.len() && chars[i] == ':' && chars[i + 1] == ':' {
+                        // Could be turbofish `::<T>` or another path segment
+                        if i + 2 < chars.len() && chars[i + 2] == '<' {
+                            break;
+                        }
+                        if i + 2 < chars.len() && is_ident_start(chars[i + 2]) {
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                // Check if preceded by `.` (method call, not free function)
+                let preceded_by_dot = start > 0 && chars[start - 1] == '.';
+                // Skip optional turbofish `::<...>` and whitespace before `(`
+                let mut j = i;
+                if j + 2 < chars.len() && chars[j] == ':' && chars[j + 1] == ':' && chars[j + 2] == '<' {
+                    j += 3;
+                    let mut depth = 1i32;
+                    while j < chars.len() && depth > 0 {
+                        if chars[j] == '<' {
+                            depth += 1;
+                        } else if chars[j] == '>' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                }
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                let is_call = j < chars.len() && chars[j] == '(';
+
+                if is_call && !preceded_by_dot {
+                    if segments.len() >= 2 && dep_names.contains(&segments[0]) {
+                        let dep_name = segments[0].clone();
+                        let fn_name = segments.last().unwrap().clone();
+                        out.push(CallSite {
+                            dep_name,
+                            fn_name,
+                            file: rel_file.to_string(),
+                            line: line_no,
+                            functionally_verified: false,
+                        });
+                    } else if segments.len() == 1 {
+                        if let Some((dep_name, fn_name)) = imported.get(&segments[0]) {
+                            out.push(CallSite {
+                                dep_name: dep_name.clone(),
+                                fn_name: fn_name.clone(),
+                                file: rel_file.to_string(),
+                                line: line_no,
+                                functionally_verified: false,
+                            });
+                        }
+                    }
+                }
+            } else {
+                i += 1;
+            }
+        }
+    }
+}
+
+fn parse_use_tree(
+    spec: &str,
+    dep_names: &BTreeSet<String>,
+    imported: &mut BTreeMap<String, (String, String)>,
+) {
+    let Some((first, rest)) = spec.split_once("::") else {
+        return;
+    };
+    let dep = first.trim();
+    if !dep_names.contains(dep) {
+        return;
+    }
+    // Handle `use dep::mod::{a, b as c}`
+    if let Some(open) = rest.find('{') {
+        if let Some(close) = rest.rfind('}') {
+            let inner = &rest[open + 1..close];
+            for item in inner.split(',') {
+                let item = item.trim();
+                if item.is_empty() || item == "self" || item == "*" {
+                    continue;
+                }
+                if let Some((orig, alias)) = item.split_once(" as ") {
+                    let orig_fn = orig.trim().rsplit("::").next().unwrap_or("").trim();
+                    let local = alias.trim();
+                    if !orig_fn.is_empty() && !local.is_empty() {
+                        imported.insert(local.to_string(), (dep.to_string(), orig_fn.to_string()));
+                    }
+                } else {
+                    let orig_fn = item.rsplit("::").next().unwrap_or("").trim();
+                    if !orig_fn.is_empty() {
+                        imported.insert(orig_fn.to_string(), (dep.to_string(), orig_fn.to_string()));
+                    }
+                }
+            }
+            return;
+        }
+    }
+    // Handle `use dep::a::b as c` or `use dep::a::b`
+    if let Some((orig, alias)) = rest.split_once(" as ") {
+        let orig_fn = orig.trim().rsplit("::").next().unwrap_or("").trim();
+        let local = alias.trim();
+        if !orig_fn.is_empty() && !local.is_empty() && orig_fn != "*" {
+            imported.insert(local.to_string(), (dep.to_string(), orig_fn.to_string()));
+        }
+    } else {
+        let orig_fn = rest.rsplit("::").next().unwrap_or("").trim();
+        if !orig_fn.is_empty() && orig_fn != "*" {
+            imported.insert(orig_fn.to_string(), (dep.to_string(), orig_fn.to_string()));
+        }
+    }
+}
+
+fn extract_axiom_names(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    for sub in ["src", "specs", "proofs"] {
+        collect_files_with_ext(&dir.join(sub), "antt", &mut files);
+        collect_files_with_ext(&dir.join(sub), "rt", &mut files);
+    }
+    files.sort();
+
+    let mut axioms = Vec::new();
+    for path in files {
+        if let Ok(text) = fs::read_to_string(&path) {
+            for raw in text.lines() {
+                let line = raw.trim();
+                if line.starts_with("--") || line.starts_with("//") {
+                    continue;
+                }
+                if let Some(rest) = line.strip_prefix("axiom ") {
+                    let name: String = rest
+                        .trim()
+                        .chars()
+                        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.' || *c == '-')
+                        .collect();
+                    if !name.is_empty() && !axioms.contains(&name) {
+                        axioms.push(name);
+                    }
+                }
+            }
+        }
+    }
+    axioms
+}
+
+fn strip_comments_and_strings(src: &str) -> String {
+    let mut out = String::with_capacity(src.len());
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    let mut block_depth = 0usize;
+    while i < bytes.len() {
+        if block_depth > 0 {
+            if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                block_depth += 1;
+                i += 2;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                block_depth -= 1;
+                i += 2;
+            } else {
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            out.push('"');
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == b'"' {
+                    out.push('"');
+                    i += 1;
+                    break;
+                }
+                if bytes[i] == b'\n' {
+                    out.push('\n');
+                }
+                i += 1;
+            }
+            continue;
+        }
+        out.push(bytes[i] as char);
+        i += 1;
+    }
+    out
+}
+
+fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            collect_files_with_ext(&p, ext, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some(ext) {
+            out.push(p);
+        }
+    }
+}
+
+fn list_contains(list: &[String], needle: &str) -> bool {
+    list.iter().any(|s| s == needle)
+}
+
+fn is_ident_start(c: char) -> bool {
+    c.is_ascii_alphabetic() || c == '_'
+}
+
+fn is_ident_continue(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_'
+}
+
+fn contains_word(haystack: &str, word: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let w = word.as_bytes();
+    if w.len() > bytes.len() {
+        return false;
+    }
+    for i in 0..=bytes.len() - w.len() {
+        if &bytes[i..i + w.len()] == w {
+            let before_ok = i == 0 || !is_ident_continue(bytes[i - 1] as char);
+            let after_ok = i + w.len() == bytes.len() || !is_ident_continue(bytes[i + w.len()] as char);
+            if before_ok && after_ok {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn starts_with_word(s: &str, word: &str) -> bool {
+    if !s.starts_with(word) {
+        return false;
+    }
+    match s.as_bytes().get(word.len()) {
+        None => true,
+        Some(&b) => !is_ident_continue(b as char),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maraca-test-audit-{}", tag));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        d
+    }
+
+    fn write_dep(dir: &Path, name: &str, lib_rt: &str, extra_antt: Option<&str>) {
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("Seed.toml"),
+            format!(
+                "[seed]\nname = \"{}\"\nversion = \"0.1.0\"\nedition = \"2026\"\nkind = \"lib\"\ndescription = \"Test dependency crate for audit policy\"\nlicense = \"Apache-2.0\"\n\n[policy]\nlevel = \"permissive\"\n",
+                name
+            ),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rt"), lib_rt).unwrap();
+        if let Some(antt) = extra_antt {
+            fs::create_dir_all(dir.join("proofs")).unwrap();
+            fs::write(dir.join("proofs/Lib.antt"), antt).unwrap();
+        }
+    }
+
+    #[test]
+    fn used_functional_allows_partial_crate_when_called_fns_are_verified() {
+        let root = mk_tmp("used-ok");
+        let dep = mk_tmp("used-ok-dep");
+        write_dep(
+            &dep,
+            "partial_lib",
+            r#"
+#[total]
+pub fn verified_add(a: u64, b: u64) -> u64
+    requires { a + b < 1000 }
+    ensures { result == a + b }
+{
+    a + b
+}
+
+pub fn unverified_helper(x: u64) -> u64 {
+    x + 1
+}
+"#,
+            None,
+        );
+        fs::write(
+            root.join("src/main.rt"),
+            "use partial_lib::verified_add;\npub fn main() { let _ = verified_add(1, 2); }\n",
+        )
+        .unwrap();
+
+        let manifest = Manifest::from_str(
+            r#"
+[seed]
+name = "app"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+description = "Test app with used_functional policy"
+license = "Apache-2.0"
+
+[policy]
+level = "used_functional"
+"#,
+        )
+        .unwrap();
+
+        let mut res = Resolution::default();
+        res.insert_for_test("partial_lib", "0.1.0", dep.clone(), true);
+
+        // Calling only `verified_add` PASSES `used_functional`!
+        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+        assert!(report.passed, "expected pass, got: {:?}", report.violations);
+        assert_eq!(report.dependencies[0].called_fns.len(), 1);
+        assert!(report.dependencies[0].called_fns[0].functionally_verified);
+
+        // Under `full_functional`, the SAME dep MUST FAIL because `unverified_helper` lacks ensures!
+        let strict_report =
+            audit_workspace(&root, &manifest, &res, Some(TrustLevel::FullFunctional), None).unwrap();
+        assert!(!strict_report.passed);
+        assert!(strict_report.violations[0].contains("unverified_helper"));
+
+        // Now call `unverified_helper` -> `used_functional` MUST FAIL!
+        fs::write(
+            root.join("src/main.rt"),
+            "pub fn main() { let _ = partial_lib::unverified_helper(5); }\n",
+        )
+        .unwrap();
+        let bad_report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+        assert!(!bad_report.passed);
+        assert!(bad_report.violations[0].contains("partial_lib::unverified_helper"));
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dep);
+    }
+
+    #[test]
+    fn zero_trust_blocks_axioms_foreign_and_unsafe_unless_allowlisted() {
+        let root = mk_tmp("zt-block");
+        let dep = mk_tmp("zt-dep");
+        write_dep(
+            &dep,
+            "risky_lib",
+            r#"
+extern "C" { fn foo(); }
+#[unconfined]
+pub fn run_it() -> u64
+    ensures { result == 0 }
+{
+    unsafe { 0 }
+}
+"#,
+            Some("axiom Custom.Trust.lem : 0 == 0\n"),
+        );
+
+        let manifest = Manifest::from_str(
+            r#"
+[seed]
+name = "app"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+description = "Strict zero-trust test app"
+license = "Apache-2.0"
+
+[audit]
+level = "strict"
+"#,
+        )
+        .unwrap();
+
+        let mut res = Resolution::default();
+        res.insert_for_test("risky_lib", "0.1.0", dep.clone(), true);
+
+        let report = audit_workspace(&root, &manifest, &res, None, None).unwrap();
+        assert!(!report.passed);
+        assert!(report.violations.iter().any(|v| v.contains("Custom.Trust.lem")));
+        assert!(report.violations.iter().any(|v| v.contains("foreign")));
+        assert!(report.violations.iter().any(|v| v.contains("unsafe")));
+        assert!(report.violations.iter().any(|v| v.contains("unconfined")));
+
+        // Allowlisting every specific risk makes it pass!
+        let allowed_manifest = Manifest::from_str(
+            r#"
+[seed]
+name = "app"
+version = "0.1.0"
+edition = "2026"
+kind = "bin"
+description = "Allowlisted strict test app"
+license = "Apache-2.0"
+
+[audit]
+level = "strict"
+allow-axioms = ["Custom.Trust.lem"]
+allow-foreign = ["risky_lib"]
+allow-unsafe = ["risky_lib"]
+allow-unconfined = ["risky_lib"]
+"#,
+        )
+        .unwrap();
+        let ok_report = audit_workspace(&root, &allowed_manifest, &res, None, None).unwrap();
+        assert!(ok_report.passed, "expected pass, got: {:?}", ok_report.violations);
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&dep);
+    }
+}

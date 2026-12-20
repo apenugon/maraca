@@ -20,6 +20,7 @@ use chrono::Utc;
 use clap::{Parser, Subcommand};
 
 mod archive;
+mod audit;
 mod bazel;
 mod lockfile;
 mod manifest;
@@ -230,6 +231,15 @@ enum Command {
         #[arg(long)]
         recheck_std: bool,
     },
+    /// Run a zero-trust dependency audit against [policy] / [audit] in Seed.toml
+    Audit {
+        /// Override trust policy level (strict, full_functional, used_functional, proved, permissive)
+        #[arg(long)]
+        level: Option<String>,
+        /// Emit machine-readable JSON audit report
+        #[arg(long)]
+        json: bool,
+    },
     /// Search the seed registry
     Search {
         /// Query string
@@ -434,6 +444,7 @@ fn main() -> Result<()> {
         Command::Verify { json, brief, skip_bazel, no_gen, regen, recheck_std } => {
             cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std)
         }
+        Command::Audit { level, json } => cmd_audit(level.as_deref(), json),
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
@@ -730,10 +741,18 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
         (name.to_string(), (version, String::new()))
     };
 
+    let orig_seed_toml = fs::read_to_string(root.join("Seed.toml")).ok();
     m.save(&root)?;
     // Re-resolve everything so transitive deps land in the lock too.
     let mut lock = lockfile::LockStore::load(&root)?;
     let resolution = lock.resolve_all(&root, &mut m)?;
+    // Enforce zero-trust [policy] / [audit] if configured (or default proved gate).
+    if let Err(err) = enforce_workspace_policy(&root, &m, &resolution) {
+        if let Some(prev) = orig_seed_toml {
+            let _ = fs::write(root.join("Seed.toml"), prev);
+        }
+        return Err(err);
+    }
     lock.save(&root)?;
     let cached_path = resolution
         .dep_paths()
@@ -1203,10 +1222,11 @@ fn ensure_workspace_inner(
     let mut lock = lockfile::LockStore::load(root)?;
     let resolution = lock.resolve_all(root, m)?;
 
-    // Verify proved requirements when the seed demands it.
-    if m.toolchain.require_proved {
+    // Enforce `[policy]` / `[audit]` zero-trust rules (and legacy require_proved when default policy).
+    if m.policy.is_default() && m.toolchain.require_proved {
         lockfile::check_proved(&resolution, &root)?;
     }
+    enforce_workspace_policy(root, m, &resolution)?;
 
     if !no_gen {
         let rattle_dir = toolchain::active_toolchain_dir().unwrap_or_else(|| PathBuf::from("."));
@@ -1245,6 +1265,68 @@ fn ensure_workspace_inner(
 }
 
 // ---------------------------------------------------------------------------
+// audit (zero-trust dependency policy)
+// ---------------------------------------------------------------------------
+
+fn active_compiler_sha256_opt() -> Option<String> {
+    let dir = toolchain::active_toolchain_dir()?;
+    let bin = native::detect_layout(&dir)
+        .map(|l| l.rattle_bin)
+        .unwrap_or_else(|| dir.join("build/rattle"));
+    archive::hash_file(&bin).ok()
+}
+
+fn enforce_workspace_policy(
+    root: &Path,
+    m: &Manifest,
+    resolution: &lockfile::Resolution,
+) -> Result<()> {
+    if resolution.dep_paths().is_empty() {
+        return Ok(());
+    }
+    let active_sha = if m.policy.require_same_compiler {
+        active_compiler_sha256_opt()
+    } else {
+        None
+    };
+    let report = audit::audit_workspace(root, m, resolution, None, active_sha)?;
+    if !report.passed {
+        audit::print_report(&report);
+        bail!(
+            "dependency audit failed under `[policy]` level `{}` ({} violation(s))",
+            report.policy_level,
+            report.violations.len()
+        );
+    }
+    Ok(())
+}
+
+fn cmd_audit(level_flag: Option<&str>, json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no Seed.toml found in this directory or any parent")?;
+    let m = Manifest::load(&root)?;
+    let override_level = match level_flag {
+        Some(s) => Some(manifest::TrustLevel::parse(s)?),
+        None => None,
+    };
+    let mut lock = lockfile::LockStore::load(&root)?;
+    let resolution = lock.resolve_all(&root, &m)?;
+    lock.save(&root)?;
+
+    let active_sha = active_compiler_sha256_opt();
+    let report = audit::audit_workspace(&root, &m, &resolution, override_level, active_sha)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        audit::print_report(&report);
+    }
+    if !report.passed {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
 // verify
 // ---------------------------------------------------------------------------
 
@@ -1269,9 +1351,10 @@ fn cmd_verify(
     let resolution = if (skip_bazel && no_gen) || use_native {
         let mut lock = lockfile::LockStore::load(&root)?;
         let res = lock.resolve_all(&root, &m)?;
-        if m.toolchain.require_proved {
+        if m.policy.is_default() && m.toolchain.require_proved {
             lockfile::check_proved(&res, &root)?;
         }
+        enforce_workspace_policy(&root, &m, &res)?;
         lock.save(&root)?;
         res
     } else {

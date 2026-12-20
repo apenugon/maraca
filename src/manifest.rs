@@ -125,6 +125,115 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+/// Verification trust level enforced by `[policy]` (or `[audit]`) in `Seed.toml`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustLevel {
+    /// Zero axioms, 0 holes, 0 unproved, 0 foreign, 0 unsafe, 0 unconfined,
+    /// AND 100% of every dependency's public functions must carry functional AnTT contracts.
+    Strict,
+    /// Zero axioms, 0 holes, 0 unproved, 0 foreign, AND 100% of every dependency's
+    /// public functions must carry functional AnTT contracts.
+    FullFunctional,
+    /// Zero axioms, 0 holes, 0 unproved, 0 foreign, AND every dependency function
+    /// actually called by your crate must carry functional AnTT contracts
+    /// (partially verified crates are allowed as long as the functions you call are verified).
+    UsedFunctional,
+    /// Default: 0 axioms, 0 holes, 0 unproved, 0 foreign (Rattle-proved memory/bounds safe).
+    #[default]
+    Proved,
+    /// Allows unproved/compiled-only dependencies while still reporting all trust assumptions.
+    Permissive,
+}
+
+impl TrustLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            TrustLevel::Strict => "strict",
+            TrustLevel::FullFunctional => "full_functional",
+            TrustLevel::UsedFunctional => "used_functional",
+            TrustLevel::Proved => "proved",
+            TrustLevel::Permissive => "permissive",
+        }
+    }
+
+    pub fn parse(s: &str) -> Result<Self> {
+        match s.trim().to_ascii_lowercase().replace('-', "_").as_str() {
+            "strict" => Ok(TrustLevel::Strict),
+            "full_functional" | "full" => Ok(TrustLevel::FullFunctional),
+            "used_functional" | "used" => Ok(TrustLevel::UsedFunctional),
+            "proved" | "safe" => Ok(TrustLevel::Proved),
+            "permissive" | "any" => Ok(TrustLevel::Permissive),
+            other => bail!(
+                "unknown trust policy level `{}` (expected strict, full_functional, used_functional, proved, or permissive)",
+                other
+            ),
+        }
+    }
+}
+
+/// `[policy]` (alias `[audit]`) zero-trust dependency audit policy in `Seed.toml`.
+///
+/// A dependency's own `[policy]` table is always ignored — only the root project's
+/// policy governs the build.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct AuditPolicy {
+    /// Minimum trust level enforced across dependencies.
+    #[serde(default)]
+    pub level: TrustLevel,
+    /// Axiom names (e.g. `"Prim.Axiom.lem"`) or package names permitted to declare axioms.
+    #[serde(default, alias = "allow-axioms", skip_serializing_if = "Vec::is_empty")]
+    pub allow_axioms: Vec<String>,
+    /// Package names permitted to declare foreign (`extern`) FFI calls/contracts.
+    #[serde(default, alias = "allow-foreign", skip_serializing_if = "Vec::is_empty")]
+    pub allow_foreign: Vec<String>,
+    /// Package names permitted to be unproved (`proved = false` or unproved modules).
+    #[serde(default, alias = "allow-unproved", skip_serializing_if = "Vec::is_empty")]
+    pub allow_unproved: Vec<String>,
+    /// Package names permitted to contain `unsafe` blocks (enforced in `strict` or with `deny_unsafe = true`).
+    #[serde(default, alias = "allow-unsafe", skip_serializing_if = "Vec::is_empty")]
+    pub allow_unsafe: Vec<String>,
+    /// Package names permitted to declare `#[unconfined]` IO functions (enforced in `strict` or with `deny_unconfined = true`).
+    #[serde(default, alias = "allow-unconfined", skip_serializing_if = "Vec::is_empty")]
+    pub allow_unconfined: Vec<String>,
+    /// Package names exempt from `full_functional` / `used_functional` contract requirements.
+    #[serde(default, alias = "allow-partial-deps", skip_serializing_if = "Vec::is_empty")]
+    pub allow_partial_deps: Vec<String>,
+    /// Require all dependencies to be verified under the same compiler SHA-256 ("Verified Together").
+    #[serde(default, alias = "require-same-compiler", skip_serializing_if = "is_false")]
+    pub require_same_compiler: bool,
+    /// Deny `unsafe` blocks in dependencies unless listed in `allow_unsafe`.
+    #[serde(default, alias = "deny-unsafe", skip_serializing_if = "is_false")]
+    pub deny_unsafe: bool,
+    /// Deny `#[unconfined]` IO functions in dependencies unless listed in `allow_unconfined`.
+    #[serde(default, alias = "deny-unconfined", skip_serializing_if = "is_false")]
+    pub deny_unconfined: bool,
+}
+
+impl Default for AuditPolicy {
+    fn default() -> Self {
+        AuditPolicy {
+            level: TrustLevel::Proved,
+            allow_axioms: Vec::new(),
+            allow_foreign: Vec::new(),
+            allow_unproved: Vec::new(),
+            allow_unsafe: Vec::new(),
+            allow_unconfined: Vec::new(),
+            allow_partial_deps: Vec::new(),
+            require_same_compiler: false,
+            deny_unsafe: false,
+            deny_unconfined: false,
+        }
+    }
+}
+
+impl AuditPolicy {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// `[toolchain]` table of `Seed.toml`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
@@ -160,6 +269,7 @@ impl Default for Manifest {
             seed: SeedMeta::default(),
             toolchain: ToolchainReq::default(),
             dependencies: BTreeMap::new(),
+            policy: AuditPolicy::default(),
         }
     }
 }
@@ -236,6 +346,9 @@ pub struct Manifest {
     pub toolchain: ToolchainReq,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Dependency>,
+    /// Zero-trust dependency audit policy (`[policy]` or alias `[audit]`).
+    #[serde(default, alias = "audit", skip_serializing_if = "AuditPolicy::is_default")]
+    pub policy: AuditPolicy,
 }
 
 impl Manifest {
@@ -289,6 +402,7 @@ impl Manifest {
                 require_proved: true,
             },
             dependencies: BTreeMap::new(),
+            policy: AuditPolicy::default(),
         }
     }
 

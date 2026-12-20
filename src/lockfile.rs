@@ -316,6 +316,23 @@ impl Resolution {
         self.paths.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
     }
 
+    #[cfg(test)]
+    pub fn insert_for_test(&mut self, name: &str, version: &str, path: PathBuf, proved: bool) {
+        self.entries.insert(
+            name.to_string(),
+            LockEntry {
+                name: name.to_string(),
+                version: version.to_string(),
+                source: DepSource::Path(path.display().to_string()),
+                checksum: String::new(),
+                proved,
+                axioms: 0,
+                dependencies: Vec::new(),
+            },
+        );
+        self.paths.insert(name.to_string(), path);
+    }
+
     /// Every resolved entry is fully proved.
     pub fn proved_ok(&self, root: &Path) -> Result<bool> {
         for entry in self.entries.values() {

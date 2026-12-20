@@ -171,6 +171,7 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | `maraca test` | — | Compile and execute the project's test suite |
 | `maraca run [-- <args>]` | — | Build and run the binary seed (prints program output only unless `-v`) |
 | `maraca verify [--brief \| --json]` | `shake` | Check proofs, audit axioms/holes, run tests, print Verification Certificate |
+| `maraca audit [--level <LEVEL>] [--json]` | — | Run zero-trust dependency audit against `[policy]` / `[audit]` in `Seed.toml` |
 | `maraca install <program>` | — | Download, prove/compile from source, and install a binary program to `~/.local/bin` |
 | `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
 | `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
@@ -240,6 +241,32 @@ rattle = "0.1.0"
 ```
 
 </details>
+
+---
+
+## Zero-Trust Dependency Policies (`[policy]` / `[audit]`)
+
+Projects can enforce granular verification policies on every direct and transitive dependency in `Seed.toml` (a dependency's own `[policy]` is always ignored). Policies are enforced automatically on `maraca add`, `build`, `test`, `run`, `shake`, and standalone via `maraca audit [--json]`:
+
+```toml
+[policy]
+# Trust levels:
+#   "strict"          — 0 axioms/holes/unproved/foreign/unsafe/unconfined + 100% pub fns functionally proved
+#   "full_functional" — 0 axioms/holes/unproved/foreign + 100% pub fns functionally proved
+#   "used_functional" — 0 axioms/holes/unproved/foreign + every dep function *called* by your crate is functionally proved
+#   "proved"          — (default) 0 axioms/holes/unproved/foreign (Rattle-proved memory safe)
+#   "permissive"      — allows unproved deps while still reporting all trust assumptions
+level = "used_functional"
+
+allow_axioms = []          # axiom names or package names (kebab-case `allow-axioms` also accepted)
+allow_foreign = []         # packages allowed to use `extern` FFI
+allow_unproved = []        # packages allowed to skip proofs
+allow_unsafe = []          # packages allowed to contain `unsafe` blocks
+allow_unconfined = []      # packages allowed to declare `#[unconfined]` IO functions
+require_same_compiler = true
+```
+
+Under `level = "used_functional"`, `maraca` scans your `src/**/*.rt` call sites so you can safely depend on a partially verified library (e.g. an async runtime) while guaranteeing that every specific function your crate calls carries machine-checked AnTT `requires`/`ensures` contracts.
 
 ---
 
