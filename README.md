@@ -11,7 +11,7 @@
 [![Release](https://img.shields.io/github/v/release/apenugon/maraca?color=f7ca48&label=release)](https://github.com/apenugon/maraca/releases/latest)
 [![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)
 [![Registry](https://img.shields.io/badge/registry-maraca.dev-1d3c27)](https://maraca.dev)
-[![Rewrite Everything](https://img.shields.io/badge/bounties-rewriteeverything.com-10b981)](https://rewriteeverything.com)
+[![Rewrite Everything](https://img.shields.io/badge/bounties-rewriteeverything.org-10b981)](https://rewriteeverything.org)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/ZqFTvpWVJ)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20x86__64%20%7C%20macOS%20ARM64-334155)](#platform-support)
 [![Runtime Deps](https://img.shields.io/badge/runtime%20deps-zero%20(no%20Bazel)-4ade80)](#architecture)
@@ -22,7 +22,7 @@
 
 <p>
   <a href="https://maraca.dev">Website</a> &nbsp;&middot;&nbsp;
-  <a href="https://rewriteeverything.com">Rewrite Everything</a> &nbsp;&middot;&nbsp;
+  <a href="https://rewriteeverything.org">Rewrite Everything</a> &nbsp;&middot;&nbsp;
   <a href="https://discord.gg/ZqFTvpWVJ">Discord</a> &nbsp;&middot;&nbsp;
   <a href="https://maraca.dev/#/seeds">Browse Seeds</a> &nbsp;&middot;&nbsp;
   <a href="https://maraca.dev/#/programs">Programs</a> &nbsp;&middot;&nbsp;
