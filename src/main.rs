@@ -22,12 +22,15 @@ use clap::{Parser, Subcommand};
 mod archive;
 mod audit;
 mod bazel;
+mod diff;
+mod docgen;
 mod lockfile;
 mod manifest;
 mod native;
 mod registry;
 mod toolchain;
 mod verify;
+mod workspace;
 
 use manifest::{Dependency, Manifest, SeedKind};
 
@@ -85,14 +88,29 @@ enum Command {
     },
     /// Add a dependency to maraca.toml
     Add {
-        /// Dependency spec: name or name@version
-        spec: String,
+        /// Dependency spec: name or name@version (or package name when using --git)
+        spec: Option<String>,
         /// Explicitly mark as an AnTT root proof library dependency
         #[arg(long)]
         root: bool,
         /// Path dependency instead of registry fetch
-        #[arg(long, conflicts_with = "spec")]
+        #[arg(long)]
         path: Option<PathBuf>,
+        /// Git repository URL dependency (pinned by commit SHA in maraca.lock)
+        #[arg(long)]
+        git: Option<String>,
+        /// Git tag (used with --git)
+        #[arg(long)]
+        tag: Option<String>,
+        /// Git commit SHA (used with --git)
+        #[arg(long)]
+        rev: Option<String>,
+        /// Git branch (used with --git)
+        #[arg(long)]
+        branch: Option<String>,
+        /// Subdirectory inside a multi-crate Git repo (used with --git)
+        #[arg(long)]
+        subdir: Option<String>,
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
@@ -167,8 +185,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Generate Bazel files (if appropriate) and run `bazel build //...`
+    /// Build the package natively (or every workspace member with --workspace)
     Build {
+        /// Build every member in `[workspace]` in topological dependency order
+        #[arg(long)]
+        workspace: bool,
         /// Do not generate Bazel files
         #[arg(long)]
         no_gen: bool,
@@ -179,8 +200,11 @@ enum Command {
         #[arg(long)]
         recheck_std: bool,
     },
-    /// Run `bazel test //... --test_output=all`
+    /// Run the package's tests natively (or every workspace member with --workspace)
     Test {
+        /// Test every member in `[workspace]` in topological dependency order
+        #[arg(long)]
+        workspace: bool,
         /// Do not generate Bazel files
         #[arg(long)]
         no_gen: bool,
@@ -212,6 +236,9 @@ enum Command {
     /// Static proof audit + build + test, printing a Verification Certificate
     #[command(visible_alias = "shake")]
     Verify {
+        /// Verify every member in `[workspace]` in topological dependency order
+        #[arg(long)]
+        workspace: bool,
         /// Emit the certificate as JSON
         #[arg(long)]
         json: bool,
@@ -230,15 +257,66 @@ enum Command {
         /// Re-verify Rattle's stdlib and logic proofs locally instead of taking pre-checked release proofs
         #[arg(long)]
         recheck_std: bool,
+        /// Independently re-verify theorem outputs with the elaborator-free `antt-core` second kernel
+        #[arg(long)]
+        recheck_core: bool,
     },
     /// Run a zero-trust dependency audit against [policy] / [audit] in maraca.toml
     Audit {
+        /// Audit every member in `[workspace]`
+        #[arg(long)]
+        workspace: bool,
         /// Override trust policy level (strict, full_functional, used_functional, proved, permissive)
         #[arg(long)]
         level: Option<String>,
+        /// Check locked versions online against maraca.dev for yanks, SHA-256, and compiler provenance
+        #[arg(long)]
+        online: bool,
+        /// Registry URL (used with --online)
+        #[arg(long)]
+        registry: Option<String>,
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
+    },
+    /// Diff public contracts (requires/ensures) and AnTT specs between two versions or local directories
+    Diff {
+        /// Package name (for registry diff)
+        name: Option<String>,
+        /// Old version on registry (e.g. 0.1.0)
+        old_version: Option<String>,
+        /// New version on registry (e.g. 0.2.0)
+        new_version: Option<String>,
+        /// Compare a local old package directory instead of registry
+        #[arg(long)]
+        old_dir: Option<PathBuf>,
+        /// Compare a local new package directory instead of registry
+        #[arg(long)]
+        new_dir: Option<PathBuf>,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Exit with status 1 if any contract was weakened, removed, or made vacuous
+        #[arg(long)]
+        fail_on_weakening: bool,
+        /// Emit machine-readable JSON diff report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Format .antt spec and proof files using the active toolchain's `antt fmt`
+    Fmt {
+        /// Check formatting without modifying files (exits 1 if changes needed)
+        #[arg(long)]
+        check: bool,
+    },
+    /// Generate contract-first API documentation (Markdown or self-contained HTML)
+    Doc {
+        /// Output directory (defaults to target/doc)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Emit styled self-contained HTML instead of Markdown
+        #[arg(long)]
+        html: bool,
     },
     /// Search the seed registry
     Search {
@@ -278,6 +356,9 @@ enum Command {
     },
     /// Verify and publish the seed to the registry
     Publish {
+        /// Publish every member in `[workspace]` in topological dependency order
+        #[arg(long)]
+        workspace: bool,
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
@@ -396,7 +477,9 @@ fn main() -> Result<()> {
     match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
         Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
-        Command::Add { spec, root: _, path, registry, json } => cmd_add(Some(spec.as_str()), path, &registry, json),
+        Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, json } => {
+            cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, json)
+        }
         Command::Remove { name } => cmd_remove(&name),
         Command::Install { spec, registry, bin_dir, force, verbose } => {
             cmd_install(&spec, &registry, bin_dir.as_deref(), force, verbose)
@@ -432,26 +515,88 @@ fn main() -> Result<()> {
             &token,
             json,
         ),
-        Command::Build { no_gen, regen, recheck_std } => {
-            cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
+        Command::Build { workspace, no_gen, regen, recheck_std } => {
+            if workspace {
+                run_over_workspace(|dir| {
+                    let prev = std::env::current_dir()?;
+                    std::env::set_current_dir(dir)?;
+                    let r = cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build);
+                    let _ = std::env::set_current_dir(prev);
+                    r
+                })
+            } else {
+                cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
+            }
         }
-        Command::Test { no_gen, regen, recheck_std } => {
-            cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test)
+        Command::Test { workspace, no_gen, regen, recheck_std } => {
+            if workspace {
+                run_over_workspace(|dir| {
+                    let prev = std::env::current_dir()?;
+                    std::env::set_current_dir(dir)?;
+                    let r = cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test);
+                    let _ = std::env::set_current_dir(prev);
+                    r
+                })
+            } else {
+                cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test)
+            }
         }
         Command::Run { no_gen, regen, recheck_std, verbose, args } => {
             cmd_run(no_gen, regen, recheck_std, verbose, &args)
         }
-        Command::Verify { json, brief, skip_bazel, no_gen, regen, recheck_std } => {
-            cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std)
+        Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core } => {
+            if workspace {
+                run_over_workspace(|dir| {
+                    let prev = std::env::current_dir()?;
+                    std::env::set_current_dir(dir)?;
+                    let r = cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core);
+                    let _ = std::env::set_current_dir(prev);
+                    r
+                })
+            } else {
+                cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core)
+            }
         }
-        Command::Audit { level, json } => cmd_audit(level.as_deref(), json),
+        Command::Audit { workspace, level, online, registry, json } => {
+            if workspace {
+                run_over_workspace(|dir| {
+                    let prev = std::env::current_dir()?;
+                    std::env::set_current_dir(dir)?;
+                    let r = cmd_audit(level.as_deref(), online, &registry, json);
+                    let _ = std::env::set_current_dir(prev);
+                    r
+                })
+            } else {
+                cmd_audit(level.as_deref(), online, &registry, json)
+            }
+        }
+        Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
+            cmd_diff(
+                name.as_deref(),
+                old_version.as_deref(),
+                new_version.as_deref(),
+                old_dir.as_deref(),
+                new_dir.as_deref(),
+                &registry,
+                fail_on_weakening,
+                json,
+            )
+        }
+        Command::Fmt { check } => cmd_fmt(check),
+        Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
         Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
         Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
-        Command::Publish { registry, token, dir, skip_verify, rattle_dir, json } => {
-            cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref(), json)
+        Command::Publish { workspace, registry, token, dir, skip_verify, rattle_dir, json } => {
+            if workspace {
+                run_over_workspace(|member_dir| {
+                    cmd_publish(&registry, &token, Some(member_dir), skip_verify, rattle_dir.as_deref(), json)
+                })
+            } else {
+                cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref(), json)
+            }
         }
         Command::Yank { name, version, registry, token } => {
             cmd_yank(&name, version.as_deref(), &registry, &token)
@@ -679,9 +824,20 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> 
 // add / remove
 // ---------------------------------------------------------------------------
 
-fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<String>, json: bool) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cmd_add(
+    spec: Option<&str>,
+    path: Option<PathBuf>,
+    git: Option<&str>,
+    tag: Option<&str>,
+    rev: Option<&str>,
+    branch: Option<&str>,
+    subdir: Option<&str>,
+    registry_flag: &Option<String>,
+    json: bool,
+) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
-        .context("no Seed.toml found in this directory or any parent")?;
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
     let mut m = Manifest::load(&root)?;
     let config = registry::Config::load();
     let registry_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
@@ -691,7 +847,7 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
         let abs = std::fs::canonicalize(&p)
             .with_context(|| format!("path dependency {} does not exist", p.display()))?;
         let dep_manifest = Manifest::load(&abs)
-            .with_context(|| format!("{} is not a seed (no valid Seed.toml)", abs.display()))?;
+            .with_context(|| format!("{} has no valid maraca.toml (or Seed.toml)", abs.display()))?;
         let dep_name = dep_manifest.seed.name.clone();
         let checksum = lockfile::hash_tree(&abs)?;
         let rel = relativize(&abs, &root);
@@ -701,11 +857,42 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
                 version: Some(dep_manifest.seed.version.clone()),
                 registry: None,
                 path: Some(rel),
+                git: None,
+                tag: None,
+                rev: None,
+                branch: None,
+                subdir: None,
             }),
         );
         (dep_name, (dep_manifest.seed.version, checksum))
+    } else if let Some(git_url) = git {
+        let inferred_name = spec
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| {
+                git_url
+                    .trim_end_matches('/')
+                    .trim_end_matches(".git")
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or("git_dep")
+                    .replace('-', "_")
+            });
+        m.add_dependency(
+            &inferred_name,
+            Dependency::Table(manifest::DepTable {
+                version: None,
+                registry: None,
+                path: None,
+                git: Some(git_url.to_string()),
+                tag: tag.map(|s| s.to_string()),
+                rev: rev.map(|s| s.to_string()),
+                branch: branch.map(|s| s.to_string()),
+                subdir: subdir.map(|s| s.to_string()),
+            }),
+        );
+        (inferred_name, (tag.or(rev).or(branch).unwrap_or("HEAD").to_string(), String::new()))
     } else {
-        let spec = spec.context("`maraca add <spec>` requires a spec or --path")?;
+        let spec = spec.context("`maraca add <spec>` requires a package name, --path, or --git")?;
         let (name, version) = split_spec(spec);
         // Fetch from the registry: verifies checksum and locks the entry.
         let token = config.token.clone();
@@ -733,6 +920,11 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
                 version: Some(version.clone()),
                 registry: Some(r.trim_end_matches('/').to_string()),
                 path: None,
+                git: None,
+                tag: None,
+                rev: None,
+                branch: None,
+                subdir: None,
             })
         } else {
             Dependency::Simple(version.clone())
@@ -1311,9 +1503,45 @@ fn enforce_workspace_policy(
     Ok(())
 }
 
-fn cmd_audit(level_flag: Option<&str>, json: bool) -> Result<()> {
+fn run_over_workspace<F>(mut action: F) -> Result<()>
+where
+    F: FnMut(&Path) -> Result<()>,
+{
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
-        .context("no Seed.toml found in this directory or any parent")?;
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let members = workspace::load_workspace_ordered(&root)?;
+    println!(
+        "workspace: running across {} member(s) in topological order: {}",
+        members.len(),
+        members
+            .iter()
+            .map(|m| m.name.as_str())
+            .collect::<Vec<_>>()
+            .join(" -> ")
+    );
+    for (idx, member) in members.iter().enumerate() {
+        println!(
+            "\n=== [{}/{}] {} v{} ({}) ===",
+            idx + 1,
+            members.len(),
+            member.name,
+            member.version,
+            member.dir.display()
+        );
+        action(&member.dir)
+            .with_context(|| format!("workspace member `{}` failed", member.name))?;
+    }
+    Ok(())
+}
+
+fn cmd_audit(
+    level_flag: Option<&str>,
+    online: bool,
+    registry_flag: &Option<String>,
+    json: bool,
+) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
     let override_level = match level_flag {
         Some(s) => Some(manifest::TrustLevel::parse(s)?),
@@ -1324,7 +1552,12 @@ fn cmd_audit(level_flag: Option<&str>, json: bool) -> Result<()> {
     lock.save(&root)?;
 
     let active_sha = active_compiler_sha256_opt();
-    let report = audit::audit_workspace(&root, &m, &resolution, override_level, active_sha)?;
+    let mut report = audit::audit_workspace(&root, &m, &resolution, override_level, active_sha)?;
+    if online {
+        let config = registry::Config::load();
+        let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+        audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref());
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
@@ -1333,6 +1566,91 @@ fn cmd_audit(level_flag: Option<&str>, json: bool) -> Result<()> {
     if !report.passed {
         std::process::exit(1);
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cmd_diff(
+    name: Option<&str>,
+    old_version: Option<&str>,
+    new_version: Option<&str>,
+    old_dir: Option<&Path>,
+    new_dir: Option<&Path>,
+    registry_flag: &Option<String>,
+    fail_on_weakening: bool,
+    json: bool,
+) -> Result<()> {
+    let (pkg_name, old_label, new_label, old_snap, new_snap) =
+        if let (Some(od), Some(nd)) = (old_dir, new_dir) {
+            let m_new = Manifest::load(nd).ok();
+            let pname = name
+                .map(|s| s.to_string())
+                .or_else(|| m_new.map(|m| m.seed.name))
+                .unwrap_or_else(|| "package".to_string());
+            (
+                pname,
+                od.display().to_string(),
+                nd.display().to_string(),
+                diff::snapshot_package_dir(od)?,
+                diff::snapshot_package_dir(nd)?,
+            )
+        } else {
+            let pkg = name.context("`maraca diff <name> <old_ver> <new_ver>` (or pass --old-dir and --new-dir)")?;
+            let ov = old_version.context("missing <old_version>")?;
+            let nv = new_version.context("missing <new_version>")?;
+            let config = registry::Config::load();
+            let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+            let reg = registry::Registry::new(&reg_url, config.token);
+            let tmp = std::env::temp_dir().join(format!(
+                "maraca-diff-{}-{}-{}",
+                pkg,
+                ov,
+                std::process::id()
+            ));
+            let _ = fs::remove_dir_all(&tmp);
+            let d1 = tmp.join("old");
+            let d2 = tmp.join("new");
+            fs::create_dir_all(&d1)?;
+            fs::create_dir_all(&d2)?;
+            let (b1, _) = reg.download_seed(pkg, ov)?;
+            let (b2, _) = reg.download_seed(pkg, nv)?;
+            archive::extract_tar_gz(&b1, &d1)?;
+            archive::extract_tar_gz(&b2, &d2)?;
+            let s1 = diff::snapshot_package_dir(&d1)?;
+            let s2 = diff::snapshot_package_dir(&d2)?;
+            let _ = fs::remove_dir_all(&tmp);
+            (pkg.to_string(), ov.to_string(), nv.to_string(), s1, s2)
+        };
+
+    let report = diff::diff_snapshots(&pkg_name, &old_label, &new_label, &old_snap, &new_snap);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        diff::print_diff_report(&report);
+    }
+    if fail_on_weakening && report.has_weakening {
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
+fn cmd_fmt(check_only: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let rattle_dir = toolchain::active_toolchain_dir();
+    docgen::run_fmt(&root, rattle_dir.as_deref(), check_only)?;
+    Ok(())
+}
+
+fn cmd_doc(out_flag: Option<&Path>, html: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let m = Manifest::load(&root)?;
+    let out_dir = out_flag
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| root.join("target/doc"));
+    let written = docgen::generate_docs(&root, &m, &out_dir, html)?;
+    println!("generated contract docs: {}", written.display());
     Ok(())
 }
 
@@ -1347,6 +1665,7 @@ fn cmd_verify(
     no_gen: bool,
     regen: bool,
     recheck_std: bool,
+    recheck_core: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
@@ -1470,6 +1789,21 @@ fn cmd_verify(
                 if !diag.is_empty() {
                     failures.push(diag);
                 }
+            }
+        }
+    }
+
+    if recheck_core && build_ok {
+        let tc = toolchain::active_toolchain_dir();
+        match verify::recheck_with_antt_core(&root, tc.as_deref()) {
+            Ok((n, _summary)) => {
+                if !json && !brief {
+                    println!("antt-core second-kernel recheck PASSED ✓ ({} .oantt file(s))", n);
+                }
+            }
+            Err(e) => {
+                build_ok = false;
+                failures.push(format!("antt-core recheck failed: {}", e));
             }
         }
     }
@@ -1807,6 +2141,7 @@ fn cmd_bench(
                 version: None,
                 registry: None,
                 path: Some(root.display().to_string()),
+                ..Default::default()
             }),
         );
         bm.save(&tmp)?;

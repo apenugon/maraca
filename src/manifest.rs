@@ -32,20 +32,33 @@ impl DepSource {
         DepSource::Path(format!("path+{}", p))
     }
 
+    pub fn git(url: &str, rev: &str) -> Self {
+        DepSource::Registry(format!("git+{}#{}", url, rev))
+    }
+
+    pub fn as_str(&self) -> &str {
+        match self {
+            DepSource::Registry(s) | DepSource::Path(s) => s.as_str(),
+        }
+    }
+
     /// URL part of a registry source.
     #[allow(dead_code)] // public API surface
     pub fn registry_url(&self) -> Option<&str> {
-        match self {
-            DepSource::Registry(s) => s.strip_prefix("registry+"),
-            DepSource::Path(_) => None,
-        }
+        self.as_str().strip_prefix("registry+")
     }
 
     /// Filesystem part of a path source.
     pub fn path_dir(&self) -> Option<&str> {
-        match self {
-            DepSource::Path(s) => s.strip_prefix("path+"),
-            DepSource::Registry(_) => None,
+        self.as_str().strip_prefix("path+")
+    }
+
+    /// `(url, rev)` for a `git+<url>#<rev>` source.
+    pub fn git_url_and_rev(&self) -> Option<(&str, &str)> {
+        let rest = self.as_str().strip_prefix("git+")?;
+        match rest.split_once('#') {
+            Some((u, r)) => Some((u, r)),
+            None => Some((rest, "")),
         }
     }
 }
@@ -209,6 +222,9 @@ pub struct AuditPolicy {
     /// Deny `#[unconfined]` IO functions in dependencies unless listed in `allow_unconfined`.
     #[serde(default, alias = "deny-unconfined", skip_serializing_if = "is_false")]
     pub deny_unconfined: bool,
+    /// Deny vacuous/trivial contracts such as `ensures { true }` / `ensures { ⊤ }` / `requires { false }`.
+    #[serde(default, alias = "deny-vacuous", skip_serializing_if = "is_false")]
+    pub deny_vacuous: bool,
 }
 
 impl Default for AuditPolicy {
@@ -224,6 +240,7 @@ impl Default for AuditPolicy {
             require_same_compiler: false,
             deny_unsafe: false,
             deny_unconfined: false,
+            deny_vacuous: false,
         }
     }
 }
@@ -270,6 +287,7 @@ impl Default for Manifest {
             toolchain: ToolchainReq::default(),
             dependencies: BTreeMap::new(),
             policy: AuditPolicy::default(),
+            workspace: WorkspaceSpec::default(),
         }
     }
 }
@@ -299,10 +317,10 @@ pub enum Dependency {
     Table(DepTable),
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DepTable {
-    /// Version requirement; absent for pure path dependencies.
+    /// Version requirement; absent for pure path or git dependencies.
     #[serde(default)]
     pub version: Option<String>,
     /// Registry URL to fetch from.
@@ -311,6 +329,39 @@ pub struct DepTable {
     /// Local path dependency (takes precedence over registry).
     #[serde(default)]
     pub path: Option<String>,
+    /// Git repository URL (`https://...` or local bare repo path).
+    #[serde(default)]
+    pub git: Option<String>,
+    /// Git tag to check out (when `git` is set).
+    #[serde(default)]
+    pub tag: Option<String>,
+    /// Exact Git commit SHA to check out (when `git` is set).
+    #[serde(default)]
+    pub rev: Option<String>,
+    /// Git branch to check out (when `git` is set).
+    #[serde(default)]
+    pub branch: Option<String>,
+    /// Optional subdirectory inside a multi-crate Git repository.
+    #[serde(default)]
+    pub subdir: Option<String>,
+}
+
+/// `[workspace]` table of `maraca.toml` for multi-crate repositories.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, default)]
+pub struct WorkspaceSpec {
+    /// Member directories or single-level globs (e.g. `["crates/*", "cli"]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub members: Vec<String>,
+    /// Member paths to exclude from glob expansion.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+}
+
+impl WorkspaceSpec {
+    pub fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.exclude.is_empty()
+    }
 }
 
 impl Dependency {
@@ -414,6 +465,9 @@ pub struct Manifest {
     /// Zero-trust dependency audit policy (`[policy]` or alias `[audit]`).
     #[serde(default, alias = "audit", skip_serializing_if = "AuditPolicy::is_default")]
     pub policy: AuditPolicy,
+    /// Optional `[workspace]` table for multi-crate repositories.
+    #[serde(default, skip_serializing_if = "WorkspaceSpec::is_empty")]
+    pub workspace: WorkspaceSpec,
 }
 
 impl Manifest {
@@ -469,6 +523,7 @@ impl Manifest {
             },
             dependencies: BTreeMap::new(),
             policy: AuditPolicy::default(),
+            workspace: WorkspaceSpec::default(),
         }
     }
 
@@ -485,6 +540,10 @@ impl Manifest {
 
 /// Validate a parsed manifest for internal consistency.
 pub fn validate(m: &Manifest) -> Result<()> {
+    // Allow a virtual workspace manifest (only `[workspace]`, no `[package]`/`[seed]`).
+    if m.seed.name.is_empty() && !m.workspace.members.is_empty() {
+        return Ok(());
+    }
     if m.seed.name.is_empty() {
         bail!("seed.name must not be empty");
     }
@@ -513,7 +572,11 @@ pub fn validate(m: &Manifest) -> Result<()> {
         match dep {
             Dependency::Simple(_) => {}
             Dependency::Table(t) => {
-                if t.version.is_none() && t.path.is_none() && t.registry.is_none() {
+                if t.version.is_none()
+                    && t.path.is_none()
+                    && t.registry.is_none()
+                    && t.git.is_none()
+                {
                     bail!("dependency `{}` has an empty table form", name);
                 }
             }

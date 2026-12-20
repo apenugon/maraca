@@ -141,6 +141,17 @@ impl LockStore {
             Dependency::Table(t) if t.path.is_some() => {
                 self.resolve_path(root, name, t.path.as_deref().unwrap(), res)?
             }
+            Dependency::Table(t) if t.git.is_some() => {
+                self.resolve_git(
+                    name,
+                    t.git.as_deref().unwrap(),
+                    t.tag.as_deref(),
+                    t.rev.as_deref(),
+                    t.branch.as_deref(),
+                    t.subdir.as_deref(),
+                    res,
+                )?
+            }
             _ => {
                 let version_req = dep
                     .version()
@@ -305,6 +316,103 @@ impl LockStore {
         self.lock.upsert(entry.clone());
         Ok(Outcome {
             manifest_path: Some(abs),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_git(
+        &mut self,
+        name: &str,
+        url: &str,
+        tag: Option<&str>,
+        rev: Option<&str>,
+        branch: Option<&str>,
+        subdir: Option<&str>,
+        res: &mut Resolution,
+    ) -> Result<Outcome> {
+        let locked_rev = self
+            .lock
+            .get(name)
+            .and_then(|e| e.source.git_url_and_rev())
+            .filter(|(u, r)| *u == url && !r.is_empty())
+            .map(|(_, r)| r.to_string());
+
+        let want_ref = rev
+            .map(|s| s.to_string())
+            .or_else(|| tag.map(|s| s.to_string()))
+            .or_else(|| branch.map(|s| s.to_string()))
+            .or(locked_rev);
+
+        let url_hash = &crate::archive::hash_bytes(url.as_bytes())[..12];
+        let cache_base = crate::registry::maraca_home().join("cache/git");
+        fs::create_dir_all(&cache_base)?;
+        let repo_dir = cache_base.join(format!("{}-{}", name, url_hash));
+
+        if !repo_dir.join(".git").exists() {
+            let status = std::process::Command::new("git")
+                .args(["clone", "--quiet", url])
+                .arg(&repo_dir)
+                .status()
+                .with_context(|| format!("cloning git dependency `{}` from {}", name, url))?;
+            if !status.success() {
+                bail!("git clone failed for `{}` ({})", name, url);
+            }
+        } else {
+            let _ = std::process::Command::new("git")
+                .args(["fetch", "--quiet", "--tags", "origin"])
+                .current_dir(&repo_dir)
+                .status();
+        }
+
+        if let Some(ref target_ref) = want_ref {
+            let status = std::process::Command::new("git")
+                .args(["checkout", "--quiet", "--force", target_ref])
+                .current_dir(&repo_dir)
+                .status()
+                .with_context(|| format!("checking out `{}` in {}", target_ref, repo_dir.display()))?;
+            if !status.success() {
+                bail!("git checkout `{}` failed for `{}` ({})", target_ref, name, url);
+            }
+        }
+
+        let rev_out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(&repo_dir)
+            .output()
+            .context("running git rev-parse HEAD")?;
+        if !rev_out.status.success() {
+            bail!("git rev-parse HEAD failed for `{}`", name);
+        }
+        let resolved_sha = String::from_utf8_lossy(&rev_out.stdout).trim().to_string();
+
+        let pkg_dir = match subdir {
+            Some(sub) if !sub.trim().is_empty() => repo_dir.join(sub),
+            _ => repo_dir.clone(),
+        };
+        let m = Manifest::load(&pkg_dir).with_context(|| {
+            format!(
+                "git dependency `{}` at {} has no valid maraca.toml (or Seed.toml)",
+                name,
+                pkg_dir.display()
+            )
+        })?;
+        let checksum = hash_tree(&pkg_dir)?;
+        let audit = crate::verify::audit_project(&pkg_dir).unwrap_or_default();
+        let entry = LockEntry {
+            name: m.seed.name.clone(),
+            version: m.seed.version.clone(),
+            source: DepSource::git(url, &resolved_sha),
+            checksum,
+            proved: audit.proved() && m.seed.proved.unwrap_or(true),
+            axioms: audit.axioms,
+            dependencies: m.dependencies.keys().cloned().collect(),
+        };
+        let path_name = entry.name.clone();
+        res.paths.insert(path_name.clone(), pkg_dir.clone());
+        res.entries.insert(path_name.clone(), entry.clone());
+        self.lock.upsert(entry);
+        Ok(Outcome {
+            manifest_path: Some(pkg_dir),
         })
     }
 }

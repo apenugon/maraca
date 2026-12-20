@@ -21,8 +21,10 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Serialize;
 
+use crate::diff;
 use crate::lockfile::Resolution;
 use crate::manifest::{AuditPolicy, Manifest, SeedKind, TrustLevel};
+use crate::registry::Registry;
 use crate::verify;
 
 /// A single function call site inside the root crate targeting a dependency function.
@@ -54,6 +56,8 @@ pub struct DepAuditFacts {
     pub tier: String,
     pub compiler_sha256: Option<String>,
     pub called_fns: Vec<CallSite>,
+    pub vacuous_contracts: Vec<diff::VacuousFinding>,
+    pub online_notes: Vec<String>,
     pub violations: Vec<String>,
 }
 
@@ -223,6 +227,16 @@ pub fn evaluate_dep_policy(
         }
     }
 
+    // 6b. Vacuous / trivial contracts (`ensures { true }`, `ensures { ⊤ }`, `requires { false }`)
+    if (policy.level == TrustLevel::Strict || policy.deny_vacuous) && !facts.vacuous_contracts.is_empty() {
+        for vf in &facts.vacuous_contracts {
+            facts.violations.push(format!(
+                "vacuous contract on `{}::{}` ({}:{}): `{} {{ {} }}`",
+                facts.name, vf.fn_name, vf.file, vf.line, vf.clause_kind, vf.body
+            ));
+        }
+    }
+
     // 7. Functional verification tiers (skip pure AnTT roots — roots are already 100% theorem libraries)
     if facts.kind != "root" && !list_contains(&policy.allow_partial_deps, &facts.name) {
         match policy.level {
@@ -331,6 +345,9 @@ pub fn inspect_dep_dir(
         "proved_safe".to_string()
     };
 
+    let snap = diff::snapshot_package_dir(dir).ok();
+    let vacuous_contracts = snap.map(|s| s.vacuous).unwrap_or_default();
+
     Ok(DepAuditFacts {
         name: name.to_string(),
         version: version.to_string(),
@@ -348,8 +365,95 @@ pub fn inspect_dep_dir(
         tier,
         compiler_sha256,
         called_fns: Vec::new(),
+        vacuous_contracts,
+        online_notes: Vec::new(),
         violations: Vec::new(),
     })
+}
+
+/// Enrich an audit report with online registry provenance checks (`maraca audit --online`):
+/// verifies locked versions are not yanked, tarball checksums match, compiler SHA-256
+/// matches ("Verified Together"), and notes newer verified releases.
+pub fn apply_online_checks(
+    report: &mut AuditReport,
+    resolved: &Resolution,
+    default_registry: &str,
+    token: Option<&str>,
+) {
+    for dep in &mut report.dependencies {
+        let Some(entry) = resolved.entries.get(&dep.name) else {
+            continue;
+        };
+        let Some(reg_url) = entry.source.registry_url() else {
+            continue;
+        };
+        let url = if reg_url.is_empty() { default_registry } else { reg_url };
+        let reg = Registry::new(url, token.map(|s| s.to_string()));
+        match reg.seed_detail(&dep.name) {
+            Err(e) => {
+                let msg = format!("online lookup failed ({}): {}", url, e);
+                dep.online_notes.push(msg);
+            }
+            Ok(detail) => {
+                match detail.versions.iter().find(|v| v.version == dep.version) {
+                    None => {
+                        let msg = format!(
+                            "locked version v{} was YANKED or removed from {}",
+                            dep.version, url
+                        );
+                        dep.violations.push(msg.clone());
+                        report.violations.push(format!("{}: {}", dep.name, msg));
+                        report.passed = false;
+                    }
+                    Some(vinfo) => {
+                        if !entry.checksum.is_empty()
+                            && !vinfo.sha256.is_empty()
+                            && entry.checksum != vinfo.sha256
+                        {
+                            let msg = format!(
+                                "tarball SHA-256 mismatch vs registry (lock={}, registry={})",
+                                &entry.checksum[..entry.checksum.len().min(12)],
+                                &vinfo.sha256[..vinfo.sha256.len().min(12)]
+                            );
+                            dep.violations.push(msg.clone());
+                            report.violations.push(format!("{}: {}", dep.name, msg));
+                            report.passed = false;
+                        }
+                        if let Some(ver) = &vinfo.verification {
+                            dep.compiler_sha256 = Some(ver.compiler_sha256.clone());
+                            if report.require_same_compiler {
+                                if let Some(active) = &report.active_compiler_sha256 {
+                                    if !active.is_empty()
+                                        && !ver.compiler_sha256.is_empty()
+                                        && active != &ver.compiler_sha256
+                                    {
+                                        let msg = format!(
+                                            "Verified Together drift: registry compiler {} != local {}",
+                                            &ver.compiler_sha256[..ver.compiler_sha256.len().min(12)],
+                                            &active[..active.len().min(12)]
+                                        );
+                                        dep.violations.push(msg.clone());
+                                        report.violations.push(format!("{}: {}", dep.name, msg));
+                                        report.passed = false;
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(latest) = detail.versions.first() {
+                            if latest.version != dep.version {
+                                dep.online_notes.push(format!(
+                                    "newer version v{} available (run `maraca diff {} {} {}`)",
+                                    latest.version, dep.name, dep.version, latest.version
+                                ));
+                            } else {
+                                dep.online_notes.push("online provenance ok (latest, not yanked, sha256 matched)".to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Print a human-readable Zero-Trust Audit Report.
@@ -409,6 +513,15 @@ pub fn print_report(report: &AuditReport) {
                         );
                     }
                 }
+            }
+            for vf in &dep.vacuous_contracts {
+                println!(
+                    "           ! warning: vacuous contract on {}::{} ({}:{}): `{} {{ {} }}`",
+                    dep.name, vf.fn_name, vf.file, vf.line, vf.clause_kind, vf.body
+                );
+            }
+            for note in &dep.online_notes {
+                println!("           @ online: {}", note);
             }
             for v in &dep.violations {
                 println!("           ✘ {}", v);

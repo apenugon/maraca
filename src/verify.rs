@@ -213,6 +213,111 @@ pub fn run_capture(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, St
     run_capture_env(dir, program, args, &[])
 }
 
+/// Discover `antt-core` (independent elaborator-free second kernel) in the active toolchain or PATH.
+pub fn find_antt_core(rattle_dir: Option<&Path>) -> Option<PathBuf> {
+    if let Some(d) = rattle_dir {
+        for cand in [
+            d.join("build/cargo/release/antt-core"),
+            d.join("rattle/build/cargo/release/antt-core"),
+            d.join("antt/target/release/antt-core"),
+        ] {
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+        if let Some(parent) = d.parent() {
+            let sibling = parent.join("antt/target/release/antt-core");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+    }
+    if let Ok(path_var) = std::env::var("PATH") {
+        for p in std::env::split_paths(&path_var) {
+            let cand = p.join("antt-core");
+            if cand.is_file() {
+                return Some(cand);
+            }
+        }
+    }
+    None
+}
+
+/// Recheck generated `.oantt` theorem files using the independent `antt-core` second kernel.
+pub fn recheck_with_antt_core(
+    project_root: &Path,
+    rattle_dir: Option<&Path>,
+) -> Result<(usize, String)> {
+    let Some(core_bin) = find_antt_core(rattle_dir) else {
+        anyhow::bail!(
+            "`antt-core` binary not found in active toolchain or PATH. \
+             Build it from upstream `anthropics/rattle` (`cd antt && cargo build --release -p antt-core`) \
+             and place it on PATH or in `<rattle_dir>/build/cargo/release/antt-core`."
+        );
+    };
+
+    let mut oantt_files = Vec::new();
+    for search_dir in [
+        project_root.join("target/maraca"),
+        project_root.join("bazel-bin"),
+    ] {
+        collect_oantt(&search_dir, &mut oantt_files);
+    }
+    oantt_files.sort();
+    oantt_files.dedup();
+    if oantt_files.is_empty() {
+        anyhow::bail!(
+            "no compiled .oantt theorem files found under target/maraca/ or bazel-bin/ to recheck"
+        );
+    }
+
+    let mut checked = 0usize;
+    let mut summary = String::new();
+    for f in &oantt_files {
+        let out = Command::new(&core_bin)
+            .arg(f)
+            .output()
+            .with_context(|| format!("running {} {}", core_bin.display(), f.display()))?;
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        if !out.status.success() {
+            anyhow::bail!(
+                "antt-core second-kernel recheck FAILED on {}:\n{}",
+                f.display(),
+                text
+            );
+        }
+        checked += 1;
+        if !text.trim().is_empty() {
+            summary.push_str(text.trim());
+            summary.push('\n');
+        }
+    }
+    Ok((checked, summary))
+}
+
+fn collect_oantt(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_oantt(&p, out);
+        } else if p.extension().and_then(|s| s.to_str()) == Some("oantt")
+            && p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|n| n.contains("theorems") || n.contains("verdict"))
+                .unwrap_or(false)
+        {
+            out.push(p);
+        }
+    }
+}
+
 /// Run a command in `dir` with extra environment overrides, capturing stdout+stderr merged.
 #[allow(dead_code)]
 pub fn run_capture_env(

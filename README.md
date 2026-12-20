@@ -165,19 +165,22 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 |---|---|---|
 | `maraca new <name> [--lib \| --bin \| --root]` | — | Scaffold a new verified Rattle Seed, Program, or standalone AnTT Root |
 | `maraca init` | — | Initialize a `maraca.toml` manifest in the current directory |
-| `maraca add <name>[@version]` | — | Add a verified Seed or Root dependency from the registry |
+| `maraca add <name>[@version] [--git <URL>]` | — | Add a verified registry, path, or SHA-pinned Git dependency |
 | `maraca remove <name>` | — | Remove a dependency from `maraca.toml` and update `maraca.lock` |
-| `maraca build` | — | Compile the current project natively (no Bazel required) |
-| `maraca test` | — | Compile and execute the project's test suite |
-| `maraca run [-- <args>]` | — | Build and run the binary seed (prints program output only unless `-v`) |
-| `maraca verify [--brief \| --json]` | `shake` | Check proofs, audit axioms/holes, run tests, print Verification Certificate |
-| `maraca audit [--level <LEVEL>] [--json]` | — | Run zero-trust dependency audit against `[policy]` / `[audit]` in `maraca.toml` |
+| `maraca build [--workspace]` | — | Compile the current project (or workspace in topological order) natively |
+| `maraca test [--workspace]` | — | Compile and execute the test suite (or entire workspace) |
+| `maraca run [-- <args>]` | — | Build and run the binary program (prints program output only unless `-v`) |
+| `maraca verify [--workspace] [--recheck-core]` | `shake` | Check proofs, audit axioms/holes, optional `antt-core` recheck, run tests, print Certificate |
+| `maraca audit [--online] [--workspace] [--level <LVL>]` | — | Zero-trust dependency audit + vacuous-contract guard + online yank/SHA provenance check |
+| `maraca diff <pkg> <v1> <v2> [--fail-on-weakening]` | — | Semantic contract diff across versions (detects weakened `ensures` / tightened `requires`) |
+| `maraca fmt [--check]` | — | Format `.antt` spec and proof files with the active toolchain |
+| `maraca doc [--html] [--out <DIR>]` | — | Generate contract-first Markdown or self-contained HTML API docs |
 | `maraca install <program>` | — | Download, prove/compile from source, and install a binary program to `~/.local/bin` |
 | `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
 | `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
 | `maraca info <name>` | — | Display version history, proof metadata, and dependencies |
 | `maraca inspect <name>` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` |
-| `maraca publish` | — | Verify and upload a signed package archive to the registry |
+| `maraca publish [--workspace]` | — | Verify and upload a package (or entire workspace in topological order) to the registry |
 | `maraca yank <name>[@version]` | — | Remove a package or version you own from the registry |
 | `maraca toolchain <install\|list\|active\|package>` | — | Manage local or prebuilt Rattle + AnTT toolchains |
 | `maraca login` / `maraca whoami` | — | Authenticate with `maraca.dev` via scoped API token (`~/.maraca/config.toml`) |
