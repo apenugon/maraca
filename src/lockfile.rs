@@ -81,6 +81,7 @@ impl LockStore {
     }
 
     /// Record a freshly-fetched registry seed in the lock.
+    #[allow(dead_code)]
     pub fn record_registry_seed(
         &mut self,
         reg: &Registry,
@@ -699,7 +700,7 @@ fn relativize_from(target: &Path, from: &Path) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     /// Serializes tests that mutate process-global env vars.
     fn env_lock() -> &'static Mutex<()> {

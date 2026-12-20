@@ -2678,7 +2678,7 @@ fn cmd_verify(
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
-    let mut m = Manifest::load(&root)?;
+    let m = Manifest::load(&root)?;
 
     let use_native = !skip_bazel
         && !recheck_std
@@ -3352,7 +3352,7 @@ fn cmd_publish(
     token_flag: &Option<String>,
     dir: Option<&Path>,
     skip_verify: bool,
-    rattle_dir_flag: Option<&Path>,
+    _rattle_dir_flag: Option<&Path>,
     json: bool,
 ) -> Result<()> {
     let root = match dir {
@@ -3558,6 +3558,7 @@ fn default_verification(m: &Manifest) -> Result<registry::Verification> {
 }
 
 /// Recompute certificate fields from the project (for publish).
+#[allow(dead_code)]
 fn certificate_from_project(
     root: &Path,
     m: &Manifest,

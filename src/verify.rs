@@ -232,6 +232,7 @@ pub fn count_passed_tests(output: &str) -> u32 {
 }
 
 /// Run a command in `dir`, capturing stdout+stderr merged.
+#[allow(dead_code)]
 pub fn run_capture(dir: &Path, program: &str, args: &[&str]) -> Result<(bool, String)> {
     run_capture_env(dir, program, args, &[])
 }

@@ -248,6 +248,7 @@ pub fn create_tar_zst_with_extras(
 
 /// Create a `.tar.zst` archive of `entries` (paths relative to `root`) using
 /// `tar --zstd -cf`.
+#[allow(dead_code)]
 pub fn create_tar_zst(root: &Path, entries: &[&Path]) -> Result<Vec<u8>> {
     create_tar_zst_with_extras(root, entries, &[])
 }

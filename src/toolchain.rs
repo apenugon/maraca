@@ -425,7 +425,7 @@ pub fn resolve_release(listing: &[ToolchainRelease], version: &str, target: &str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Mutex, OnceLock};
+    use std::sync::Mutex;
 
     /// Serializes tests that mutate process-global env vars.
     fn env_lock() -> &'static Mutex<()> {
