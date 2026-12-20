@@ -505,6 +505,7 @@ fn parse_pub_fn_name(line: &str) -> Option<String> {
 
 fn header_has_functional_contract(lines: &[&str], start_idx: usize) -> bool {
     let mut paren_depth: i32 = 0;
+    let mut bracket_depth: i32 = 0;
     let mut seen_lparen = false;
     let mut has_contract = false;
     let mut in_contract_braces = 0i32;
@@ -535,7 +536,17 @@ fn header_has_functional_contract(lines: &[&str], start_idx: usize) -> bool {
                 idx += 1;
                 continue;
             }
-            if seen_lparen && paren_depth == 0 {
+            if b == b'[' {
+                bracket_depth += 1;
+                idx += 1;
+                continue;
+            }
+            if b == b']' {
+                bracket_depth -= 1;
+                idx += 1;
+                continue;
+            }
+            if seen_lparen && paren_depth == 0 && bracket_depth == 0 {
                 // Check for `ensures` or `requires` keyword before the body `{`
                 if starts_with_word(&s[idx..], "ensures") || starts_with_word(&s[idx..], "requires") {
                     has_contract = true;
