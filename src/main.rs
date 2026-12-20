@@ -346,6 +346,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Display the resolved dependency tree with verification tiers and proof-pin badges
+    Tree {
+        /// Maximum traversal depth (default: unlimited)
+        #[arg(long)]
+        depth: Option<usize>,
+        /// Emit machine-readable JSON dependency tree
+        #[arg(long)]
+        json: bool,
+    },
     /// Upgrade dependencies with automatic contract-weakening checks (Proof-Checked SemVer)
     Update {
         /// Registry URL
@@ -552,6 +561,15 @@ fn print_structured_error(err: &anyhow::Error) {
             "E2002",
             "Review changes with `maraca diff <pkg> <old> <new>` before accepting the upgrade.",
         )
+    } else if msg.lines().any(|l| {
+        l.contains("module `Rattle.")
+            && !l.contains("module `Rattle.core.")
+            && (l.contains("has no `") || l.contains("not found") || l.contains("no module"))
+    }) {
+        (
+            "E3002",
+            "Specs/proofs reference a `Rattle.<name>` namespace that does not match `name` in maraca.toml or a declared dependency. Align `[seed].name` with `Rattle.<name>` or add the missing dependency in [dependencies].",
+        )
     } else if lower.contains("verification failed") || lower.contains("theorem") || lower.contains("proof") {
         (
             "E3001",
@@ -706,6 +724,7 @@ fn run_cli() -> Result<()> {
         Command::Fmt { check } => cmd_fmt(check),
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
+        Command::Tree { depth, json } => cmd_tree(depth, json),
         Command::Update { registry, dry_run, allow_weakening, json } => {
             cmd_update(&registry, dry_run, allow_weakening, json)
         }
@@ -1772,6 +1791,8 @@ fn cmd_audit(
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "spec_compliance": format!("{}/{}", spec_rep.full_spec_count, spec_rep.pub_fn_count),
                 "policy_audit": report,
                 "spec_strength": spec_rep,
                 "mutation": mutation_rep,
@@ -1896,6 +1917,232 @@ fn cmd_plan(json: bool) -> Result<()> {
                 .map(|m| format!("{} v{}", m.name, m.version))
                 .collect();
             println!("  wave {}: {}", wave.wave, names.join(", "));
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+struct TreeNode {
+    name: String,
+    version: String,
+    kind: String,
+    tier: String,
+    spec_compliance: String,
+    proved: bool,
+    axioms: usize,
+    proof_holes: usize,
+    compiler_sha256: Option<String>,
+    dedup: bool,
+    dependencies: Vec<TreeNode>,
+}
+
+fn build_tree_node(
+    name: &str,
+    resolution: &lockfile::Resolution,
+    facts_by_name: &std::collections::BTreeMap<String, (String, String, bool, usize, usize, Option<String>, String)>,
+    depth: usize,
+    max_depth: Option<usize>,
+    visited: &mut std::collections::BTreeSet<String>,
+) -> TreeNode {
+    let entry = resolution.entries.get(name);
+    let version = entry
+        .map(|e| e.version.clone())
+        .unwrap_or_else(|| "0.0.0".to_string());
+    let (tier, spec_compliance, proved, axioms, proof_holes, compiler_sha256, kind) = facts_by_name
+        .get(name)
+        .cloned()
+        .unwrap_or_else(|| {
+            (
+                entry
+                    .map(|e| if e.proved { "proved".to_string() } else { "unproved".to_string() })
+                    .unwrap_or_else(|| "unknown".to_string()),
+                "0/0".to_string(),
+                entry.map(|e| e.proved).unwrap_or(false),
+                entry.map(|e| e.axioms as usize).unwrap_or(0),
+                entry.map(|e| e.proof_holes as usize).unwrap_or(0),
+                entry.and_then(|e| e.compiler_sha256.clone()),
+                "library".to_string(),
+            )
+        });
+    let already = !visited.insert(name.to_string());
+    let mut children = Vec::new();
+    let can_descend = !already && max_depth.map(|d| depth < d).unwrap_or(true);
+    if can_descend {
+        if let Some(e) = entry {
+            let mut dep_names = e.dependencies.clone();
+            dep_names.sort();
+            dep_names.dedup();
+            for dep in dep_names {
+                children.push(build_tree_node(
+                    &dep,
+                    resolution,
+                    facts_by_name,
+                    depth + 1,
+                    max_depth,
+                    visited,
+                ));
+            }
+        }
+    }
+    TreeNode {
+        name: name.to_string(),
+        version,
+        kind,
+        tier,
+        spec_compliance,
+        proved,
+        axioms,
+        proof_holes,
+        compiler_sha256,
+        dedup: already,
+        dependencies: children,
+    }
+}
+
+fn format_tree_badge(node: &TreeNode) -> String {
+    let badge = if !node.proved {
+        "✘ unproved"
+    } else if node.tier == "full_spec" {
+        "★ full_spec"
+    } else if node.tier == "strict" || node.tier == "full_functional" {
+        "✔ functional"
+    } else {
+        "✔ proved"
+    };
+    let sha_part = node
+        .compiler_sha256
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .map(|s| format!(", sha:{}", &s[..s.len().min(8)]))
+        .unwrap_or_default();
+    let dedup_part = if node.dedup { " (*)" } else { "" };
+    format!(
+        "{} v{} [{} {}, {} axioms, {} holes{}]{}",
+        node.name,
+        node.version,
+        badge,
+        node.spec_compliance,
+        node.axioms,
+        node.proof_holes,
+        sha_part,
+        dedup_part
+    )
+}
+
+fn print_tree_children(nodes: &[TreeNode], prefix: &str) {
+    let n = nodes.len();
+    for (idx, node) in nodes.iter().enumerate() {
+        let is_last = idx + 1 == n;
+        let branch = if is_last { "└── " } else { "├── " };
+        println!("{}{}{}", prefix, branch, format_tree_badge(node));
+        let next_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
+        print_tree_children(&node.dependencies, &next_prefix);
+    }
+}
+
+fn cmd_tree(max_depth: Option<usize>, json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let m = Manifest::load(&root)?;
+    let opts = lockfile::global_resolve_options();
+    let mut lock = lockfile::LockStore::load(&root)?;
+    let resolution = lock.resolve_all_with_options(&root, &m, opts)?;
+    if !opts.is_locked() {
+        lock.save(&root)?;
+    }
+
+    let mut facts_by_name = std::collections::BTreeMap::new();
+    for (dep_name, dep_dir) in resolution.dep_paths() {
+        let entry = resolution.entries.get(&dep_name);
+        let version = entry
+            .map(|e| e.version.clone())
+            .unwrap_or_else(|| "0.0.0".to_string());
+        let facts = audit::inspect_dep_dir(&dep_name, &version, &dep_dir, None).ok();
+        let spec_rep = spec_strength::analyze_crate_spec_strength(&dep_dir);
+        let spec_str = format!("{}/{}", spec_rep.full_spec_count, spec_rep.pub_fn_count);
+        let proved = entry.map(|e| e.proved).unwrap_or(true)
+            && facts.as_ref().map(|f| f.proved).unwrap_or(true);
+        let tier = if !proved {
+            "unproved".to_string()
+        } else if spec_rep.pub_fn_count > 0 && spec_rep.is_fully_spec_verified() {
+            "full_spec".to_string()
+        } else {
+            facts
+                .as_ref()
+                .map(|f| f.tier.clone())
+                .unwrap_or_else(|| "proved".to_string())
+        };
+        let axioms = facts
+            .as_ref()
+            .map(|f| f.axioms.len())
+            .unwrap_or_else(|| entry.map(|e| e.axioms as usize).unwrap_or(0));
+        let holes = facts
+            .as_ref()
+            .map(|f| f.proof_holes)
+            .unwrap_or_else(|| entry.map(|e| e.proof_holes as usize).unwrap_or(0));
+        let csha = entry
+            .and_then(|e| e.compiler_sha256.clone())
+            .or_else(|| facts.as_ref().and_then(|f| f.compiler_sha256.clone()));
+        let kind = facts
+            .as_ref()
+            .map(|f| f.kind.clone())
+            .unwrap_or_else(|| "library".to_string());
+        facts_by_name.insert(dep_name, (tier, spec_str, proved, axioms, holes, csha, kind));
+    }
+
+    let root_spec = spec_strength::analyze_crate_spec_strength(&root);
+    let root_tier = if root_spec.pub_fn_count > 0 && root_spec.is_fully_spec_verified() {
+        "full_spec".to_string()
+    } else {
+        "proved".to_string()
+    };
+    let mut visited = std::collections::BTreeSet::new();
+    visited.insert(m.seed.name.clone());
+    let mut direct_deps: Vec<String> = m.dependencies.keys().cloned().collect();
+    direct_deps.sort();
+    let children = if max_depth == Some(0) {
+        Vec::new()
+    } else {
+        direct_deps
+            .iter()
+            .map(|dep| build_tree_node(dep, &resolution, &facts_by_name, 1, max_depth, &mut visited))
+            .collect()
+    };
+
+    let root_node = TreeNode {
+        name: m.seed.name.clone(),
+        version: m.seed.version.clone(),
+        kind: m.seed.kind.as_str().to_string(),
+        tier: root_tier,
+        spec_compliance: format!("{}/{}", root_spec.full_spec_count, root_spec.pub_fn_count),
+        proved: true,
+        axioms: 0,
+        proof_holes: 0,
+        compiler_sha256: active_compiler_sha256_opt(),
+        dedup: false,
+        dependencies: children,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema_version": 1,
+                "policy": m.policy.level.as_str(),
+                "tree": root_node,
+            }))?
+        );
+    } else {
+        println!(
+            "{} (policy: {})",
+            format_tree_badge(&root_node),
+            m.policy.level.as_str()
+        );
+        if root_node.dependencies.is_empty() {
+            println!("└── (no dependencies)");
+        } else {
+            print_tree_children(&root_node.dependencies, "");
         }
     }
     Ok(())

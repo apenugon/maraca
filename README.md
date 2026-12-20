@@ -233,17 +233,22 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | `maraca build [--workspace]` | — | Compile the current project (or workspace in topological order) natively |
 | `maraca test [--workspace]` | — | Compile and execute the test suite (or entire workspace) |
 | `maraca run [-- <args>]` | — | Build and run the binary program (prints program output only unless `-v`) |
-| `maraca verify [--workspace] [--recheck-core]` | `shake` | Check proofs, audit axioms/holes, optional `antt-core` recheck, run tests, print Certificate |
-| `maraca audit [--online] [--workspace] [--level <LVL>]` | — | Zero-trust dependency audit + vacuous-contract guard + online yank/SHA provenance check |
+| `maraca verify [--workspace] [--recheck-core] [--mutate]` | `shake` | Check proofs, audit axioms/holes, optional `antt-core` recheck & proof mutation testing, run tests, print Certificate |
+| `maraca audit [--online] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength & mutation guard (`schema_version: 1` JSON) + online yank/SHA provenance check |
+| `maraca tree [--depth <N>] [--json]` | — | Display the resolved transitive dependency tree with verification tier badges (`★ full_spec`, `✔ proved`), axiom/hole counts, and compiler SHA pins |
+| `maraca plan [--json]` | — | Compute deterministic parallel `[workspace]` build waves for CI and AI agent swarms |
+| `maraca update [--dry-run]` | — | Proof-Checked SemVer dependency upgrade with automatic contract-weakening rejection |
 | `maraca diff <pkg> <v1> <v2> [--fail-on-weakening]` | — | Semantic contract diff across versions (detects weakened `ensures` / tightened `requires`) |
 | `maraca fmt [--check]` | — | Format `.antt` spec and proof files with the active toolchain |
 | `maraca doc [--html] [--out <DIR>]` | — | Generate contract-first Markdown or self-contained HTML API docs |
+| `maraca doctor [--json]` | — | Diagnose active toolchain, `antt-core`, verified planner, lockfile, and registry connectivity |
+| `maraca mcp` | — | Run built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI coding agents |
 | `maraca install <program>` | — | Download, prove/compile from source, and install a binary program to `~/.local/bin` |
 | `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
 | `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
 | `maraca info <name>` | — | Display version history, proof metadata, and dependencies |
 | `maraca inspect <name>` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` |
-| `maraca publish [--workspace]` | — | Verify and upload a package (or entire workspace in topological order) to the registry |
+| `maraca publish [--workspace]` | — | Verify and upload a bit-for-bit reproducible `.tar.gz` package (sorted paths, zeroed mtime/uid/gid) to the registry |
 | `maraca yank <name>[@version]` | — | Remove a package or version you own from the registry |
 | `maraca toolchain <install\|list\|active\|package>` | — | Manage local or prebuilt Rattle + AnTT toolchains |
 | `maraca login` / `maraca whoami` | — | Authenticate with `maraca.dev` via scoped API token (`~/.maraca/config.toml`) |

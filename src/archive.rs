@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
-use flate2::Compression;
+use flate2::{Compression, GzBuilder};
 use sha2::{Digest, Sha256};
 
 /// SHA-256 (lowercase hex) of raw bytes.
@@ -51,20 +51,26 @@ fn excluded(rel: &Path) -> bool {
 
 /// `files`: repository-relative paths to include (files or directories).
 /// Directories are walked recursively with [`excluded`] applied. The archive
-/// stores entries relative to `root` (i.e. top-level names like `Seed.toml`).
+/// stores entries relative to `root` (i.e. top-level names like `maraca.toml`)
+/// in canonical sorted order with zeroed `mtime`/`uid`/`gid`/owner metadata
+/// and a zeroed gzip header timestamp so identical source trees produce
+/// bit-for-bit identical `.tar.gz` archives across machines and runs.
 pub fn create_seed_tarball(root: &Path, files: &[&Path]) -> Result<Vec<u8>> {
-    let encoder = GzEncoder::new(Vec::new(), Compression::default());
+    let encoder = GzBuilder::new()
+        .mtime(0)
+        .write(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(encoder);
     let mut included: Vec<_> = files.to_vec();
     // De-duplicate & sort for deterministic archives.
     included.sort();
     included.dedup();
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
     for rel in included {
         let abs = root.join(rel);
         if !abs.exists() {
             continue; // optional file
         }
-        add_path(&mut tar, root, &abs, rel)?;
+        add_path(&mut tar, root, &abs, rel, &mut seen)?;
     }
     let encoder = tar
         .into_inner()
@@ -73,40 +79,93 @@ pub fn create_seed_tarball(root: &Path, files: &[&Path]) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
+fn canonical_mode(meta: &fs::Metadata, is_dir: bool) -> u32 {
+    if is_dir {
+        return 0o755;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if meta.permissions().mode() & 0o111 != 0 {
+            return 0o755;
+        }
+    }
+    0o644
+}
+
+fn append_deterministic_dir(
+    tar: &mut tar::Builder<impl Write>,
+    rel: &Path,
+) -> Result<()> {
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Directory);
+    header.set_size(0);
+    header.set_mode(0o755);
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    let _ = header.set_username("");
+    let _ = header.set_groupname("");
+    header.set_cksum();
+    tar.append_data(&mut header, rel, std::io::empty())
+        .with_context(|| format!("adding dir {}", rel.display()))
+}
+
+fn append_deterministic_file(
+    tar: &mut tar::Builder<impl Write>,
+    abs: &Path,
+    rel: &Path,
+    meta: &fs::Metadata,
+) -> Result<()> {
+    let data = fs::read(abs).with_context(|| format!("reading {}", abs.display()))?;
+    let mut header = tar::Header::new_gnu();
+    header.set_entry_type(tar::EntryType::Regular);
+    header.set_size(data.len() as u64);
+    header.set_mode(canonical_mode(meta, false));
+    header.set_mtime(0);
+    header.set_uid(0);
+    header.set_gid(0);
+    let _ = header.set_username("");
+    let _ = header.set_groupname("");
+    header.set_cksum();
+    tar.append_data(&mut header, rel, data.as_slice())
+        .with_context(|| format!("adding file {}", rel.display()))
+}
+
 fn add_path(
     tar: &mut tar::Builder<impl Write>,
     root: &Path,
     abs: &Path,
     rel: &Path,
+    seen: &mut std::collections::BTreeSet<PathBuf>,
 ) -> Result<()> {
     let meta = fs::symlink_metadata(abs)
         .with_context(|| format!("stat {}", abs.display()))?;
     if meta.is_dir() {
-        for entry in walkdir::WalkDir::new(abs) {
+        for entry in walkdir::WalkDir::new(abs).sort_by_file_name() {
             let entry = entry.context("walking directory")?;
             let epath = entry.path();
             let erep = epath
                 .strip_prefix(root)
                 .with_context(|| format!("strip prefix for {}", epath.display()))?;
-            if erep.as_os_str().is_empty() {
+            if erep.as_os_str().is_empty() || excluded(erep) {
                 continue;
             }
-            if excluded(erep) {
+            if !seen.insert(erep.to_path_buf()) {
                 continue;
             }
             let emeta = fs::symlink_metadata(epath)?;
             if emeta.is_dir() {
-                tar.append_dir(erep, epath)
-                    .with_context(|| format!("adding dir {}", erep.display()))?;
+                append_deterministic_dir(tar, erep)?;
             } else if emeta.is_file() {
-                tar.append_path_with_name(epath, erep)
-                    .with_context(|| format!("adding file {}", erep.display()))?;
+                append_deterministic_file(tar, epath, erep, &emeta)?;
             }
         }
         Ok(())
     } else if meta.is_file() {
-        tar.append_path_with_name(abs, rel)
-            .with_context(|| format!("adding file {}", rel.display()))?;
+        if seen.insert(rel.to_path_buf()) {
+            append_deterministic_file(tar, abs, rel, &meta)?;
+        }
         Ok(())
     } else {
         Ok(()) // skip symlinks & special files
@@ -275,7 +334,33 @@ mod tests {
         let t1 = create_seed_tarball(&d, &[Path::new("a.txt"), Path::new("b.txt")]).unwrap();
         let t2 = create_seed_tarball(&d, &[Path::new("b.txt"), Path::new("a.txt")]).unwrap();
         assert_eq!(hash_bytes(&t1), hash_bytes(&t2));
+
+        // Verify zeroed metadata & sorted directory walking across distinct trees.
+        let d2 = tmpdir("det2");
+        fs::create_dir_all(d.join("src")).unwrap();
+        fs::write(d.join("src/z.rt"), b"z").unwrap();
+        fs::write(d.join("src/a.rt"), b"a").unwrap();
+        fs::create_dir_all(d2.join("src")).unwrap();
+        fs::write(d2.join("src/a.rt"), b"a").unwrap();
+        fs::write(d2.join("src/z.rt"), b"z").unwrap();
+        let ta = create_seed_tarball(&d, &[Path::new("src")]).unwrap();
+        let tb = create_seed_tarball(&d2, &[Path::new("src")]).unwrap();
+        assert_eq!(hash_bytes(&ta), hash_bytes(&tb));
+
+        let dec = GzDecoder::new(ta.as_slice());
+        let mut ar = tar::Archive::new(dec);
+        let mut paths = Vec::new();
+        for entry in ar.entries().unwrap() {
+            let e = entry.unwrap();
+            assert_eq!(e.header().mtime().unwrap(), 0);
+            assert_eq!(e.header().uid().unwrap(), 0);
+            assert_eq!(e.header().gid().unwrap(), 0);
+            paths.push(e.path().unwrap().to_string_lossy().to_string());
+        }
+        assert_eq!(paths, vec!["src", "src/a.rt", "src/z.rt"]);
+
         let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&d2);
     }
 
     #[test]

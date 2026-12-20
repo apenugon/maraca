@@ -1,0 +1,100 @@
+name: 'Setup & Verify with Maraca'
+description: 'Zero-Bazel Rattle build, AnTT formal verification, proof-level mutation testing, and zero-trust dependency auditing via maraca.'
+branding:
+  icon: 'shield'
+  color: 'green'
+
+inputs:
+  rattle-version:
+    description: 'Rattle toolchain version to install (e.g. 0.1.0)'
+    required: false
+    default: '0.1.0'
+  working-directory:
+    description: 'Directory containing maraca.toml (or Seed.toml)'
+    required: false
+    default: '.'
+  command:
+    description: 'Maraca verification command to run: shake, audit, tree, or setup-only'
+    required: false
+    default: 'shake'
+  mutate:
+    description: 'Run AnTT proof-level mutation testing (--mutate)'
+    required: false
+    default: 'false'
+  recheck-core:
+    description: 'Independently re-check theorems with the elaborator-free antt-core kernel'
+    required: false
+    default: 'false'
+  policy-level:
+    description: 'Optional [policy] trust level override for maraca audit (strict, full_spec, full_functional, used_functional, proved, permissive)'
+    required: false
+    default: ''
+
+outputs:
+  maraca-version:
+    description: 'Installed maraca CLI version'
+    value: ${{ steps.install.outputs.maraca-version }}
+  audit-json:
+    description: 'JSON output from maraca audit --json (when command is audit or shake)'
+    value: ${{ steps.verify.outputs.audit-json }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install maraca CLI & Rattle toolchain
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        if ! command -v maraca >/dev/null 2>&1; then
+          curl -fsSL https://maraca.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.local/bin:$PATH"
+        fi
+        maraca toolchain install "${{ inputs.rattle-version }}"
+        echo "maraca-version=$(maraca --version)" >> "$GITHUB_OUTPUT"
+
+    - name: Run maraca verification
+      id: verify
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        CMD="${{ inputs.command }}"
+        if [ "$CMD" = "setup-only" ]; then
+          maraca doctor
+          exit 0
+        fi
+        if [ "$CMD" = "tree" ]; then
+          maraca tree
+          exit 0
+        fi
+
+        SHAKE_ARGS=(--brief)
+        if [ "${{ inputs.mutate }}" = "true" ]; then
+          SHAKE_ARGS+=(--mutate)
+        fi
+        if [ "${{ inputs.recheck-core }}" = "true" ]; then
+          SHAKE_ARGS+=(--recheck-core)
+        fi
+
+        if [ "$CMD" = "shake" ]; then
+          maraca shake "${SHAKE_ARGS[@]}"
+        fi
+
+        AUDIT_ARGS=(--json)
+        if [ -n "${{ inputs.policy-level }}" ]; then
+          AUDIT_ARGS+=(--level "${{ inputs.policy-level }}")
+        fi
+        if [ "$CMD" = "audit" ] && [ "${{ inputs.mutate }}" = "true" ]; then
+          AUDIT_ARGS+=(--mutate)
+        fi
+
+        AUDIT_OUT="$(maraca audit "${AUDIT_ARGS[@]}")"
+        {
+          echo "audit-json<<MARACA_EOF"
+          echo "$AUDIT_OUT"
+          echo "MARACA_EOF"
+        } >> "$GITHUB_OUTPUT"
+        echo "$AUDIT_OUT"
