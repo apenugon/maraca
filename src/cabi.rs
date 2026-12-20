@@ -1,0 +1,263 @@
+//! C ABI header generator (`maraca export-header`) for verified Rattle seeds.
+//!
+//! Scans `src/**/*.rt` for `#[unsafe(no_mangle)] pub extern "C" fn ...` exports
+//! and generates a clean, include-guarded C99/C++ `.h` header preserving each
+//! function's machine-checked `requires` / `ensures` contracts as doc comments.
+
+use std::fs;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use walkdir::WalkDir;
+
+use crate::manifest::Manifest;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CExportFn {
+    pub name: String,
+    pub params: Vec<(String, String)>,
+    pub return_type: String,
+    pub contracts: Vec<String>,
+}
+
+/// Map a Rattle FFI scalar/pointer type to its C99 equivalent.
+pub fn rattle_type_to_c(ty: &str) -> String {
+    let t = ty.trim();
+    if t.is_empty() || t == "()" {
+        return "void".to_string();
+    }
+    if let Some(inner) = t.strip_prefix("*const ") {
+        let c_inner = rattle_type_to_c(inner);
+        return format!("const {}*", c_inner);
+    }
+    if let Some(inner) = t.strip_prefix("*mut ") {
+        let c_inner = rattle_type_to_c(inner);
+        return format!("{}*", c_inner);
+    }
+    match t {
+        "u8" => "uint8_t".to_string(),
+        "u16" => "uint16_t".to_string(),
+        "u32" => "uint32_t".to_string(),
+        "u64" => "uint64_t".to_string(),
+        "usize" => "size_t".to_string(),
+        "i8" => "int8_t".to_string(),
+        "i16" => "int16_t".to_string(),
+        "i32" => "int32_t".to_string(),
+        "i64" => "int64_t".to_string(),
+        "isize" => "ptrdiff_t".to_string(),
+        "bool" => "bool".to_string(),
+        "f32" => "float".to_string(),
+        "f64" => "double".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Extract all `pub extern "C" fn` declarations from Rattle source text.
+pub fn extract_c_exports(src: &str) -> Vec<CExportFn> {
+    let mut out = Vec::new();
+    let lines: Vec<&str> = src.lines().collect();
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let trimmed = lines[i].trim();
+        let is_c_fn = trimmed.starts_with("pub extern \"C\" fn ")
+            || trimmed.starts_with("pub unsafe extern \"C\" fn ");
+        if !is_c_fn {
+            i += 1;
+            continue;
+        }
+
+        // Gather signature lines up to the opening `{` of the function body
+        // (collecting `requires { ... }` / `ensures { ... }` contracts too).
+        let mut sig_buf = String::new();
+        let mut contracts = Vec::new();
+        let mut j = i;
+        while j < lines.len() {
+            let l = lines[j].trim();
+            if l.starts_with("requires ") || l.starts_with("ensures ") {
+                contracts.push(l.to_string());
+                j += 1;
+                continue;
+            }
+            if l == "{" {
+                break;
+            }
+            if let Some(before_brace) = l.strip_suffix('{') {
+                if !before_brace.trim().is_empty() && !before_brace.contains("requires") && !before_brace.contains("ensures") {
+                    sig_buf.push(' ');
+                    sig_buf.push_str(before_brace.trim());
+                }
+                break;
+            }
+            sig_buf.push(' ');
+            sig_buf.push_str(l);
+            j += 1;
+        }
+
+        if let Some(parsed) = parse_c_fn_sig(&sig_buf, contracts) {
+            out.push(parsed);
+        }
+        i = j + 1;
+    }
+
+    out
+}
+
+fn parse_c_fn_sig(sig: &str, contracts: Vec<String>) -> Option<CExportFn> {
+    let fn_pos = sig.find(" fn ")?;
+    let after_fn = &sig[fn_pos + 4..];
+    let open_paren = after_fn.find('(')?;
+    let name = after_fn[..open_paren].trim().to_string();
+    let rest = &after_fn[open_paren + 1..];
+    let close_paren = rest.find(')')?;
+    let params_str = rest[..close_paren].trim();
+    let after_params = rest[close_paren + 1..].trim();
+
+    let return_type = if let Some(arrow) = after_params.strip_prefix("->") {
+        rattle_type_to_c(arrow.trim())
+    } else {
+        "void".to_string()
+    };
+
+    let mut params = Vec::new();
+    if !params_str.is_empty() {
+        for part in params_str.split(',') {
+            let part = part.trim();
+            if part.is_empty() {
+                continue;
+            }
+            if let Some((pname, pty)) = part.split_once(':') {
+                params.push((pname.trim().to_string(), rattle_type_to_c(pty.trim())));
+            }
+        }
+    }
+
+    Some(CExportFn {
+        name,
+        params,
+        return_type,
+        contracts,
+    })
+}
+
+/// Render a C99/C++ header file for the exported functions of `manifest`.
+pub fn render_c_header(manifest: &Manifest, exports: &[CExportFn]) -> String {
+    let guard = format!(
+        "MARACA_{}_H",
+        manifest
+            .seed
+            .name
+            .to_ascii_uppercase()
+            .replace('-', "_")
+    );
+    let mut h = String::new();
+    h.push_str(&format!(
+        "/* Generated by `maraca export-header` for {} v{} (Rattle verified C ABI) */\n",
+        manifest.seed.name, manifest.seed.version
+    ));
+    h.push_str(&format!(
+        "/* Note: Standalone .so/.a emission awaits upstream Rattle ELF .o support. */\n\n"
+    ));
+    h.push_str(&format!("#ifndef {guard}\n#define {guard}\n\n"));
+    h.push_str("#include <stdbool.h>\n#include <stddef.h>\n#include <stdint.h>\n\n");
+    h.push_str("#ifdef __cplusplus\nextern \"C\" {\n#endif\n\n");
+
+    if exports.is_empty() {
+        h.push_str("/* No `#[unsafe(no_mangle)] pub extern \"C\" fn` exports found in src/. */\n");
+    } else {
+        for f in exports {
+            if !f.contracts.is_empty() {
+                h.push_str("/* Verified Rattle contract:\n");
+                for c in &f.contracts {
+                    h.push_str(&format!(" *   {}\n", c));
+                }
+                h.push_str(" */\n");
+            }
+            let params_c = if f.params.is_empty() {
+                "void".to_string()
+            } else {
+                f.params
+                    .iter()
+                    .map(|(n, ty)| format!("{ty} {n}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            h.push_str(&format!("{} {}({});\n\n", f.return_type, f.name, params_c));
+        }
+    }
+
+    h.push_str("#ifdef __cplusplus\n}\n#endif\n\n");
+    h.push_str(&format!("#endif /* {guard} */\n"));
+    h
+}
+
+/// Collect all `extern "C"` exports across `root/src/**/*.rt` and render the header.
+pub fn export_project_header(root: &Path, manifest: &Manifest) -> Result<(String, usize)> {
+    let mut exports = Vec::new();
+    let src_dir = root.join("src");
+    if src_dir.is_dir() {
+        let mut files: Vec<_> = WalkDir::new(&src_dir)
+            .into_iter()
+            .flatten()
+            .filter(|e| e.path().is_file() && e.path().extension().and_then(|s| s.to_str()) == Some("rt"))
+            .map(|e| e.into_path())
+            .collect();
+        files.sort();
+        for f in files {
+            let txt = fs::read_to_string(&f)
+                .with_context(|| format!("failed reading {}", f.display()))?;
+            exports.extend(extract_c_exports(&txt));
+        }
+    }
+    let count = exports.len();
+    Ok((render_c_header(manifest, &exports), count))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn maps_rattle_types_to_c99() {
+        assert_eq!(rattle_type_to_c("u64"), "uint64_t");
+        assert_eq!(rattle_type_to_c("usize"), "size_t");
+        assert_eq!(rattle_type_to_c("*const u8"), "const uint8_t*");
+        assert_eq!(rattle_type_to_c("*mut u32"), "uint32_t*");
+        assert_eq!(rattle_type_to_c("bool"), "bool");
+        assert_eq!(rattle_type_to_c("()"), "void");
+    }
+
+    #[test]
+    fn extracts_c_exports_and_renders_header() {
+        let src = r#"
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn add_u64(a: u64, b: u64) -> u64
+    requires { a + b < 2 ^ 64 }
+    ensures { result ≡ a + b }
+{
+    a + b
+}
+
+#[total]
+#[unsafe(no_mangle)]
+pub extern "C" fn hash_bytes(ptr: *const u8, len: usize, out: *mut u8)
+{
+}
+"#;
+        let exports = extract_c_exports(src);
+        assert_eq!(exports.len(), 2);
+        assert_eq!(exports[0].name, "add_u64");
+        assert_eq!(exports[0].return_type, "uint64_t");
+        assert_eq!(exports[0].contracts.len(), 2);
+        assert_eq!(exports[1].name, "hash_bytes");
+        assert_eq!(exports[1].return_type, "void");
+
+        let m = Manifest::new("demo_ffi", crate::manifest::SeedKind::Lib);
+        let hdr = render_c_header(&m, &exports);
+        assert!(hdr.contains("#ifndef MARACA_DEMO_FFI_H"));
+        assert!(hdr.contains("uint64_t add_u64(uint64_t a, uint64_t b);"));
+        assert!(hdr.contains("void hash_bytes(const uint8_t* ptr, size_t len, uint8_t* out);"));
+        assert!(hdr.contains("ensures { result ≡ a + b }"));
+    }
+}

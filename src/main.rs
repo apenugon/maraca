@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 mod archive;
 mod audit;
 mod bazel;
+mod cabi;
 mod diff;
 mod docgen;
 mod lemmas;
@@ -397,6 +398,12 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Generate a C99/C++ `.h` header for `#[unsafe(no_mangle)] pub extern "C" fn` exports
+    ExportHeader {
+        /// Output header path (prints to stdout if omitted)
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
     /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents
     Mcp,
     /// Search the seed registry
@@ -759,6 +766,7 @@ fn run_cli() -> Result<()> {
         Command::Update { registry, dry_run, allow_weakening, json } => {
             cmd_update(&registry, dry_run, allow_weakening, json)
         }
+        Command::ExportHeader { out } => cmd_export_header(out.as_deref()),
         Command::Mcp => mcp::run_stdio(),
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
@@ -3773,6 +3781,29 @@ fn cmd_whoami(registry_flag: &Option<String>) -> Result<()> {
         profile.seeds.len(),
         profile.active_tokens
     );
+    Ok(())
+}
+
+fn cmd_export_header(out: Option<&Path>) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let m = Manifest::load(&root)?;
+    let (header, count) = cabi::export_project_header(&root, &m)?;
+    if let Some(p) = out {
+        if let Some(parent) = p.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        fs::write(p, &header).with_context(|| format!("writing {}", p.display()))?;
+        eprintln!(
+            "Wrote C99/C++ header {} ({} exported `extern \"C\"` function(s)).",
+            p.display(),
+            count
+        );
+    } else {
+        print!("{}", header);
+    }
     Ok(())
 }
 
