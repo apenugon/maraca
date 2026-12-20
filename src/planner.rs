@@ -252,6 +252,71 @@ pub fn verified_diff_weakened(
     }
 }
 
+#[derive(Debug, Deserialize)]
+struct LockEntryResp {
+    ok: bool,
+    verdict: Option<String>,
+}
+
+/// Evaluate a proof-pinned `maraca.lock` entry via the formally verified `maraca_planner` ELF.
+#[allow(dead_code)]
+pub fn verified_lock_entry(
+    version_matches: bool,
+    source_matches: bool,
+    checksum_matches: bool,
+    compiler_matches: bool,
+    proved: bool,
+    axioms: usize,
+    proof_holes: usize,
+) -> Option<String> {
+    let b = |x: bool| if x { "1".to_string() } else { "0".to_string() };
+    let raw = run_planner(&[
+        "lock-entry".to_string(),
+        b(version_matches),
+        b(source_matches),
+        b(checksum_matches),
+        b(compiler_matches),
+        b(proved),
+        axioms.to_string(),
+        proof_holes.to_string(),
+    ])?;
+    let resp: LockEntryResp = serde_json::from_str(&raw).ok()?;
+    if resp.ok {
+        resp.verdict
+    } else {
+        None
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct LockGateResp {
+    ok: bool,
+    block: Option<bool>,
+}
+
+/// Evaluate whether `--frozen` / `--locked` must block the build via `maraca_planner`.
+pub fn verified_lock_gate(
+    frozen: bool,
+    locked: bool,
+    has_drift: bool,
+    missing_lockfile: bool,
+) -> Option<bool> {
+    let b = |x: bool| if x { "1".to_string() } else { "0".to_string() };
+    let raw = run_planner(&[
+        "lock-gate".to_string(),
+        b(frozen),
+        b(locked),
+        b(has_drift),
+        b(missing_lockfile),
+    ])?;
+    let resp: LockGateResp = serde_json::from_str(&raw).ok()?;
+    if resp.ok {
+        resp.block
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +340,14 @@ mod tests {
             verified_route("mcp"),
             Some(("mcp".to_string(), false, false))
         );
+        assert_eq!(
+            verified_route("lock"),
+            Some(("lock".to_string(), false, true))
+        );
+        assert_eq!(
+            verified_route("doctor"),
+            Some(("doctor".to_string(), false, false))
+        );
         assert_eq!(verified_route("nonexistent"), None);
 
         // 2. Zero-Bazel build step plan monotonicity
@@ -297,6 +370,26 @@ mod tests {
             verified_audit_dep("used_functional", true, 0, 0, 0, 0, 0, 0, 0, 37, 13, 0),
             Some(true)
         );
+        // 5. Proof-pinned lockfile verification (maraca_planner >= 0.1.1)
+        assert_eq!(
+            verified_lock_entry(true, true, true, true, true, 0, 0).as_deref(),
+            Some("match")
+        );
+        assert_eq!(
+            verified_lock_entry(true, true, false, true, true, 0, 0).as_deref(),
+            Some("checksum_drift")
+        );
+        assert_eq!(
+            verified_lock_entry(true, true, true, false, true, 0, 0).as_deref(),
+            Some("compiler_drift")
+        );
+        assert_eq!(
+            verified_lock_entry(true, true, true, true, true, 1, 0).as_deref(),
+            Some("proof_regression")
+        );
+        assert_eq!(verified_lock_gate(true, false, true, false), Some(true));
+        assert_eq!(verified_lock_gate(false, false, true, true), Some(false));
+        assert_eq!(verified_lock_gate(true, true, false, false), Some(false));
         assert_eq!(
             verified_audit_dep("used_functional", true, 0, 0, 0, 0, 0, 0, 0, 37, 13, 1),
             Some(false)

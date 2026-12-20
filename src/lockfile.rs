@@ -194,7 +194,14 @@ impl LockStore {
 
         if opts.is_locked() {
             let diffs = before.diff_against(&self.lock);
-            if !diffs.is_empty() {
+            let should_block = crate::planner::verified_lock_gate(
+                opts.frozen,
+                opts.locked,
+                !diffs.is_empty(),
+                !had_lockfile && !manifest.dependencies.is_empty(),
+            )
+            .unwrap_or(!diffs.is_empty());
+            if should_block && !diffs.is_empty() {
                 // Restore untouched lockfile in memory and fail loudly.
                 self.lock = before;
                 bail!(
