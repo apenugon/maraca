@@ -68,7 +68,7 @@ enum Command {
         #[arg(long)]
         root: bool,
     },
-    /// Initialize a Seed.toml in the current directory
+    /// Initialize a maraca.toml in the current directory
     Init {
         /// Create a binary seed (default)
         #[arg(long)]
@@ -83,7 +83,7 @@ enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Add a seed or root dependency to Seed.toml
+    /// Add a dependency to maraca.toml
     Add {
         /// Dependency spec: name or name@version
         spec: String,
@@ -100,7 +100,7 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Remove a dependency from Seed.toml
+    /// Remove a dependency from maraca.toml
     Remove {
         /// Dependency name
         name: String,
@@ -231,7 +231,7 @@ enum Command {
         #[arg(long)]
         recheck_std: bool,
     },
-    /// Run a zero-trust dependency audit against [policy] / [audit] in Seed.toml
+    /// Run a zero-trust dependency audit against [policy] / [audit] in maraca.toml
     Audit {
         /// Override trust policy level (strict, full_functional, used_functional, proved, permissive)
         #[arg(long)]
@@ -627,8 +627,8 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     // Validate the name early (it becomes the module name).
     Manifest::new(name, kind);
     let dir = PathBuf::from(name);
-    if dir.join("Seed.toml").exists() {
-        bail!("{} already contains a Seed.toml", dir.display());
+    if manifest::manifest_path(&dir).is_some() {
+        bail!("{} already contains a maraca.toml (or Seed.toml)", dir.display());
     }
     fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
     let m = Manifest::new(name, kind);
@@ -638,7 +638,7 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     for p in created {
         println!("  {}", p.display());
     }
-    println!("  Seed.toml");
+    println!("  maraca.toml");
     println!("\nnext: cd {} && maraca shake", name);
     Ok(())
 }
@@ -661,17 +661,17 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> 
             seed_name
         );
     }
-    if cwd.join("Seed.toml").exists() {
-        bail!("Seed.toml already exists in {}", cwd.display());
+    if manifest::manifest_path(&cwd).is_some() {
+        bail!("maraca.toml (or Seed.toml) already exists in {}", cwd.display());
     }
     let m = Manifest::new(seed_name, kind);
     m.save(&cwd)?;
     let created = scaffold(&cwd, seed_name, kind)?;
-    println!("initialized seed `{}` ({}) in {}", seed_name, kind, cwd.display());
+    println!("initialized `{}` ({}) in {}", seed_name, kind, cwd.display());
     for p in created {
         println!("  {}", p.display());
     }
-    println!("  Seed.toml");
+    println!("  maraca.toml");
     Ok(())
 }
 
@@ -741,15 +741,16 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
         (name.to_string(), (version, String::new()))
     };
 
-    let orig_seed_toml = fs::read_to_string(root.join("Seed.toml")).ok();
+    let manifest_file = manifest::manifest_save_path(&root);
+    let orig_manifest = fs::read_to_string(&manifest_file).ok();
     m.save(&root)?;
     // Re-resolve everything so transitive deps land in the lock too.
     let mut lock = lockfile::LockStore::load(&root)?;
     let resolution = lock.resolve_all(&root, &mut m)?;
     // Enforce zero-trust [policy] / [audit] if configured (or default proved gate).
     if let Err(err) = enforce_workspace_policy(&root, &m, &resolution) {
-        if let Some(prev) = orig_seed_toml {
-            let _ = fs::write(root.join("Seed.toml"), prev);
+        if let Some(prev) = orig_manifest {
+            let _ = fs::write(&manifest_file, prev);
         }
         return Err(err);
     }
@@ -770,7 +771,16 @@ fn cmd_add(spec: Option<&str>, path: Option<PathBuf>, registry_flag: &Option<Str
             }))?
         );
     } else {
-        println!("added {} v{} to Seed.toml and Seed.lock", name, ver);
+        let mname = manifest_file
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("maraca.toml");
+        let lname = manifest::lock_save_path(&root)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("maraca.lock")
+            .to_string();
+        println!("added {} v{} to {} and {}", name, ver, mname, lname);
         if let Some(p) = &cached_path {
             println!("  source: {}", p.display());
         }
@@ -1963,19 +1973,19 @@ fn cmd_publish(
     let root = match dir {
         Some(d) => {
             let d = manifest::find_manifest_dir(d)
-                .or_else(|| if d.join("Seed.toml").is_file() { Some(d.to_path_buf()) } else { None })
-                .with_context(|| format!("no Seed.toml found at {}", d.display()))?;
+                .or_else(|| if manifest::manifest_path(d).is_some() { Some(d.to_path_buf()) } else { None })
+                .with_context(|| format!("no maraca.toml (or Seed.toml) found at {}", d.display()))?;
             d
         }
         None => manifest::find_manifest_dir(&std::env::current_dir()?)
-            .context("no Seed.toml found in this directory or any parent")?,
+            .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?,
     };
     let m = Manifest::load(&root)?;
     let desc = m.seed.description.trim();
     let default_placeholder = format!("A verified Rattle {} seed: {}", m.seed.kind.as_str(), m.seed.name);
     if desc.len() < 10 || desc.eq_ignore_ascii_case(&default_placeholder) {
         bail!(
-            "please set a real `description` (>= 10 characters) in Seed.toml before publishing."
+            "please set a real `description` (>= 10 characters) in maraca.toml before publishing."
         );
     }
     let config = registry::Config::load();
@@ -2029,6 +2039,8 @@ fn cmd_publish(
 
     // 2. Build the tarball.
     let mut include: Vec<&Path> = vec![
+        Path::new("maraca.toml"),
+        Path::new("maraca.lock"),
         Path::new("Seed.toml"),
         Path::new("Seed.lock"),
         Path::new("antt-project.json"),

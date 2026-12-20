@@ -337,10 +337,75 @@ impl Dependency {
     }
 }
 
-/// The full parsed `Seed.toml`.
+/// Primary manifest filename (`maraca.toml`) and legacy fallback (`Seed.toml`).
+pub const MANIFEST_FILE: &str = "maraca.toml";
+pub const LEGACY_MANIFEST_FILE: &str = "Seed.toml";
+/// Primary lockfile filename (`maraca.lock`) and legacy fallback (`Seed.lock`).
+pub const LOCK_FILE: &str = "maraca.lock";
+pub const LEGACY_LOCK_FILE: &str = "Seed.lock";
+
+/// Locate an existing manifest in `dir` (`maraca.toml` takes precedence over `Seed.toml`).
+pub fn manifest_path(dir: &Path) -> Option<PathBuf> {
+    let primary = dir.join(MANIFEST_FILE);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let legacy = dir.join(LEGACY_MANIFEST_FILE);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+/// Target path when saving a manifest into `dir`: uses `maraca.toml` for new projects
+/// or when `maraca.toml` exists, and updates legacy `Seed.toml` in place when only
+/// `Seed.toml` exists.
+pub fn manifest_save_path(dir: &Path) -> PathBuf {
+    let primary = dir.join(MANIFEST_FILE);
+    if primary.is_file() {
+        return primary;
+    }
+    let legacy = dir.join(LEGACY_MANIFEST_FILE);
+    if legacy.is_file() {
+        return legacy;
+    }
+    primary
+}
+
+/// Locate an existing lockfile in `dir` (`maraca.lock` takes precedence over `Seed.lock`).
+pub fn lock_path(dir: &Path) -> Option<PathBuf> {
+    let primary = dir.join(LOCK_FILE);
+    if primary.is_file() {
+        return Some(primary);
+    }
+    let legacy = dir.join(LEGACY_LOCK_FILE);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    None
+}
+
+/// Target path when saving a lockfile into `dir`.
+pub fn lock_save_path(dir: &Path) -> PathBuf {
+    let primary = dir.join(LOCK_FILE);
+    if primary.is_file() {
+        return primary;
+    }
+    let legacy = dir.join(LEGACY_LOCK_FILE);
+    if legacy.is_file() {
+        return legacy;
+    }
+    if dir.join(LEGACY_MANIFEST_FILE).is_file() && !dir.join(MANIFEST_FILE).is_file() {
+        return legacy;
+    }
+    primary
+}
+
+/// The full parsed `maraca.toml` (or legacy `Seed.toml`).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, default)]
 pub struct Manifest {
+    #[serde(alias = "package")]
     pub seed: SeedMeta,
     #[serde(default)]
     pub toolchain: ToolchainReq,
@@ -352,17 +417,17 @@ pub struct Manifest {
 }
 
 impl Manifest {
-    /// Parse a `Seed.toml` file.
+    /// Parse a `maraca.toml` (or legacy `Seed.toml`) string.
     pub fn from_str(s: &str) -> Result<Manifest> {
         let m: Manifest =
-            toml::from_str(s).with_context(|| "failed to parse Seed.toml")?;
-        validate(&m).context("invalid Seed.toml")?;
+            toml::from_str(s).with_context(|| "failed to parse maraca.toml")?;
+        validate(&m).context("invalid maraca.toml")?;
         Ok(m)
     }
 
-    /// Parse `path/Seed.toml`.
+    /// Parse `path/maraca.toml` (falling back to legacy `path/Seed.toml`).
     pub fn load(path: &Path) -> Result<Manifest> {
-        let file = path.join("Seed.toml");
+        let file = manifest_path(path).unwrap_or_else(|| path.join(MANIFEST_FILE));
         let text = fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
         Manifest::from_str(&text)
@@ -370,13 +435,14 @@ impl Manifest {
 
     /// Serialize back to TOML text.
     pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("serializing Seed.toml")
+        toml::to_string_pretty(self).context("serializing maraca.toml")
     }
 
-    /// Write `Seed.toml` into `dir`.
+    /// Write `maraca.toml` into `dir` (or update legacy `Seed.toml` in place if only it exists).
     pub fn save(&self, dir: &Path) -> Result<()> {
-        fs::write(dir.join("Seed.toml"), self.to_toml()?)
-            .with_context(|| format!("writing {}", dir.join("Seed.toml").display()))
+        let target = manifest_save_path(dir);
+        fs::write(&target, self.to_toml()?)
+            .with_context(|| format!("writing {}", target.display()))
     }
 
     /// Build a fresh manifest for `maraca new` / `maraca init`.
@@ -490,27 +556,27 @@ pub struct Lockfile {
 
 impl Lockfile {
     pub fn from_str(s: &str) -> Result<Lockfile> {
-        let l: Lockfile = toml::from_str(s).with_context(|| "failed to parse Seed.lock")?;
+        let l: Lockfile = toml::from_str(s).with_context(|| "failed to parse maraca.lock")?;
         Ok(l)
     }
 
     pub fn load(path: &Path) -> Result<Lockfile> {
-        let file = path.join("Seed.lock");
-        if !file.exists() {
+        let Some(file) = lock_path(path) else {
             return Ok(Lockfile::default());
-        }
+        };
         let text =
             fs::read_to_string(&file).with_context(|| format!("reading {}", file.display()))?;
         Lockfile::from_str(&text)
     }
 
     pub fn to_toml(&self) -> Result<String> {
-        toml::to_string_pretty(self).context("serializing Seed.lock")
+        toml::to_string_pretty(self).context("serializing maraca.lock")
     }
 
     pub fn save(&self, dir: &Path) -> Result<()> {
-        fs::write(dir.join("Seed.lock"), self.to_toml()?)
-            .with_context(|| format!("writing {}", dir.join("Seed.lock").display()))
+        let target = lock_save_path(dir);
+        fs::write(&target, self.to_toml()?)
+            .with_context(|| format!("writing {}", target.display()))
     }
 
     /// Replace the entry for `name` (or append).
@@ -534,11 +600,11 @@ impl Lockfile {
 }
 
 /// Find the nearest ancestor directory (starting at `start`) that contains a
-/// `Seed.toml`.
+/// `maraca.toml` (or legacy `Seed.toml`).
 pub fn find_manifest_dir(start: &Path) -> Option<PathBuf> {
     let mut cur = start.to_path_buf();
     loop {
-        if cur.join("Seed.toml").is_file() {
+        if manifest_path(&cur).is_some() {
             return Some(cur);
         }
         if !cur.pop() {
@@ -739,5 +805,48 @@ edition = "2026"
         assert!(m.toolchain.require_proved);
         let text = m.to_toml().unwrap();
         assert!(text.contains("hello"));
+    }
+
+    #[test]
+    fn maraca_toml_primary_and_seed_toml_fallback() {
+        let dir = std::env::temp_dir().join("maraca-test-maraca-toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // New project saves to maraca.toml
+        let m = Manifest::new("demo_pkg", SeedKind::Bin);
+        m.save(&dir).unwrap();
+        assert!(dir.join("maraca.toml").is_file());
+        assert!(!dir.join("Seed.toml").exists());
+        assert_eq!(find_manifest_dir(&dir), Some(dir.clone()));
+
+        // `[package]` alias parses cleanly
+        let pkg_toml = r#"
+[package]
+name = "demo_pkg"
+version = "0.2.0"
+edition = "2026"
+kind = "bin"
+description = "Demo program using maraca.toml"
+license = "Apache-2.0"
+"#;
+        fs::write(dir.join("maraca.toml"), pkg_toml).unwrap();
+        let loaded = Manifest::load(&dir).unwrap();
+        assert_eq!(loaded.seed.name, "demo_pkg");
+        assert_eq!(loaded.seed.version, "0.2.0");
+
+        // Legacy Seed.toml-only directory loads and updates in place
+        let legacy = std::env::temp_dir().join("maraca-test-legacy-seed-toml");
+        let _ = fs::remove_dir_all(&legacy);
+        fs::create_dir_all(&legacy).unwrap();
+        fs::write(legacy.join("Seed.toml"), GOOD).unwrap();
+        let l = Manifest::load(&legacy).unwrap();
+        assert_eq!(l.seed.name, "fin_money");
+        l.save(&legacy).unwrap();
+        assert!(legacy.join("Seed.toml").is_file());
+        assert!(!legacy.join("maraca.toml").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&legacy);
     }
 }

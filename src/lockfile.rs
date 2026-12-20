@@ -288,7 +288,7 @@ impl LockStore {
         let abs = fs::canonicalize(&base)
             .with_context(|| format!("path dependency `{}` -> {} does not exist", name, base.display()))?;
         let m = Manifest::load(&abs)
-            .with_context(|| format!("`{}` at {} has no valid Seed.toml", name, abs.display()))?;
+            .with_context(|| format!("`{}` at {} has no valid maraca.toml (or Seed.toml)", name, abs.display()))?;
         let checksum = hash_tree(&abs)?;
         let entry = LockEntry {
             name: m.seed.name.clone(),
@@ -381,7 +381,7 @@ pub fn check_proved(res: &Resolution, root: &Path) -> Result<()> {
 /// Fetch + verify a cached seed if not already unpacked.
 fn ensure_cached(name: &str, version: &str, _checksum: &str) -> Result<PathBuf> {
     let dir = crate::registry::seeds_cache_dir().join(format!("{}-{}", name, version));
-    if dir.join("Seed.toml").is_file() {
+    if crate::manifest::manifest_path(&dir).is_some() {
         return Ok(dir);
     }
     // Not cached: re-download is the caller's job; here we just report.

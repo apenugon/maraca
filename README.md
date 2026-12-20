@@ -38,7 +38,7 @@
 ## Highlights
 
 - **Zero runtime dependencies** — [`src/native.rs`](src/native.rs) drives `rattle` and `antt` directly for `build`, `run`, `test`, `shake`, `install`, `bench`, `publish`, and standalone AnTT roots. No Bazel, Homebrew, Rust, Python, or external `zstd` required.
-- **Proof-carrying package management** — `Seed.toml` manifests and deterministic `Seed.lock` lockfiles backed by [maraca.dev](https://maraca.dev) (or any self-hosted [`maraca-registry`](https://github.com/apenugon/maraca-registry)).
+- **Proof-carrying package management** — `maraca.toml` manifests (with `[package]` or `[seed]` sections; legacy `Seed.toml` also supported) and deterministic `maraca.lock` lockfiles backed by [maraca.dev](https://maraca.dev) (or any self-hosted [`maraca-registry`](https://github.com/apenugon/maraca-registry)).
 - **Three first-class package kinds**:
   - **Seeds** (`kind = "lib"`) — Formally verified Rattle libraries (`.rt` + `specs/*.antt` + `proofs/*.antt`).
   - **Programs** (`kind = "bin"`) — Installable Rattle CLI applications (`maraca install <name>` compiles and proves from source into `~/.local/bin`).
@@ -137,7 +137,7 @@ Every command runs through [`src/native.rs`](src/native.rs) directly against the
 
 ```mermaid
 flowchart LR
-    A["Seed.toml + Seed.lock<br/>src/*.rt · specs/*.antt · proofs/*.antt"] --> B["maraca CLI<br/>(src/native.rs)"]
+    A["maraca.toml + maraca.lock<br/>src/*.rt · specs/*.antt · proofs/*.antt"] --> B["maraca CLI<br/>(src/native.rs)"]
     B --> C["Local Toolchain<br/>rattle + antt<br/>(MARACA_RATTLE_DIR or installed)"]
     C --> D["Verification Certificate<br/>0 axioms · 0 holes · compiler SHA-256"]
     D -->|"maraca publish"| E["maraca.dev Server<br/>Sandboxed x86-64 Verifier"]
@@ -164,14 +164,14 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | Command | Alias | Description |
 |---|---|---|
 | `maraca new <name> [--lib \| --bin \| --root]` | — | Scaffold a new verified Rattle Seed, Program, or standalone AnTT Root |
-| `maraca init` | — | Initialize a `Seed.toml` manifest in the current directory |
+| `maraca init` | — | Initialize a `maraca.toml` manifest in the current directory |
 | `maraca add <name>[@version]` | — | Add a verified Seed or Root dependency from the registry |
-| `maraca remove <name>` | — | Remove a dependency from `Seed.toml` and update `Seed.lock` |
+| `maraca remove <name>` | — | Remove a dependency from `maraca.toml` and update `maraca.lock` |
 | `maraca build` | — | Compile the current project natively (no Bazel required) |
 | `maraca test` | — | Compile and execute the project's test suite |
 | `maraca run [-- <args>]` | — | Build and run the binary seed (prints program output only unless `-v`) |
 | `maraca verify [--brief \| --json]` | `shake` | Check proofs, audit axioms/holes, run tests, print Verification Certificate |
-| `maraca audit [--level <LEVEL>] [--json]` | — | Run zero-trust dependency audit against `[policy]` / `[audit]` in `Seed.toml` |
+| `maraca audit [--level <LEVEL>] [--json]` | — | Run zero-trust dependency audit against `[policy]` / `[audit]` in `maraca.toml` |
 | `maraca install <program>` | — | Download, prove/compile from source, and install a binary program to `~/.local/bin` |
 | `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
 | `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
@@ -184,7 +184,9 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 
 ---
 
-## `Seed.toml` Manifest Format
+## `maraca.toml` Manifest Format
+
+*(Legacy `Seed.toml` / `Seed.lock` and `[seed]` sections remain fully supported for backwards compatibility.)*
 
 <details>
 <summary><strong>Click to expand examples for Seeds (<code>lib</code>), Programs (<code>bin</code>), and AnTT Roots (<code>root</code>)</strong></summary>
@@ -192,7 +194,7 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 ### Verified Library (`kind = "lib"`)
 
 ```toml
-[seed]
+[package]
 name = "my_crypto"
 version = "0.1.0"
 edition = "2026"
@@ -213,7 +215,7 @@ sha256 = "^0.1.0"
 ### Installable Program (`kind = "bin"`)
 
 ```toml
-[seed]
+[package]
 name = "my_cli"
 version = "0.1.0"
 edition = "2026"
@@ -228,7 +230,7 @@ rattle = "0.1.0"
 ### Standalone AnTT Proof Library (`kind = "root"`)
 
 ```toml
-[seed]
+[package]
 name = "my_theorems"
 version = "0.1.0"
 edition = "2026"
@@ -246,7 +248,7 @@ rattle = "0.1.0"
 
 ## Zero-Trust Dependency Policies (`[policy]` / `[audit]`)
 
-Projects can enforce granular verification policies on every direct and transitive dependency in `Seed.toml` (a dependency's own `[policy]` is always ignored). Policies are enforced automatically on `maraca add`, `build`, `test`, `run`, `shake`, and standalone via `maraca audit [--json]`:
+Projects can enforce granular verification policies on every direct and transitive dependency in `maraca.toml` (a dependency's own `[policy]` is always ignored). Policies are enforced automatically on `maraca add`, `build`, `test`, `run`, `shake`, and standalone via `maraca audit [--json]`:
 
 ```toml
 [policy]
