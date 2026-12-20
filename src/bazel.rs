@@ -152,7 +152,14 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     if !ctx.no_std {
         out.push_str("        \"@rattle//library/std\",\n");
     }
-    for (dep, _) in &ctx.deps {
+    for (dep, dep_path) in &ctx.deps {
+        // Pure AnTT proof roots (`kind = "root"`) are `antt_library` targets and do
+        // not provide `CrateInfo`, so omit them from `rattle_library`/`rattle_binary` deps.
+        if let Ok(dm) = crate::manifest::Manifest::load(dep_path) {
+            if dm.seed.kind == crate::manifest::SeedKind::Root {
+                continue;
+            }
+        }
         out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep));
     }
     out.push_str("    ],\n)\n");

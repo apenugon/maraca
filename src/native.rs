@@ -1397,8 +1397,10 @@ fn dep_crate_order(
                     visit(sub, dep_map, manifests, visited, order);
                 }
             }
-            if let Some(path) = dep_map.get(name) {
-                order.push((name.to_string(), path.clone(), dm.clone()));
+            if dm.seed.kind != SeedKind::Root {
+                if let Some(path) = dep_map.get(name) {
+                    order.push((name.to_string(), path.clone(), dm.clone()));
+                }
             }
         }
     }
