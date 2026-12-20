@@ -2812,6 +2812,7 @@ fn cmd_publish(
         Path::new("antt-project.json"),
         Path::new("src"),
         Path::new("specs"),
+        Path::new("lemmas"),
         Path::new("proofs"),
         Path::new("README.md"),
         Path::new("LICENSE"),

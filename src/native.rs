@@ -1112,10 +1112,35 @@ fn collect_spec_and_impl_files(root: &Path) -> Vec<(String, PathBuf)> {
     files
 }
 
+fn find_crate_root(crate_dir: &Path, is_bin: bool) -> PathBuf {
+    if is_bin {
+        let rt = crate_dir.join("src/main.rt");
+        if rt.is_file() {
+            return rt;
+        }
+        let rs = crate_dir.join("src/main.rs");
+        if rs.is_file() {
+            return rs;
+        }
+        rt
+    } else {
+        let rt = crate_dir.join("src/lib.rt");
+        if rt.is_file() {
+            return rt;
+        }
+        let rs = crate_dir.join("src/lib.rs");
+        if rs.is_file() {
+            return rs;
+        }
+        rt
+    }
+}
+
 fn has_rattle_tests(src_dir: &Path) -> bool {
     for entry in walkdir::WalkDir::new(src_dir).into_iter().flatten() {
         let p = entry.path();
-        if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("rt") {
+        let ext = p.extension().and_then(|e| e.to_str());
+        if p.is_file() && (ext == Some("rt") || ext == Some("rs")) {
             if let Ok(text) = fs::read_to_string(p) {
                 for line in text.lines() {
                     let t = line.trim_start();
@@ -1413,11 +1438,7 @@ fn compile_and_prove_crate(
     with_tests: bool,
 ) -> Result<(CrateOutputs, String)> {
     fs::create_dir_all(out_dir)?;
-    let root_rt = if m.seed.kind == SeedKind::Bin {
-        crate_dir.join("src/main.rt")
-    } else {
-        crate_dir.join("src/lib.rt")
-    };
+    let root_rt = find_crate_root(crate_dir, m.seed.kind == SeedKind::Bin);
     if !root_rt.is_file() {
         bail!("missing {}", root_rt.display());
     }
@@ -2155,11 +2176,7 @@ fn run_native_tests(
 ) -> Result<(u32, u32, String)> {
     let test_dir = out_root.join("tests");
     fs::create_dir_all(&test_dir)?;
-    let root_rt = if m.seed.kind == SeedKind::Bin {
-        root.join("src/main.rt")
-    } else {
-        root.join("src/lib.rt")
-    };
+    let root_rt = find_crate_root(root, m.seed.kind == SeedKind::Bin);
 
     // 1. Extract test list
     let list_file = test_dir.join("tests.list");
