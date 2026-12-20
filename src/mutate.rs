@@ -237,6 +237,13 @@ pub fn generate_mutants_for_fn(src: &str, span: &PubFnSpan) -> Vec<(String, Stri
             "replace body with `{ Vec::new() }`".to_string(),
             "{ Vec::new() }".to_string(),
         ));
+    } else if rt == "String" {
+        if body_trimmed != "{ String::new() }" {
+            mutants.push((
+                "replace body with `{ String::new() }`".to_string(),
+                "{ String::new() }".to_string(),
+            ));
+        }
     } else if rt.starts_with('[') && rt.ends_with(']') {
         if let Some((elem, len)) = rt[1..rt.len() - 1].split_once(';') {
             let elem = elem.trim();
@@ -252,14 +259,19 @@ pub fn generate_mutants_for_fn(src: &str, span: &PubFnSpan) -> Vec<(String, Stri
 
     // Also try an operator flip for functions without a simple constant-body mutant
     // (such as `Result<T, E>` or custom structs) so every function gets tested!
+    // Skip comment lines and allocation capacity hints (`with_capacity`/`reserve`)
+    // where changing `+ 1` to `+ 2` produces an equivalent mutant with identical semantics.
     if mutants.is_empty() {
         for (from, to, label) in [
             (" <= ", " < ", "flip `<=` to `<`"),
             (" >= ", " > ", "flip `>=` to `>`"),
             (" == ", " != ", "flip `==` to `!=`"),
+            (" != ", " == ", "flip `!=` to `==`"),
+            (" < ", " <= ", "flip `<` to `<=`"),
+            (" > ", " >= ", "flip `>` to `>=`"),
             (" + 1", " + 2", "mutate `+ 1` to `+ 2`"),
         ] {
-            if let Some(idx) = body.find(from) {
+            if let Some(idx) = find_non_equivalent_op(body, from) {
                 let mut mutated = body.to_string();
                 mutated.replace_range(idx..idx + from.len(), to);
                 mutants.push((label.to_string(), mutated));
@@ -269,6 +281,26 @@ pub fn generate_mutants_for_fn(src: &str, span: &PubFnSpan) -> Vec<(String, Stri
     }
 
     mutants
+}
+
+/// Find the byte offset of `needle` inside `body`, skipping comments and
+/// pure capacity-hint expressions (`with_capacity`, `reserve`, `reserve_exact`)
+/// where arithmetic tweaks are semantically equivalent.
+fn find_non_equivalent_op(body: &str, needle: &str) -> Option<usize> {
+    let mut offset = 0usize;
+    for line in body.split_inclusive('\n') {
+        let code = line.split("//").next().unwrap_or("");
+        let is_capacity_hint = code.contains("with_capacity(")
+            || code.contains(".reserve(")
+            || code.contains(".reserve_exact(");
+        if !is_capacity_hint {
+            if let Some(rel) = code.find(needle) {
+                return Some(offset + rel);
+            }
+        }
+        offset += line.len();
+    }
+    None
 }
 
 fn copy_project_for_mutation(src: &Path, dst: &Path) -> Result<()> {
@@ -460,5 +492,39 @@ pub fn compress(cv: &[u32; 8]) -> [u32; 16]
         let m1 = generate_mutants_for_fn(src, &spans[1]);
         assert_eq!(m1.len(), 1);
         assert_eq!(m1[0].1, "{ [0u32; 16] }");
+    }
+
+    #[test]
+    fn skips_capacity_hint_equivalent_mutants_and_mutates_string() {
+        let src = r#"
+#[total]
+pub fn encode_line(payload: &[u8]) -> Result<Vec<u8>, Error>
+    ensures { length payload.now ≥ 0 }
+{
+    // comment: x == y
+    let mut out = Vec::with_capacity(payload.len() + 1);
+    out.extend_from_slice(payload);
+    out.push(b'\n');
+    Ok(out)
+}
+
+#[total]
+pub fn format_val(x: u64) -> String
+    ensures { length result ≥ 1 }
+{
+    let mut s = String::new();
+    s.push('0');
+    s
+}
+"#;
+        let spans = find_pub_fn_spans(src);
+        assert_eq!(spans.len(), 2);
+        // Should NOT mutate comment `==` or `with_capacity(payload.len() + 1)`
+        let m0 = generate_mutants_for_fn(src, &spans[0]);
+        assert!(m0.is_empty(), "expected no equivalent mutants, got {:?}", m0);
+        // String return type gets `{ String::new() }` mutant
+        let m1 = generate_mutants_for_fn(src, &spans[1]);
+        assert_eq!(m1.len(), 1);
+        assert_eq!(m1[0].1, "{ String::new() }");
     }
 }
