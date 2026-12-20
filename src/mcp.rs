@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::{diff, docgen, lockfile, manifest, registry, workspace};
+use crate::{diff, docgen, lemmas, lockfile, manifest, registry, workspace};
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -220,6 +220,47 @@ fn tool_definitions() -> Value {
                     "frozen": { "type": "boolean", "description": "Require cache-only offline resolution" }
                 }
             }
+        },
+        {
+            "name": "maraca_tree",
+            "description": "Display the resolved transitive dependency tree with verification tiers, spec compliance scores, axiom/hole counts, compiler SHAs, and I/O surface (#[unconfined], unsafe, extern).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "dir": { "type": "string", "description": "Project directory (defaults to cwd)" },
+                    "depth": { "type": "integer", "description": "Optional maximum traversal depth" },
+                    "io": { "type": "boolean", "description": "Annotate each node with its I/O surface" }
+                }
+            }
+        },
+        {
+            "name": "maraca_lemmas",
+            "description": "Search exported AnTT lemmas, theorems, abbrevs, and data types across the Rattle toolchain (std.*, native.*, Rattle.core.*), dependencies, and local crate, returning exact `from <Module> use <Name>` imports and type signatures.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Space-separated search tokens (e.g. 'bit_and', 'AreClones', 'drop take')" },
+                    "scope": { "type": "string", "description": "Search scope: all | toolchain | local | deps (default: all)" },
+                    "limit": { "type": "integer", "description": "Maximum results to return (default: 20)" },
+                    "dir": { "type": "string", "description": "Optional project directory for local/deps indexing" }
+                }
+            }
+        },
+        {
+            "name": "maraca_impact",
+            "description": "Reverse-DAG workspace impact analysis: compute all downstream workspace crates affected by changes to one or more members in topological re-verification order.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["members"],
+                "properties": {
+                    "members": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Changed workspace member name(s)"
+                    },
+                    "dir": { "type": "string", "description": "Workspace root directory (defaults to cwd)" }
+                }
+            }
         }
     ])
 }
@@ -414,6 +455,56 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 "compiler_sha256": store.lock.compiler_sha256
             }))
         }
+        "maraca_tree" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let exe = std::env::current_exe()?;
+            let mut cmd = Command::new(exe);
+            cmd.args(["tree", "--json"]);
+            if let Some(d) = args.get("depth").and_then(|v| v.as_u64()) {
+                cmd.args(["--depth", &d.to_string()]);
+            }
+            if args.get("io").and_then(|v| v.as_bool()).unwrap_or(false) {
+                cmd.arg("--io");
+            }
+            let out = cmd.current_dir(&dir).output()?;
+            let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+            let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+            if let Ok(parsed) = serde_json::from_str::<Value>(&stdout) {
+                Ok(parsed)
+            } else {
+                Ok(json!({
+                    "ok": out.status.success(),
+                    "stdout": stdout,
+                    "stderr": stderr
+                }))
+            }
+        }
+        "maraca_lemmas" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let scope_str = args.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
+            let scope = lemmas::LemmaScope::parse(scope_str)
+                .ok_or_else(|| anyhow::anyhow!("invalid scope `{}`", scope_str))?;
+            let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
+            let report = lemmas::search_lemmas(&dir, query, scope, limit);
+            Ok(serde_json::to_value(report)?)
+        }
+        "maraca_impact" => {
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir)
+                .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
+            let members: Vec<String> = args
+                .get("members")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(|s| s.to_string()))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let report = workspace::compute_impact(&root, &members)?;
+            Ok(serde_json::to_value(report)?)
+        }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
     }
 }
@@ -454,5 +545,8 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_audit"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_plan"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_diff"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_tree"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_lemmas"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_impact"));
     }
 }

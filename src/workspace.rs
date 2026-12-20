@@ -295,6 +295,94 @@ fn topo_sort_members(
         .collect())
 }
 
+#[derive(Debug, Clone, Serialize)]
+pub struct ImpactNode {
+    pub name: String,
+    pub version: String,
+    pub kind: String,
+    pub dir: String,
+    pub direct_trigger: bool,
+    pub triggered_by: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImpactReport {
+    pub schema_version: u32,
+    pub total_members: usize,
+    pub changed: Vec<String>,
+    pub affected: Vec<String>,
+    pub skipped: Vec<String>,
+    pub verify_order: Vec<ImpactNode>,
+}
+
+/// Compute transitive reverse-DAG impact for one or more changed workspace
+/// members, returning all impacted crates in deterministic topological
+/// verification order (changed targets first, then downstream dependents).
+pub fn compute_impact(root: &Path, targets: &[String]) -> Result<ImpactReport> {
+    if targets.is_empty() {
+        bail!("specify at least one workspace member name (e.g. `maraca impact <member>`)");
+    }
+    let ordered = load_workspace_ordered(root)?;
+    let member_names: BTreeSet<String> = ordered.iter().map(|m| m.name.clone()).collect();
+
+    let mut changed_set: BTreeSet<String> = BTreeSet::new();
+    for t in targets {
+        if !member_names.contains(t) {
+            let available: Vec<&str> = member_names.iter().map(|s| s.as_str()).collect();
+            bail!(
+                "workspace member `{}` not found (available members: {})",
+                t,
+                available.join(", ")
+            );
+        }
+        changed_set.insert(t.clone());
+    }
+
+    // Because `ordered` is already in topological order (deps before dependents),
+    // a single forward pass computes the exact transitive reverse closure!
+    let mut impacted: BTreeSet<String> = changed_set.clone();
+    let mut verify_order: Vec<ImpactNode> = Vec::new();
+    let mut affected: Vec<String> = Vec::new();
+    let mut skipped: Vec<String> = Vec::new();
+
+    for m in &ordered {
+        let mut triggers: Vec<String> = m
+            .manifest
+            .dependencies
+            .keys()
+            .filter(|d| impacted.contains(*d))
+            .cloned()
+            .collect();
+        triggers.sort();
+        let is_direct = changed_set.contains(&m.name);
+        if is_direct || !triggers.is_empty() {
+            impacted.insert(m.name.clone());
+            if !is_direct {
+                affected.push(m.name.clone());
+            }
+            verify_order.push(ImpactNode {
+                name: m.name.clone(),
+                version: m.version.clone(),
+                kind: m.manifest.seed.kind.as_str().to_string(),
+                dir: m.dir.display().to_string(),
+                direct_trigger: is_direct,
+                triggered_by: triggers,
+            });
+        } else {
+            skipped.push(m.name.clone());
+        }
+    }
+
+    Ok(ImpactReport {
+        schema_version: 1,
+        total_members: ordered.len(),
+        changed: changed_set.into_iter().collect(),
+        affected,
+        skipped,
+        verify_order,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -333,6 +421,40 @@ mod tests {
         assert_eq!(names.len(), 4);
         assert_eq!(names[0], "ws_core");
         assert_eq!(names[3], "ws_app");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn workspace_impact_computes_reverse_closure_and_skips_unrelated() {
+        let root = std::env::temp_dir().join("maraca-test-ws-impact");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("crates")).unwrap();
+        fs::write(
+            root.join("maraca.toml"),
+            "[workspace]\nmembers = [\"crates/*\"]\n",
+        )
+        .unwrap();
+
+        // app -> net -> core; unrelated standalone crate `utils`
+        mk_pkg(&root.join("crates/core"), "ws_core", &[]);
+        mk_pkg(&root.join("crates/net"), "ws_net", &["ws_core"]);
+        mk_pkg(&root.join("crates/app"), "ws_app", &["ws_net"]);
+        mk_pkg(&root.join("crates/utils"), "ws_utils", &[]);
+
+        let rep = compute_impact(&root, &["ws_core".to_string()]).unwrap();
+        assert_eq!(rep.changed, vec!["ws_core"]);
+        assert_eq!(rep.affected, vec!["ws_net", "ws_app"]);
+        assert_eq!(rep.skipped, vec!["ws_utils"]);
+        let order_names: Vec<&str> = rep.verify_order.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(order_names, vec!["ws_core", "ws_net", "ws_app"]);
+
+        // Leaf impact should affect nothing else.
+        let rep_leaf = compute_impact(&root, &["ws_app".to_string()]).unwrap();
+        assert!(rep_leaf.affected.is_empty());
+        assert_eq!(rep_leaf.skipped.len(), 3);
+
+        // Unknown member errors cleanly.
+        assert!(compute_impact(&root, &["ghost".to_string()]).is_err());
         let _ = fs::remove_dir_all(&root);
     }
 

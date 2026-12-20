@@ -24,6 +24,7 @@ mod audit;
 mod bazel;
 mod diff;
 mod docgen;
+mod lemmas;
 mod lockfile;
 mod manifest;
 mod mcp;
@@ -351,7 +352,33 @@ enum Command {
         /// Maximum traversal depth (default: unlimited)
         #[arg(long)]
         depth: Option<usize>,
+        /// Annotate each crate with its I/O & FFI surface (#[unconfined], unsafe, extern)
+        #[arg(long)]
+        io: bool,
         /// Emit machine-readable JSON dependency tree
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search exported AnTT lemmas, theorems, and specs across the toolchain, deps, and local crate
+    Lemmas {
+        /// Search query (space-separated tokens matched against name, module, and signature)
+        query: Option<String>,
+        /// Search scope: all (default), toolchain, local, deps
+        #[arg(long, default_value = "all")]
+        scope: String,
+        /// Maximum number of results to display (default: 20)
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+        /// Emit machine-readable JSON search results
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reverse-DAG workspace impact analysis: list downstream crates affected by changes to member(s)
+    Impact {
+        /// Changed workspace member name(s)
+        #[arg(required = true)]
+        members: Vec<String>,
+        /// Emit machine-readable JSON impact report
         #[arg(long)]
         json: bool,
     },
@@ -724,7 +751,11 @@ fn run_cli() -> Result<()> {
         Command::Fmt { check } => cmd_fmt(check),
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
-        Command::Tree { depth, json } => cmd_tree(depth, json),
+        Command::Tree { depth, io, json } => cmd_tree(depth, io, json),
+        Command::Lemmas { query, scope, limit, json } => {
+            cmd_lemmas(query.as_deref().unwrap_or(""), &scope, limit, json)
+        }
+        Command::Impact { members, json } => cmd_impact(&members, json),
         Command::Update { registry, dry_run, allow_weakening, json } => {
             cmd_update(&registry, dry_run, allow_weakening, json)
         }
@@ -1922,6 +1953,78 @@ fn cmd_plan(json: bool) -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, Default, serde::Serialize)]
+struct IoSurface {
+    pure_total: bool,
+    unconfined: usize,
+    unsafe_blocks: usize,
+    extern_decls: usize,
+}
+
+fn scan_io_surface(crate_dir: &Path) -> IoSurface {
+    let src_dir = crate_dir.join("src");
+    let mut surface = IoSurface {
+        pure_total: true,
+        unconfined: 0,
+        unsafe_blocks: 0,
+        extern_decls: 0,
+    };
+    if !src_dir.is_dir() {
+        return surface;
+    }
+    for entry in walkdir::WalkDir::new(&src_dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        if entry.path().extension().and_then(|s| s.to_str()) != Some("rt") {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(entry.path()) else {
+            continue;
+        };
+        let mut in_block_comment = false;
+        for line in raw.lines() {
+            // Strip `/* ... */` and `// ...` comments so doc-comments don't cause false positives.
+            let mut clean = String::with_capacity(line.len());
+            let bytes = line.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                if in_block_comment {
+                    if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        in_block_comment = false;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+                    break;
+                } else if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+                    in_block_comment = true;
+                    i += 2;
+                } else {
+                    clean.push(bytes[i] as char);
+                    i += 1;
+                }
+            }
+            let trimmed = clean.trim();
+            if trimmed.contains("#[unconfined") {
+                surface.unconfined += trimmed.matches("#[unconfined").count();
+            }
+            if trimmed.contains("unsafe {") || trimmed.contains("unsafe fn ") || trimmed.starts_with("unsafe ") {
+                surface.unsafe_blocks += 1;
+            }
+            if trimmed.contains("extern \"") || trimmed.contains("extern {") {
+                surface.extern_decls += 1;
+            }
+        }
+    }
+    surface.pure_total =
+        surface.unconfined == 0 && surface.unsafe_blocks == 0 && surface.extern_decls == 0;
+    surface
+}
+
 #[derive(Debug, Clone, serde::Serialize)]
 struct TreeNode {
     name: String,
@@ -1933,14 +2036,26 @@ struct TreeNode {
     axioms: usize,
     proof_holes: usize,
     compiler_sha256: Option<String>,
+    io_surface: IoSurface,
     dedup: bool,
     dependencies: Vec<TreeNode>,
 }
 
+type TreeFactTuple = (
+    String,
+    String,
+    bool,
+    usize,
+    usize,
+    Option<String>,
+    String,
+    IoSurface,
+);
+
 fn build_tree_node(
     name: &str,
     resolution: &lockfile::Resolution,
-    facts_by_name: &std::collections::BTreeMap<String, (String, String, bool, usize, usize, Option<String>, String)>,
+    facts_by_name: &std::collections::BTreeMap<String, TreeFactTuple>,
     depth: usize,
     max_depth: Option<usize>,
     visited: &mut std::collections::BTreeSet<String>,
@@ -1949,10 +2064,8 @@ fn build_tree_node(
     let version = entry
         .map(|e| e.version.clone())
         .unwrap_or_else(|| "0.0.0".to_string());
-    let (tier, spec_compliance, proved, axioms, proof_holes, compiler_sha256, kind) = facts_by_name
-        .get(name)
-        .cloned()
-        .unwrap_or_else(|| {
+    let (tier, spec_compliance, proved, axioms, proof_holes, compiler_sha256, kind, io_surface) =
+        facts_by_name.get(name).cloned().unwrap_or_else(|| {
             (
                 entry
                     .map(|e| if e.proved { "proved".to_string() } else { "unproved".to_string() })
@@ -1963,6 +2076,10 @@ fn build_tree_node(
                 entry.map(|e| e.proof_holes as usize).unwrap_or(0),
                 entry.and_then(|e| e.compiler_sha256.clone()),
                 "library".to_string(),
+                IoSurface {
+                    pure_total: true,
+                    ..Default::default()
+                },
             )
         });
     let already = !visited.insert(name.to_string());
@@ -1995,12 +2112,13 @@ fn build_tree_node(
         axioms,
         proof_holes,
         compiler_sha256,
+        io_surface,
         dedup: already,
         dependencies: children,
     }
 }
 
-fn format_tree_badge(node: &TreeNode) -> String {
+fn format_tree_badge(node: &TreeNode, show_io: bool) -> String {
     let badge = if !node.proved {
         "✘ unproved"
     } else if node.tier == "full_spec" {
@@ -2016,9 +2134,28 @@ fn format_tree_badge(node: &TreeNode) -> String {
         .filter(|s| !s.is_empty())
         .map(|s| format!(", sha:{}", &s[..s.len().min(8)]))
         .unwrap_or_default();
+    let io_part = if show_io {
+        if node.io_surface.pure_total {
+            " [io:pure]".to_string()
+        } else {
+            let mut tags = Vec::new();
+            if node.io_surface.unconfined > 0 {
+                tags.push(format!("unconfined={}", node.io_surface.unconfined));
+            }
+            if node.io_surface.unsafe_blocks > 0 {
+                tags.push(format!("unsafe={}", node.io_surface.unsafe_blocks));
+            }
+            if node.io_surface.extern_decls > 0 {
+                tags.push(format!("extern={}", node.io_surface.extern_decls));
+            }
+            format!(" [io:{}]", tags.join(","))
+        }
+    } else {
+        String::new()
+    };
     let dedup_part = if node.dedup { " (*)" } else { "" };
     format!(
-        "{} v{} [{} {}, {} axioms, {} holes{}]{}",
+        "{} v{} [{} {}, {} axioms, {} holes{}]{}{}",
         node.name,
         node.version,
         badge,
@@ -2026,22 +2163,23 @@ fn format_tree_badge(node: &TreeNode) -> String {
         node.axioms,
         node.proof_holes,
         sha_part,
+        io_part,
         dedup_part
     )
 }
 
-fn print_tree_children(nodes: &[TreeNode], prefix: &str) {
+fn print_tree_children(nodes: &[TreeNode], prefix: &str, show_io: bool) {
     let n = nodes.len();
     for (idx, node) in nodes.iter().enumerate() {
         let is_last = idx + 1 == n;
         let branch = if is_last { "└── " } else { "├── " };
-        println!("{}{}{}", prefix, branch, format_tree_badge(node));
+        println!("{}{}{}", prefix, branch, format_tree_badge(node, show_io));
         let next_prefix = format!("{}{}", prefix, if is_last { "    " } else { "│   " });
-        print_tree_children(&node.dependencies, &next_prefix);
+        print_tree_children(&node.dependencies, &next_prefix, show_io);
     }
 }
 
-fn cmd_tree(max_depth: Option<usize>, json: bool) -> Result<()> {
+fn cmd_tree(max_depth: Option<usize>, show_io: bool, json: bool) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
     let m = Manifest::load(&root)?;
@@ -2088,7 +2226,11 @@ fn cmd_tree(max_depth: Option<usize>, json: bool) -> Result<()> {
             .as_ref()
             .map(|f| f.kind.clone())
             .unwrap_or_else(|| "library".to_string());
-        facts_by_name.insert(dep_name, (tier, spec_str, proved, axioms, holes, csha, kind));
+        let io_surface = scan_io_surface(&dep_dir);
+        facts_by_name.insert(
+            dep_name,
+            (tier, spec_str, proved, axioms, holes, csha, kind, io_surface),
+        );
     }
 
     let root_spec = spec_strength::analyze_crate_spec_strength(&root);
@@ -2120,6 +2262,7 @@ fn cmd_tree(max_depth: Option<usize>, json: bool) -> Result<()> {
         axioms: 0,
         proof_holes: 0,
         compiler_sha256: active_compiler_sha256_opt(),
+        io_surface: scan_io_surface(&root),
         dedup: false,
         dependencies: children,
     };
@@ -2136,14 +2279,97 @@ fn cmd_tree(max_depth: Option<usize>, json: bool) -> Result<()> {
     } else {
         println!(
             "{} (policy: {})",
-            format_tree_badge(&root_node),
+            format_tree_badge(&root_node, show_io),
             m.policy.level.as_str()
         );
         if root_node.dependencies.is_empty() {
             println!("└── (no dependencies)");
         } else {
-            print_tree_children(&root_node.dependencies, "");
+            print_tree_children(&root_node.dependencies, "", show_io);
         }
+    }
+    Ok(())
+}
+
+fn cmd_lemmas(query: &str, scope_str: &str, limit: usize, json: bool) -> Result<()> {
+    let scope = lemmas::LemmaScope::parse(scope_str).ok_or_else(|| {
+        anyhow::anyhow!(
+            "invalid --scope `{}` (expected one of: all, toolchain, local, deps)",
+            scope_str
+        )
+    })?;
+    let cwd = std::env::current_dir()?;
+    let report = lemmas::search_lemmas(&cwd, query, scope, limit);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "maraca lemmas: {} match(es) across {} indexed declarations (scope: {})",
+        report.total_matched, report.total_indexed, report.scope
+    );
+    if report.results.is_empty() {
+        println!("  (no matching exported AnTT declarations)");
+        return Ok(());
+    }
+    for (idx, item) in report.results.iter().enumerate() {
+        println!(
+            "\n{}. [{} · {}] {}::{}",
+            idx + 1,
+            item.scope,
+            item.kind,
+            item.module,
+            item.name
+        );
+        println!("   {}", item.import_stmt);
+        println!("   : {}", item.signature);
+    }
+    if report.total_matched > report.results.len() {
+        println!(
+            "\n… showing {} of {} matches (pass --limit {} to view more)",
+            report.results.len(),
+            report.total_matched,
+            report.total_matched
+        );
+    }
+    Ok(())
+}
+
+fn cmd_impact(members: &[String], json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let report = workspace::compute_impact(&root, members)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "maraca impact: {}/{} workspace member(s) require re-verification ({} skipped)",
+        report.verify_order.len(),
+        report.total_members,
+        report.skipped.len()
+    );
+    println!("  changed : {}", report.changed.join(", "));
+    if report.affected.is_empty() {
+        println!("  affected: (none — leaf crate)");
+    } else {
+        println!("  affected: {}", report.affected.join(", "));
+    }
+    println!("\nTopological re-verification order:");
+    for (idx, node) in report.verify_order.iter().enumerate() {
+        let why = if node.direct_trigger {
+            "changed".to_string()
+        } else {
+            format!("depends on {}", node.triggered_by.join(", "))
+        };
+        println!(
+            "  {}. {} v{} [{}] ({})",
+            idx + 1,
+            node.name,
+            node.version,
+            node.kind,
+            why
+        );
     }
     Ok(())
 }

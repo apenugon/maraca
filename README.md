@@ -235,7 +235,9 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | `maraca run [-- <args>]` | — | Build and run the binary program (prints program output only unless `-v`) |
 | `maraca verify [--workspace] [--recheck-core] [--mutate]` | `shake` | Check proofs, audit axioms/holes, optional `antt-core` recheck & proof mutation testing, run tests, print Certificate |
 | `maraca audit [--online] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength & mutation guard (`schema_version: 1` JSON) + online yank/SHA provenance check |
-| `maraca tree [--depth <N>] [--json]` | — | Display the resolved transitive dependency tree with verification tier badges (`★ full_spec`, `✔ proved`), axiom/hole counts, and compiler SHA pins |
+| `maraca tree [--depth <N>] [--io] [--json]` | — | Display the resolved transitive dependency tree with verification tier badges (`★ full_spec`, `✔ proved`), axiom/hole counts, compiler SHA pins, and optional I/O surface (`--io`) |
+| `maraca lemmas [query] [--scope <S>] [--limit <N>] [--json]` | — | Search exported AnTT lemmas, theorems, and specs across the Rattle toolchain (`std.*`, `native.*`, `Rattle.core.*`), deps, and local crate with copy-pasteable `from … use …` imports |
+| `maraca impact <member...> [--json]` | — | Reverse-DAG workspace impact analysis: compute all downstream workspace crates affected by changes in topological re-verification order |
 | `maraca plan [--json]` | — | Compute deterministic parallel `[workspace]` build waves for CI and AI agent swarms |
 | `maraca update [--dry-run]` | — | Proof-Checked SemVer dependency upgrade with automatic contract-weakening rejection |
 | `maraca diff <pkg> <v1> <v2> [--fail-on-weakening]` | — | Semantic contract diff across versions (detects weakened `ensures` / tightened `requires`) |
