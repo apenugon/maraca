@@ -412,8 +412,10 @@ fn classify_single_clause(
     is_empty_init_or_clear: bool,
     shape_only_specs: &BTreeSet<String>,
 ) -> ClauseGrade {
-    // 1. Check `elim ... [ ... ]` clauses.
-    if clause.contains("elim ") && clause.contains('[') {
+    // 1. Check top-level propositional `elim ... [ ... ]` clauses.
+    // Value-level equalities like `result ≡ elim level [ | Permissive ↦ true | ... ]`
+    // return a Bool/value (not vacuous `⊤`) and fall through to equality grading below.
+    if clause.trim_start().starts_with("elim ") && clause.contains('[') {
         // One-sided `| Err _ ↦ ⊤` or `| None ↦ ⊤` is an escape hatch that lets a
         // broken implementation trivially return Err/None for every input!
         if has_top_elim_arm(clause) {
@@ -860,5 +862,14 @@ blake3_compress_spec cv m c l f = bit_xor (get_or cv 0 0) l ∷ []
             &shape,
         );
         assert_eq!(r_vac.strength, ContractStrength::Vacuous);
+
+        // 7. Value-level `result ≡ elim ... [ | Permissive ↦ true | ... ]` -> FullSpec (Bool value, not vacuous ⊤!)
+        let r_val_elim = grade_pub_fn_decl(
+            "src/lib.rt",
+            "evaluate_dep_trust",
+            "#[total]\npub fn evaluate_dep_trust(level: TrustLevel) -> bool\n  ensures { result ≡ elim level [ | TrustLevel.Strict ↦ strict_b | TrustLevel.Permissive ↦ true ] }",
+            &shape,
+        );
+        assert_eq!(r_val_elim.strength, ContractStrength::FullSpec);
     }
 }

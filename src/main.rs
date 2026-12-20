@@ -282,7 +282,7 @@ enum Command {
         /// Audit every member in `[workspace]`
         #[arg(long)]
         workspace: bool,
-        /// Override trust policy level (strict, full_functional, used_functional, proved, permissive)
+        /// Override trust policy level (strict, full_spec, full_functional, used_functional, proved, permissive)
         #[arg(long)]
         level: Option<String>,
         /// Check locked versions online against maraca.dev for yanks, SHA-256, and compiler provenance
