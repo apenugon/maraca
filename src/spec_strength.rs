@@ -849,16 +849,79 @@ fn return_type_has_non_unit_payload(ret_type: &str) -> bool {
     false
 }
 
+fn extract_elim_result_arms(clause: &str) -> Vec<String> {
+    let idx = clause
+        .find("elim result")
+        .or_else(|| clause.find("elim (result"));
+    let Some(start_kw) = idx else {
+        return vec![];
+    };
+    let after = &clause[start_kw..];
+    let Some(rel_open) = after.find('[') else {
+        return vec![];
+    };
+    let bytes = after.as_bytes();
+    let mut depth = 0usize;
+    let mut arms = Vec::new();
+    let mut cur_start = rel_open + 1;
+    let mut i = rel_open;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'[' => depth += 1,
+            b']' => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    let seg = after[cur_start..i].trim();
+                    if !seg.is_empty() {
+                        arms.push(seg.to_string());
+                    }
+                    break;
+                }
+            }
+            b'|' if depth == 1 => {
+                let seg = after[cur_start..i].trim();
+                if !seg.is_empty() {
+                    arms.push(seg.to_string());
+                }
+                cur_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    arms
+}
+
+fn strip_reflexive_tautologies(expr: &str) -> String {
+    let mut kept = Vec::new();
+    for part in expr.split(|c| c == '×' || c == '∧') {
+        let p = part.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        let is_refl = p
+            .split_once(" ≡ ")
+            .or_else(|| p.split_once(" == "))
+            .map(|(l, r)| l.trim() == r.trim())
+            .unwrap_or(false);
+        if !is_refl {
+            kept.push(part);
+        }
+    }
+    kept.join(" × ")
+}
+
 fn elim_ignores_payload(clause: &str, takes_mut_self: bool) -> Option<String> {
-    if !clause.contains("elim result") && !clause.contains("elim (result") {
+    let arms = extract_elim_result_arms(clause);
+    if arms.is_empty() {
         return None;
     }
-    for arm in clause.split('|').skip(1) {
+    for arm in arms {
         let Some((lhs_raw, rhs_raw)) = arm.split_once('↦').or_else(|| arm.split_once("=>")) else {
             continue;
         };
         let lhs = lhs_raw.trim();
-        let rhs = rhs_raw.trim().trim_end_matches(']').trim();
+        let rhs = rhs_raw.trim();
+        if matches!(rhs, "⊥" | "false" | "False" | "Void" | "Empty") {
+            continue;
+        }
         let rest_opt = lhs
             .strip_prefix("Ok ")
             .or_else(|| lhs.strip_prefix("ok "))
@@ -879,8 +942,9 @@ fn elim_ignores_payload(clause: &str, takes_mut_self: bool) -> Option<String> {
             .filter(|s| !s.is_empty() && *s != "_")
             .collect();
         if !binders.is_empty() {
-            let any_used = binders.iter().any(|b| ident_occurs_in(rhs, b));
-            let mutates_self = takes_mut_self && rhs.contains("self.new");
+            let rhs_substantive = strip_reflexive_tautologies(rhs);
+            let any_used = binders.iter().any(|b| ident_occurs_in(&rhs_substantive, b));
+            let mutates_self = takes_mut_self && rhs_substantive.contains("self.new");
             if !any_used && !mutates_self {
                 return Some(format!(
                     "payload-ignoring contract (`Ok {pat}` / `Some {pat}` never constrains the returned value)"
