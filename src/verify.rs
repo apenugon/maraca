@@ -299,6 +299,7 @@ pub fn recheck_with_antt_core(
     let mut summary = String::new();
     for f in &oantt_files {
         let out = Command::new(&core_bin)
+            .args(["--kernel", "proved", "--allow-native-ext", "nat,list,char,string"])
             .arg(f)
             .output()
             .with_context(|| format!("running {} {}", core_bin.display(), f.display()))?;
