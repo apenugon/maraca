@@ -34,6 +34,7 @@ mod native;
 mod planner;
 mod registry;
 mod spec_strength;
+mod tlog;
 mod toolchain;
 mod verify;
 mod workspace;
@@ -97,6 +98,9 @@ enum Command {
         /// Package name (defaults to the directory name)
         #[arg(long)]
         name: Option<String>,
+        /// Also write `.github/workflows/maraca-publish.yml` for secretless GitHub OIDC publishing
+        #[arg(long)]
+        ci: bool,
     },
     /// Add a dependency to maraca.toml
     Add {
@@ -126,6 +130,12 @@ enum Command {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
+        /// Minimum release age in hours before auto-selecting latest version (overrides `[policy].cooldown_hours`)
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Bypass supply-chain cooldown policy for this command
+        #[arg(long)]
+        ignore_cooldown: bool,
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
@@ -453,6 +463,9 @@ enum Command {
         /// Bearer token (also reads MARACA_TOKEN env var)
         #[arg(long)]
         token: Option<String>,
+        /// Authenticate via GitHub Actions OIDC (zero stored secrets; requires `id-token: write`)
+        #[arg(long)]
+        oidc: bool,
         /// Project directory (defaults to cwd)
         #[arg(long)]
         dir: Option<PathBuf>,
@@ -514,6 +527,70 @@ enum Command {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+    },
+    /// Cryptographically verify Ed25519 checkpoints and RFC 6962 Merkle inclusion proofs against the public transparency log
+    VerifyLog {
+        /// Optional `name@version` to verify (if omitted, verifies every registry package in `maraca.lock`)
+        spec: Option<String>,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON verification report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Manage GitHub Actions OIDC trusted publishers for secretless CI publishing
+    Trust {
+        #[command(subcommand)]
+        command: TrustCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum TrustCommand {
+    /// Link a GitHub repository (and optional workflow/environment) as a trusted publisher for a seed
+    Add {
+        /// Seed name
+        seed: String,
+        /// GitHub repository in `owner/repo` format
+        #[arg(long)]
+        repo: String,
+        /// Optional workflow filename (e.g. `maraca-publish.yml`)
+        #[arg(long, default_value = "")]
+        workflow: String,
+        /// Optional GitHub Actions deployment environment (e.g. `production`)
+        #[arg(long, default_value = "")]
+        environment: String,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Bearer token
+        #[arg(long)]
+        token: Option<String>,
+    },
+    /// List trusted publishers configured for a seed
+    List {
+        /// Seed name
+        seed: String,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove a trusted publisher rule by ID
+    Remove {
+        /// Seed name
+        seed: String,
+        /// Rule ID (from `maraca trust list <seed>`)
+        id: i64,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Bearer token
+        #[arg(long)]
+        token: Option<String>,
     },
 }
 
@@ -649,9 +726,9 @@ fn run_cli() -> Result<()> {
     });
     match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
-        Command::Init { bin, lib, root, name } => cmd_init(bin, lib, root, name.as_deref()),
-        Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, json } => {
-            cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, json)
+        Command::Init { bin, lib, root, name, ci } => cmd_init(bin, lib, root, name.as_deref(), ci),
+        Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, cooldown, ignore_cooldown, json } => {
+            cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
         Command::Remove { name } => cmd_remove(&name),
         Command::Install { spec, registry, bin_dir, force, verbose } => {
@@ -773,13 +850,13 @@ fn run_cli() -> Result<()> {
         }
         Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
         Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
-        Command::Publish { workspace, registry, token, dir, skip_verify, rattle_dir, json } => {
+        Command::Publish { workspace, registry, token, oidc, dir, skip_verify, rattle_dir, json } => {
             if workspace {
                 run_over_workspace(|member_dir| {
-                    cmd_publish(&registry, &token, Some(member_dir), skip_verify, rattle_dir.as_deref(), json)
+                    cmd_publish(&registry, &token, oidc, Some(member_dir), skip_verify, rattle_dir.as_deref(), json)
                 })
             } else {
-                cmd_publish(&registry, &token, dir.as_deref(), skip_verify, rattle_dir.as_deref(), json)
+                cmd_publish(&registry, &token, oidc, dir.as_deref(), skip_verify, rattle_dir.as_deref(), json)
             }
         }
         Command::Yank { name, version, registry, token } => {
@@ -802,6 +879,20 @@ fn run_cli() -> Result<()> {
         Command::Whoami { registry } => cmd_whoami(&registry),
         Command::Doctor { json } => cmd_doctor(json),
         Command::Lock { check, json } => cmd_lock(check, json),
+        Command::VerifyLog { spec, registry, json } => {
+            cmd_verify_log(spec.as_deref(), &registry, json)
+        }
+        Command::Trust { command } => match command {
+            TrustCommand::Add { seed, repo, workflow, environment, registry, token } => {
+                cmd_trust_add(&seed, &repo, &workflow, &environment, &registry, &token)
+            }
+            TrustCommand::List { seed, registry, json } => {
+                cmd_trust_list(&seed, &registry, json)
+            }
+            TrustCommand::Remove { seed, id, registry, token } => {
+                cmd_trust_remove(&seed, id, &registry, &token)
+            }
+        },
     }
 }
 
@@ -974,7 +1065,7 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> {
+fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool) -> Result<()> {
     let kind = project_kind(bin, lib, root);
     let cwd = std::env::current_dir().context("reading cwd")?;
     let default_name = cwd
@@ -993,6 +1084,10 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> 
         );
     }
     if manifest::manifest_path(&cwd).is_some() {
+        if ci {
+            write_oidc_ci_workflow(&cwd, seed_name)?;
+            return Ok(());
+        }
         bail!("maraca.toml (or Seed.toml) already exists in {}", cwd.display());
     }
     let m = Manifest::new(seed_name, kind);
@@ -1003,6 +1098,46 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>) -> Result<()> 
         println!("  {}", p.display());
     }
     println!("  maraca.toml");
+    if ci {
+        write_oidc_ci_workflow(&cwd, seed_name)?;
+    }
+    Ok(())
+}
+
+fn write_oidc_ci_workflow(root: &Path, seed_name: &str) -> Result<()> {
+    let wf_dir = root.join(".github").join("workflows");
+    fs::create_dir_all(&wf_dir)?;
+    let wf_path = wf_dir.join("maraca-publish.yml");
+    let yaml = format!(
+        r#"name: Publish {seed_name} to maraca.dev
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install maraca CLI & Rattle toolchain
+        run: |
+          curl -fsSL https://maraca.dev/install.sh | sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          maraca toolchain install 0.1.0
+      - name: Verify & publish via GitHub OIDC (no stored secrets)
+        run: maraca publish --oidc
+"#
+    );
+    fs::write(&wf_path, yaml).with_context(|| format!("writing {}", wf_path.display()))?;
+    println!("  .github/workflows/maraca-publish.yml (GitHub Actions secretless OIDC)");
+    println!("  Next: link your repo once with `maraca trust add {seed_name} --repo <owner/repo> --workflow maraca-publish.yml`");
     Ok(())
 }
 
@@ -1020,6 +1155,8 @@ fn cmd_add(
     branch: Option<&str>,
     subdir: Option<&str>,
     registry_flag: &Option<String>,
+    cooldown_flag: Option<u64>,
+    ignore_cooldown: bool,
     json: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
@@ -1086,8 +1223,48 @@ fn cmd_add(
         let detail = reg
             .seed_detail(name)
             .with_context(|| format!("seed `{}` not found at {}", name, registry_url))?;
-        let version = version
-            .unwrap_or_else(|| detail.latest_version.clone());
+        let effective_cooldown = if ignore_cooldown {
+            0
+        } else {
+            cooldown_flag.unwrap_or(m.policy.cooldown_hours)
+        };
+        let version = match version {
+            Some(pinned) => pinned,
+            None => {
+                if effective_cooldown > 0 {
+                    let now = Utc::now();
+                    let mut sorted = detail.versions.clone();
+                    sorted.sort_by(|a, b| {
+                        match (semver::Version::parse(&a.version), semver::Version::parse(&b.version)) {
+                            (Ok(pa), Ok(pb)) => pb.cmp(&pa),
+                            _ => b.version.cmp(&a.version),
+                        }
+                    });
+                    if let Some(eligible) = sorted.iter().find(|v| {
+                        registry::cooldown_age_if_blocked(&v.published_at, effective_cooldown, now).is_none()
+                    }) {
+                        eligible.version.clone()
+                    } else {
+                        let newest = sorted.first();
+                        let age_desc = newest
+                            .and_then(|v| registry::cooldown_age_if_blocked(&v.published_at, effective_cooldown, now))
+                            .map(|h| format!("{:.1}h old", h))
+                            .unwrap_or_else(|| "recently published".to_string());
+                        bail!(
+                            "supply-chain cooldown policy ({}h) blocked `{}`@{} ({}): no older release outside cooldown. Pin explicitly (`maraca add {}@{}`) or pass `--ignore-cooldown`.",
+                            effective_cooldown,
+                            name,
+                            detail.latest_version,
+                            age_desc,
+                            name,
+                            detail.latest_version
+                        );
+                    }
+                } else {
+                    detail.latest_version.clone()
+                }
+            }
+        };
         if !detail.versions.iter().any(|v| v.version == version) {
             bail!(
                 "seed `{}` has no version {} (available: {})",
@@ -3358,6 +3535,7 @@ fn cmd_bench(
 fn cmd_publish(
     registry_flag: &Option<String>,
     token_flag: &Option<String>,
+    oidc: bool,
     dir: Option<&Path>,
     skip_verify: bool,
     _rattle_dir_flag: Option<&Path>,
@@ -3383,7 +3561,23 @@ fn cmd_publish(
     }
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-    let token = registry::resolve_token(token_flag.as_deref(), Some(&config));
+    let token = if oidc {
+        let audience = std::env::var("MARACA_OIDC_AUDIENCE").unwrap_or_else(|_| url.clone());
+        let jwt = registry::request_github_actions_oidc_jwt(&audience)?;
+        let anon_reg = registry::Registry::new(&url, None);
+        let ex = anon_reg
+            .exchange_github_oidc(&jwt, &m.seed.name)
+            .with_context(|| format!("exchanging GitHub Actions OIDC JWT at {url}"))?;
+        if !json {
+            println!(
+                "authenticated via GitHub Actions OIDC ({}, expires {})",
+                ex.repository, ex.expires_at
+            );
+        }
+        Some(ex.token)
+    } else {
+        registry::resolve_token(token_flag.as_deref(), Some(&config))
+    };
 
     // 1. Verify first (unless skipped).
     let mut verification = if skip_verify {
@@ -3862,6 +4056,166 @@ fn cmd_export_header(out: Option<&Path>) -> Result<()> {
     } else {
         print!("{}", header);
     }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// verify-log (Ed25519 signed checkpoints + RFC 6962 Merkle inclusion proofs)
+// ---------------------------------------------------------------------------
+
+fn cmd_verify_log(spec: Option<&str>, registry_flag: &Option<String>, json: bool) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, config.token.clone());
+
+    let cp = reg
+        .log_checkpoint()
+        .with_context(|| format!("fetching signed checkpoint from {url}"))?;
+    tlog::verify_checkpoint(&cp)?;
+
+    let targets: Vec<(String, String, Option<String>)> = if let Some(s) = spec {
+        let (name, ver_opt) = split_spec(s);
+        let ver = match ver_opt {
+            Some(v) => v,
+            None => reg.seed_detail(name)?.latest_version,
+        };
+        vec![(name.to_string(), ver, None)]
+    } else {
+        let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+            .context("pass `name@version` or run inside a project with `maraca.lock`")?;
+        let lock = manifest::Lockfile::load(&root)?;
+        lock.seed
+            .iter()
+            .filter(|e| e.source.as_str().starts_with("registry+"))
+            .map(|e| (e.name.clone(), e.version.clone(), Some(e.checksum.clone())))
+            .collect()
+    };
+
+    let mut verified_rows: Vec<serde_json::Value> = Vec::new();
+    for (name, version, expected_sha) in &targets {
+        let proof_resp = reg
+            .log_proof_for_seed(name, version)
+            .with_context(|| format!("fetching Merkle inclusion proof for {name}@{version}"))?;
+        tlog::verify_log_proof_response(&proof_resp, expected_sha.as_deref())
+            .with_context(|| format!("verifying transparency log inclusion for {name}@{version}"))?;
+        verified_rows.push(serde_json::json!({
+            "seed": name,
+            "version": version,
+            "log_seq": proof_resp.entry.seq,
+            "published_at": proof_resp.entry.ts,
+            "actor": proof_resp.entry.actor,
+            "sha256": proof_resp.entry.sha256,
+            "proof_steps": proof_resp.proof.steps.len(),
+            "tree_size": proof_resp.checkpoint.tree_size,
+            "root_hash": proof_resp.checkpoint.root_hash,
+            "verified": true,
+        }));
+    }
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "registry": url,
+                "checkpoint": cp,
+                "verified_packages": verified_rows,
+            }))?
+        );
+    } else {
+        println!(
+            "✓ Ed25519 checkpoint verified ({}, tree_size={}, key_id={}, root={}...)",
+            cp.origin,
+            cp.tree_size,
+            cp.key_id,
+            &cp.root_hash[..16.min(cp.root_hash.len())]
+        );
+        for row in &verified_rows {
+            println!(
+                "  ✓ {}@{} included at log #{} ({} Merkle steps, sha256={}..., actor={})",
+                row["seed"].as_str().unwrap_or(""),
+                row["version"].as_str().unwrap_or(""),
+                row["log_seq"],
+                row["proof_steps"],
+                &row["sha256"].as_str().unwrap_or("")[..12.min(row["sha256"].as_str().unwrap_or("").len())],
+                row["actor"].as_str().unwrap_or(""),
+            );
+        }
+        if verified_rows.is_empty() {
+            println!("  (no registry packages in maraca.lock to check; checkpoint signature is valid)");
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// trust (GitHub Actions OIDC trusted publishers)
+// ---------------------------------------------------------------------------
+
+fn cmd_trust_add(
+    seed: &str,
+    repo: &str,
+    workflow: &str,
+    environment: &str,
+    registry_flag: &Option<String>,
+    token_flag: &Option<String>,
+) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let token = registry::resolve_token(token_flag.as_deref(), Some(&config))
+        .context("authentication required — run `maraca login` or pass --token")?;
+    let reg = registry::Registry::new(&url, Some(token));
+    let rule = reg.add_trusted_publisher(seed, repo, workflow, environment)?;
+    println!(
+        "✓ Trusted publisher #{} added for `{}`: github:{} (workflow: {}, env: {})",
+        rule.id,
+        rule.seed_name,
+        rule.repository,
+        if rule.workflow.is_empty() { "*" } else { &rule.workflow },
+        if rule.environment.is_empty() { "*" } else { &rule.environment }
+    );
+    Ok(())
+}
+
+fn cmd_trust_list(seed: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, config.token.clone());
+    let resp = reg.list_trusted_publishers(seed)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&resp)?);
+    } else if resp.trusted_publishers.is_empty() {
+        println!("No trusted publishers configured for `{}`.", seed);
+    } else {
+        println!("Trusted publishers for `{}`:", seed);
+        for r in resp.trusted_publishers {
+            println!(
+                "  #{}  {}:{}  workflow={}  env={}  (added {})",
+                r.id,
+                r.provider,
+                r.repository,
+                if r.workflow.is_empty() { "*" } else { &r.workflow },
+                if r.environment.is_empty() { "*" } else { &r.environment },
+                r.created_at
+            );
+        }
+    }
+    Ok(())
+}
+
+fn cmd_trust_remove(
+    seed: &str,
+    id: i64,
+    registry_flag: &Option<String>,
+    token_flag: &Option<String>,
+) -> Result<()> {
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let token = registry::resolve_token(token_flag.as_deref(), Some(&config))
+        .context("authentication required — run `maraca login` or pass --token")?;
+    let reg = registry::Registry::new(&url, Some(token));
+    reg.delete_trusted_publisher(seed, id)?;
+    println!("✓ Removed trusted publisher #{} from `{}`.", id, seed);
     Ok(())
 }
 

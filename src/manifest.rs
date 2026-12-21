@@ -138,6 +138,10 @@ fn is_false(b: &bool) -> bool {
     !*b
 }
 
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
+}
+
 /// Verification trust level enforced by `[policy]` (or `[audit]`) in `maraca.toml`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -231,6 +235,10 @@ pub struct AuditPolicy {
     /// Deny vacuous/trivial contracts such as `ensures { true }` / `ensures { ⊤ }` / `requires { false }`.
     #[serde(default, alias = "deny-vacuous", skip_serializing_if = "is_false")]
     pub deny_vacuous: bool,
+    /// Supply-chain cooldown in hours: reject unpinned registry versions published more recently
+    /// than `cooldown_hours` ago (0 = disabled; e.g. `72` for a 3-day cooldown).
+    #[serde(default, alias = "cooldown-hours", skip_serializing_if = "is_zero_u64")]
+    pub cooldown_hours: u64,
 }
 
 impl Default for AuditPolicy {
@@ -247,6 +255,7 @@ impl Default for AuditPolicy {
             deny_unsafe: false,
             deny_unconfined: false,
             deny_vacuous: false,
+            cooldown_hours: 0,
         }
     }
 }

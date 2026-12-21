@@ -91,9 +91,42 @@ pub struct SeedVersionDetail {
     #[serde(default)]
     pub sha256: String,
     #[serde(default)]
+    pub published_at: String,
+    #[serde(default)]
     pub dependencies: Vec<DepSummary>,
     #[serde(default)]
     pub verification: Option<Verification>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TrustedPublisher {
+    pub id: i64,
+    pub seed_name: String,
+    pub provider: String,
+    pub repository: String,
+    #[serde(default)]
+    pub workflow: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TrustedPublishersResponse {
+    pub seed: String,
+    #[serde(default)]
+    pub trusted_publishers: Vec<TrustedPublisher>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct OidcExchangeResponse {
+    pub token: String,
+    pub expires_at: String,
+    pub provider: String,
+    pub repository: String,
+    #[serde(default)]
+    pub allowed_seeds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -608,6 +641,163 @@ impl Registry {
         }
         Ok(bytes)
     }
+
+    // ---------- Signed Transparency Log ----------
+
+    pub fn log_checkpoint(&self) -> Result<crate::tlog::SignedCheckpoint> {
+        let url = format!("{}/api/v1/log/checkpoint", self.base);
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {url}"))?;
+        resp.into_json()
+            .context("parsing signed log checkpoint JSON")
+    }
+
+    pub fn log_proof_for_seed(
+        &self,
+        name: &str,
+        version: &str,
+    ) -> Result<crate::tlog::LogProofResponse> {
+        let url = format!(
+            "{}/api/v1/log/proof/{}/{}",
+            self.base,
+            urlencode(name),
+            urlencode(version)
+        );
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {url}"))?;
+        resp.into_json().context("parsing log inclusion proof JSON")
+    }
+
+    // ---------- Trusted Publishers & GitHub Actions OIDC ----------
+
+    pub fn list_trusted_publishers(&self, seed: &str) -> Result<TrustedPublishersResponse> {
+        let url = format!(
+            "{}/api/v1/seeds/{}/trusted-publishers",
+            self.base,
+            urlencode(seed)
+        );
+        let resp = self
+            .agent
+            .get(&url)
+            .call()
+            .with_context(|| format!("GET {url}"))?;
+        resp.into_json()
+            .context("parsing trusted publishers JSON")
+    }
+
+    pub fn add_trusted_publisher(
+        &self,
+        seed: &str,
+        repository: &str,
+        workflow: &str,
+        environment: &str,
+    ) -> Result<TrustedPublisher> {
+        let url = format!(
+            "{}/api/v1/seeds/{}/trusted-publishers",
+            self.base,
+            urlencode(seed)
+        );
+        let mut req = self.agent.post(&url);
+        if let Some(t) = &self.token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        let body = serde_json::json!({
+            "provider": "github",
+            "repository": repository,
+            "workflow": workflow,
+            "environment": environment,
+        });
+        let resp = req
+            .send_json(body)
+            .with_context(|| format!("POST {url}"))?;
+        resp.into_json()
+            .context("parsing created trusted publisher JSON")
+    }
+
+    pub fn delete_trusted_publisher(&self, seed: &str, id: i64) -> Result<()> {
+        let url = format!(
+            "{}/api/v1/seeds/{}/trusted-publishers/{}",
+            self.base,
+            urlencode(seed),
+            id
+        );
+        let mut req = self.agent.delete(&url);
+        if let Some(t) = &self.token {
+            req = req.set("Authorization", &format!("Bearer {t}"));
+        }
+        req.call().with_context(|| format!("DELETE {url}"))?;
+        Ok(())
+    }
+
+    /// Exchange a GitHub Actions OIDC JWT for a short-lived (15-min) scoped maraca publish token.
+    pub fn exchange_github_oidc(&self, jwt: &str, seed: &str) -> Result<OidcExchangeResponse> {
+        let url = format!("{}/api/v1/auth/oidc/github", self.base);
+        let body = serde_json::json!({
+            "token": jwt,
+            "seed": seed,
+        });
+        let resp = self
+            .agent
+            .post(&url)
+            .send_json(body)
+            .with_context(|| format!("POST {url}"))?;
+        resp.into_json().context("parsing OIDC token exchange JSON")
+    }
+}
+
+/// Request a fresh GitHub Actions OIDC JWT from the Actions runtime environment.
+pub fn request_github_actions_oidc_jwt(audience: &str) -> Result<String> {
+    let req_url = std::env::var("ACTIONS_ID_TOKEN_REQUEST_URL").context(
+        "ACTIONS_ID_TOKEN_REQUEST_URL not set — run inside GitHub Actions with `permissions: id-token: write`",
+    )?;
+    let req_tok = std::env::var("ACTIONS_ID_TOKEN_REQUEST_TOKEN").context(
+        "ACTIONS_ID_TOKEN_REQUEST_TOKEN not set — ensure `permissions: id-token: write` is set in your workflow",
+    )?;
+    let sep = if req_url.contains('?') { '&' } else { '?' };
+    let full_url = format!("{req_url}{sep}audience={}", urlencode(audience));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(std::time::Duration::from_secs(15))
+        .build();
+    let resp = agent
+        .get(&full_url)
+        .set("Authorization", &format!("Bearer {req_tok}"))
+        .call()
+        .with_context(|| format!("requesting GitHub Actions OIDC JWT from {req_url}"))?;
+    let val: serde_json::Value = resp
+        .into_json()
+        .context("parsing GitHub Actions OIDC response JSON")?;
+    let jwt = val["value"]
+        .as_str()
+        .context("GitHub Actions OIDC response missing `value` JWT")?;
+    Ok(jwt.to_string())
+}
+
+/// Check if a version's `published_at` RFC3339 timestamp falls inside `cooldown_hours`.
+/// Returns `Some(age_hours)` if the version is TOO NEW (violates cooldown), or `None` if safe.
+pub fn cooldown_age_if_blocked(
+    published_at: &str,
+    cooldown_hours: u64,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<f64> {
+    if cooldown_hours == 0 || published_at.trim().is_empty() {
+        return None;
+    }
+    let Ok(pub_dt) = chrono::DateTime::parse_from_rfc3339(published_at.trim()) else {
+        return None;
+    };
+    let age_secs = (now - pub_dt.with_timezone(&chrono::Utc)).num_seconds();
+    let min_secs = (cooldown_hours as i64).saturating_mul(3600);
+    if age_secs < min_secs {
+        Some((age_secs.max(0) as f64) / 3600.0)
+    } else {
+        None
+    }
 }
 
 /// Minimal percent-encoding for path/query segments.
@@ -781,5 +971,20 @@ pub(crate) mod tests {
         )
         .unwrap();
         assert_eq!(rel.version, "0.1.0");
+    }
+
+    #[test]
+    fn cooldown_blocks_recent_and_allows_mature_releases() {
+        let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        // Published 6 hours ago -> blocked by 72h cooldown
+        let blocked = cooldown_age_if_blocked("2026-12-21T06:00:00Z", 72, now);
+        assert!(blocked.is_some());
+        assert!((blocked.unwrap() - 6.0).abs() < 0.01);
+        // Published 80 hours ago -> allowed by 72h cooldown
+        assert!(cooldown_age_if_blocked("2026-12-18T04:00:00Z", 72, now).is_none());
+        // Cooldown disabled (0h) -> always allowed
+        assert!(cooldown_age_if_blocked("2026-12-21T11:59:00Z", 0, now).is_none());
     }
 }
