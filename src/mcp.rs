@@ -261,6 +261,17 @@ fn tool_definitions() -> Value {
                     "dir": { "type": "string", "description": "Workspace root directory (defaults to cwd)" }
                 }
             }
+        },
+        {
+            "name": "maraca_verify_log",
+            "description": "Cryptographically verify the maraca.dev Ed25519 transparency log checkpoint, or verify an RFC 6962 SHA-256 Merkle inclusion proof for a specific `name` + `version`.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string", "description": "Optional seed name to check inclusion proof for" },
+                    "version": { "type": "string", "description": "Optional seed version (required when name is set)" }
+                }
+            }
         }
     ])
 }
@@ -505,6 +516,34 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let report = workspace::compute_impact(&root, &members)?;
             Ok(serde_json::to_value(report)?)
         }
+        "maraca_verify_log" => {
+            let pkg = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let ver = args.get("version").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if pkg.is_empty() {
+                let cp = reg.log_checkpoint()?;
+                crate::tlog::verify_checkpoint(&cp)?;
+                Ok(json!({
+                    "verified": true,
+                    "kind": "checkpoint",
+                    "checkpoint": cp
+                }))
+            } else {
+                if ver.is_empty() {
+                    anyhow::bail!("pass `version` alongside `name` to verify an inclusion proof");
+                }
+                let resp = reg.log_proof_for_seed(pkg, ver)?;
+                crate::tlog::verify_log_proof_response(&resp, None)?;
+                Ok(json!({
+                    "verified": true,
+                    "kind": "inclusion_proof",
+                    "seed": pkg,
+                    "version": ver,
+                    "entry": resp.entry,
+                    "proof": resp.proof,
+                    "checkpoint": resp.checkpoint
+                }))
+            }
+        }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
     }
 }
@@ -548,5 +587,6 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_tree"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_lemmas"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_impact"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_verify_log"));
     }
 }
