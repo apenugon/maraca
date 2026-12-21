@@ -36,6 +36,7 @@ mod registry;
 mod spec_strength;
 mod tlog;
 mod toolchain;
+mod update_check;
 mod verify;
 mod workspace;
 
@@ -724,7 +725,8 @@ fn run_cli() -> Result<()> {
         locked: cli.locked,
         frozen: cli.frozen,
     });
-    match cli.command {
+    let should_check_updates = !cli.frozen && command_allows_update_notice(&cli.command);
+    let result = match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
         Command::Init { bin, lib, root, name, ci } => cmd_init(bin, lib, root, name.as_deref(), ci),
         Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, cooldown, ignore_cooldown, json } => {
@@ -893,6 +895,35 @@ fn run_cli() -> Result<()> {
                 cmd_trust_remove(&seed, id, &registry, &token)
             }
         },
+    };
+    if result.is_ok() && should_check_updates {
+        let cfg = registry::Config::load();
+        let url = registry::resolve_registry(None, Some(&cfg));
+        update_check::maybe_notify_update(CLI_VERSION, &url);
+    }
+    result
+}
+
+fn command_allows_update_notice(cmd: &Command) -> bool {
+    match cmd {
+        Command::Mcp => false,
+        Command::Add { json, .. }
+        | Command::Bench { json, .. }
+        | Command::Verify { json, .. }
+        | Command::Audit { json, .. }
+        | Command::Plan { json, .. }
+        | Command::Search { json, .. }
+        | Command::Info { json, .. }
+        | Command::Inspect { json, .. }
+        | Command::Diff { json, .. }
+        | Command::Publish { json, .. }
+        | Command::Doctor { json, .. }
+        | Command::Lock { json, .. }
+        | Command::VerifyLog { json, .. } => !*json,
+        Command::Trust {
+            command: TrustCommand::List { json, .. },
+        } => !*json,
+        _ => true,
     }
 }
 
@@ -3057,6 +3088,21 @@ fn cmd_verify(
         None
     };
 
+    let (cert_tier, cert_tier_label) = if !proved {
+        ("unproved_bin".to_string(), "Compiled (Unproved)".to_string())
+    } else if m.seed.kind == SeedKind::Root {
+        ("proof_root".to_string(), "AnTT Proof Library".to_string())
+    } else if m.seed.kind == SeedKind::Bin && spec_rep.pub_fn_count == 0 {
+        ("verified_bin".to_string(), "Verified Binary".to_string())
+    } else if mutation_rep.as_ref().map(|mr| mr.survived > 0).unwrap_or(false) {
+        (
+            "partial_spec".to_string(),
+            "Partial (Mutant Survived)".to_string(),
+        )
+    } else {
+        (spec_rep.proof_tier.clone(), spec_rep.proof_tier_label.clone())
+    };
+
     let cert = verify::Certificate {
         seed: m.seed.name.clone(),
         version: m.seed.version.clone(),
@@ -3072,6 +3118,8 @@ fn cmd_verify(
         verified_at: Utc::now().to_rfc3339(),
         build_ok,
         test_ok,
+        proof_tier: cert_tier,
+        proof_tier_label: cert_tier_label,
         failures: failures.clone(),
     };
 
@@ -3115,15 +3163,20 @@ fn cmd_search(query: &str, verified_only: bool, registry_flag: &Option<String>, 
         println!("no seeds found{}", if query.is_empty() { "" } else { " for this query" });
         return Ok(());
     }
-    println!("{:<24} {:<10} {:<10} {:>9}  {}", "NAME", "VERSION", "VERIFIED", "DOWNLOADS", "DESCRIPTION");
+    println!("{:<24} {:<10} {:<18} {:>9}  {}", "NAME", "VERSION", "PROOF TIER", "DOWNLOADS", "DESCRIPTION");
     for s in &resp.seeds {
+        let tier = registry::format_proof_tier_compact(
+            s.verified,
+            &s.proof_tier,
+            &s.proof_tier_label,
+        );
         println!(
-            "{:<24} {:<10} {:<10} {:>9}  {}",
+            "{:<24} {:<10} {:<18} {:>9}  {}",
             s.name,
             s.latest_version,
-            if s.verified { "yes" } else { "no" },
+            tier,
             s.downloads,
-            truncate(&s.description, 40)
+            truncate(&s.description, 38)
         );
     }
     println!("\n{} seed(s) at {}", resp.total, url);
@@ -3164,8 +3217,14 @@ fn cmd_info(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()
         println!("\nversions:");
         for v in &d.versions {
             let ver = match &v.verification {
-                Some(vf) if vf.proved => format!("{} (verified)", v.version),
-                Some(_) => format!("{} (unverified)", v.version),
+                Some(vf) => {
+                    let tier = registry::format_proof_tier_compact(
+                        vf.proved,
+                        &vf.proof_tier,
+                        &vf.proof_tier_label,
+                    );
+                    format!("{} [{}]", v.version, tier)
+                }
                 None => v.version.clone(),
             };
             println!("  {}  kind={}  license={}", ver, v.kind, v.license);
@@ -3201,7 +3260,18 @@ fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool) -> Result
     let vt = iface["closure_verification"]["verified_together"]
         .as_bool()
         .unwrap_or(false);
-    println!("{} v{} ({}){}", sname, ver, kind, if vt { "  [✓ Verified Together]" } else { "" });
+    let tier_str = iface["proof_summary"]["proof_tier"].as_str().unwrap_or("");
+    let tier_lbl = iface["proof_summary"]["proof_tier_label"].as_str().unwrap_or("");
+    let proved = iface["verification"]["proved"].as_bool().unwrap_or(vt);
+    let tier_compact = registry::format_proof_tier_compact(proved, tier_str, tier_lbl);
+    println!(
+        "{} v{} ({})  [{}{}]",
+        sname,
+        ver,
+        kind,
+        tier_compact,
+        if vt { " · closure verified" } else { "" }
+    );
     if !desc.is_empty() {
         println!("  {}", desc);
     }
@@ -3618,6 +3688,8 @@ fn cmd_publish(
             rattle_version: cert.rattle_version,
             compiler_sha256: cert.compiler_sha256,
             verified_at: cert.verified_at,
+            proof_tier: cert.proof_tier,
+            proof_tier_label: cert.proof_tier_label,
         }
     };
     if verification.rattle_version.is_empty() {
@@ -3814,6 +3886,8 @@ fn default_verification(m: &Manifest) -> Result<registry::Verification> {
             None => String::new(),
         },
         verified_at: Utc::now().to_rfc3339(),
+        proof_tier: String::new(),
+        proof_tier_label: String::new(),
     })
 }
 
@@ -3840,6 +3914,8 @@ fn certificate_from_project(
             None => String::new(),
         },
         verified_at: Utc::now().to_rfc3339(),
+        proof_tier: String::new(),
+        proof_tier_label: String::new(),
     })
 }
 

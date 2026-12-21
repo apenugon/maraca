@@ -192,6 +192,10 @@ pub struct Certificate {
     pub verified_at: String,
     pub build_ok: bool,
     pub test_ok: bool,
+    #[serde(default)]
+    pub proof_tier: String,
+    #[serde(default)]
+    pub proof_tier_label: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub failures: Vec<String>,
 }
@@ -488,11 +492,37 @@ pub fn render_certificate(cert: &Certificate) -> String {
         "  Seed:            {} v{}\n",
         cert.seed, cert.version
     ));
-    out.push_str(&format!(
-        "  Status:          {}\n",
-        if cert.is_valid() { "VERIFIED ✔" } else { "NOT VERIFIED ✘" }
-    ));
+    let status_line = if !cert.is_valid() {
+        "NOT VERIFIED ✘".to_string()
+    } else {
+        match cert.proof_tier.as_str() {
+            "full_spec" => "★ FULL SPEC (full_spec) ✔".to_string(),
+            "proof_root" => "⊢ PROOF ROOT (proof_root) ✔".to_string(),
+            "verified_bin" => "✓ VERIFIED BINARY (verified_bin) ✔".to_string(),
+            "partial_spec" => format!(
+                "◐ {} (partial_spec)",
+                if cert.proof_tier_label.is_empty() {
+                    "PARTIAL SPEC"
+                } else {
+                    &cert.proof_tier_label
+                }
+            ),
+            "partial_functional" => "◐ PARTIAL FUNCTIONAL (partial_functional)".to_string(),
+            "total_safe" => "✓ TOTAL & PANIC-FREE (total_safe)".to_string(),
+            "memory_safe_io" => "◈ MEMORY SAFE (memory_safe_io)".to_string(),
+            "unproved_bin" => "⚠ COMPILED · UNPROVED (unproved_bin)".to_string(),
+            "" => "◈ MEMORY SAFE".to_string(),
+            other => format!("{} ({})", cert.proof_tier_label, other),
+        }
+    };
+    out.push_str(&format!("  Status:          {}\n", status_line));
     out.push_str(&format!("{}\n", bar));
+    if !cert.proof_tier.is_empty() {
+        out.push_str(&format!(
+            "  proof tier       : {} ({})\n",
+            cert.proof_tier_label, cert.proof_tier
+        ));
+    }
     out.push_str(&format!(
         "  proved           : {}\n",
         cert.proved
@@ -623,11 +653,13 @@ mod tests {
             verified_at: Utc::now().to_rfc3339(),
             build_ok: true,
             test_ok: true,
+            proof_tier: "full_spec".into(),
+            proof_tier_label: "Fully Spec-Verified".into(),
             failures: vec![],
         };
         assert!(cert.is_valid());
         let text = render_certificate(&cert);
-        assert!(text.contains("VERIFIED"));
+        assert!(text.contains("FULL SPEC"));
         assert!(text.contains("fin_money"));
         let json = serde_json::to_string(&cert).unwrap();
         assert!(json.contains("\"proved\":true"));

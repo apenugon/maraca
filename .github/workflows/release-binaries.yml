@@ -35,10 +35,14 @@ jobs:
           ./maraca-x86_64-linux audit --help >/dev/null
           ./maraca-x86_64-linux mcp --help >/dev/null
 
-      - name: Upload maraca-x86_64-linux to v0.1.0 release
+      - name: Upload maraca-x86_64-linux to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v0.1.0 maraca-x86_64-linux --clobber
+        run: |
+          VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          TAG="v${VER}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
+          gh release upload "$TAG" maraca-x86_64-linux --clobber
 
   macos-aarch64:
     name: Build Native maraca-aarch64-darwin
@@ -63,7 +67,11 @@ jobs:
           ./maraca-aarch64-darwin audit --help >/dev/null
           ./maraca-aarch64-darwin mcp --help >/dev/null
 
-      - name: Upload maraca-aarch64-darwin to v0.1.0 release
+      - name: Upload maraca-aarch64-darwin to release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload v0.1.0 maraca-aarch64-darwin --clobber
+        run: |
+          VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          TAG="v${VER}"
+          gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
+          gh release upload "$TAG" maraca-aarch64-darwin --clobber

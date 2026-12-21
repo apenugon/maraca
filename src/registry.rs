@@ -71,6 +71,34 @@ pub struct SeedSummary {
     pub downloads: u64,
     #[serde(default, alias = "proved")]
     pub verified: bool,
+    #[serde(default)]
+    pub proof_tier: String,
+    #[serde(default)]
+    pub proof_tier_label: String,
+}
+
+/// Compact human-readable proof tier label for CLI tables and summaries.
+pub fn format_proof_tier_compact(proved: bool, tier: &str, label: &str) -> String {
+    if !proved || tier == "unproved_bin" {
+        return "⚠ Unproved".to_string();
+    }
+    match tier {
+        "full_spec" => "★ Full Spec".to_string(),
+        "proof_root" => "⊢ Proof Root".to_string(),
+        "verified_bin" => "✓ Verified Bin".to_string(),
+        "partial_spec" => "◐ Partial Spec".to_string(),
+        "partial_functional" => "◐ Partial Func".to_string(),
+        "total_safe" => "✓ Total & Safe".to_string(),
+        "memory_safe_io" => "◈ Memory Safe".to_string(),
+        "" => "◈ Memory Safe".to_string(),
+        _ => {
+            if !label.is_empty() {
+                label.to_string()
+            } else {
+                tier.to_string()
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,6 +187,10 @@ pub struct Verification {
     pub compiler_sha256: String,
     #[serde(default)]
     pub verified_at: String,
+    #[serde(default)]
+    pub proof_tier: String,
+    #[serde(default)]
+    pub proof_tier_label: String,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
