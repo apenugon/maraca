@@ -136,7 +136,12 @@ pub fn extract_standalone_theorems(files: &[(String, String)]) -> Vec<ProvedTheo
                 j += 1;
             }
             let stmt_norm = normalize_ws(&stmt);
+            let has_quantifier = stmt_norm.contains('∀')
+                || ((stmt_norm.contains("→") || stmt_norm.contains("->"))
+                    && (stmt_norm.contains('(') || stmt_norm.contains('{'))
+                    && stmt_norm.contains(':'));
             if stmt_norm.contains("-goal")
+                || !has_quantifier
                 || !(stmt_norm.contains('≡')
                     || stmt_norm.contains("→")
                     || stmt_norm.contains("->")
@@ -147,6 +152,28 @@ pub fn extract_standalone_theorems(files: &[(String, String)]) -> Vec<ProvedTheo
                     || stmt_norm.contains('×'))
             {
                 continue;
+            }
+            let mut body_lines = Vec::new();
+            let mut k = j;
+            while k < lines.len() && k <= j + 4 {
+                let bt = lines[k].trim();
+                if bt.is_empty()
+                    || bt.starts_with("--")
+                    || bt.starts_with("pub ")
+                    || bt.starts_with("abbrev ")
+                    || bt.starts_with("unfoldable ")
+                {
+                    break;
+                }
+                body_lines.push(bt);
+                k += 1;
+            }
+            let body_joined = normalize_ws(&body_lines.join(" "));
+            if let Some((_, rhs)) = body_joined.split_once('=') {
+                let rhs_trim = rhs.trim();
+                if rhs_trim == "refl" || rhs_trim.starts_with("refl ") || rhs_trim == "(refl)" {
+                    continue;
+                }
             }
             let key = format!("{file_path}:{name}");
             if !seen.insert(key) {
