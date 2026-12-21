@@ -51,8 +51,9 @@ Building with Rattle shouldn't require a 4-hour Bazel bootstrap or blind trust i
 | **Zero-trust `[policy]` (`used_functional` default)** | Call-site contract auditing lets you adopt partially verified crates (such as async runtimes) safely as long as every function *your crate calls* has machine-checked AnTT contracts — or tighten to `full_functional` / `strict` / `full_spec` with per-crate allowlists, vacuous-contract rejection, and value-level spec-compliance gating. |
 | **Proof-pinned reproducible lockfile (`maraca.lock`)** | Pins exact versions, tarball/Git commit SHA-256 digests, proof status (`proved`, `axioms`, `proof_holes`), and Stage-5 compiler SHA-256. Enforce zero drift in CI with `maraca lock --check`, `--locked`, and offline `--frozen`. |
 | **Proof-Checked SemVer & second-kernel recheck** | `maraca diff <pkg> <v1> <v2> --fail-on-weakening` and `maraca update` automatically block upgrades that drop `ensures`, add `requires`, introduce vacuous specs, or expand `unsafe`/`extern`. `maraca shake --recheck-core` re-verifies theorems with the independent elaborator-free `antt-core` kernel. |
-| **First-class workspaces, AI agents & swarms** | `[workspace]` monorepos, `maraca plan --json` parallel swarm waves, built-in 9-tool MCP stdio server (`maraca mcp`), `maraca doctor`, `maraca inspect`, `maraca shake --brief`, `/llms.txt`, `/skill.md`, and GitHub Actions (`apenugon/setup-maraca@v1`). |
-| **Largest verified Rattle registry + BYO Compiler** | 145+ Seeds, installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance and hardware-tagged benchmarks (`maraca bench --publish`) — or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `anthropics/rattle` checkout for full trust independence. |
+| **First-class workspaces, AI agents & swarms** | `[workspace]` monorepos, `maraca plan --json` parallel swarm waves, built-in 13-tool MCP stdio server (`maraca mcp`, including `maraca_verify_log`), `maraca doctor`, `maraca inspect`, `maraca shake --brief`, `/llms.txt`, `/skill.md`, and GitHub Actions (`apenugon/setup-maraca@v1`). |
+| **Signed transparency log & secretless OIDC** | Every publish, yank, mirror claim, and toolchain upload is appended to an Ed25519-signed RFC 6962 Merkle tree (`maraca verify-log` / [maraca.dev/#/log](https://maraca.dev/#/log)). Publish from CI with zero stored secrets via GitHub Actions OIDC (`maraca init --ci`, `maraca trust`, `maraca publish --oidc`) and guard installs with supply-chain cooldowns (`[policy] cooldown_hours`). |
+| **Largest verified Rattle registry + BYO Compiler** | 395+ Seeds, installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance and hardware-tagged benchmarks (`maraca bench --publish`) — or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `anthropics/rattle` checkout for full trust independence. |
 
 ---
 
@@ -112,13 +113,19 @@ dependencies = []
 - **Bring your own compiler** — Point `MARACA_RATTLE_DIR` at your own locally bootstrapped checkout of `anthropics/rattle`, or optionally install SHA-256-verified prebuilt Stage-5 toolchains for quick experimentation.
 - **Only formally verified Rattle build system (Bazel is not verified)** — [`maraca_core`](https://maraca.dev/#/seeds/maraca_core) (15/15 `#[total]` public functions functionally verified in AnTT) and [`maraca_planner`](https://maraca.dev/#/seeds/maraca_planner) (whole-program-verified x86-64 ELF binary, installable via `maraca install maraca_planner`) formally prove subcommand routing, zero-Bazel step ordering, stale-cache purging, topological workspace DAG waves, zero-trust `[policy]` verdicts, and contract-weakening diffs (`0 axioms`, `0 holes`).
 - **Zero-trust `[policy]` & Proof-Checked SemVer** — `maraca audit [--online] [--workspace]` enforces `used_functional` by default (per-call-site contract checking) up to `strict`, `maraca diff --fail-on-weakening` catches weakened `ensures` / strengthened `requires` / vacuous contracts, `maraca update` blocks regressions, and `maraca shake --recheck-core` re-verifies theorems with the independent `antt-core` second kernel.
-- **Built for humans, workspaces, and AI agent swarms** — `[workspace]` support (`--workspace` + `maraca plan --json` parallel swarm waves), SHA-pinned Git deps (`--git --rev`), `maraca fmt`, contract-first `maraca doc`, `maraca doctor`, built-in stdio MCP server (`maraca mcp`, 8 tools), GitHub Action (`apenugon/setup-maraca@v1`), and agent endpoints at [`maraca.dev/llms.txt`](https://maraca.dev/llms.txt) and [`maraca.dev/skill.md`](https://maraca.dev/skill.md).
+- **Built for humans, workspaces, and AI agent swarms** — `[workspace]` support (`--workspace` + `maraca plan --json` parallel swarm waves), SHA-pinned Git deps (`--git --rev`), `maraca fmt`, contract-first `maraca doc`, `maraca doctor`, built-in stdio MCP server (`maraca mcp`, 13 tools), `maraca verify-log` (Ed25519 RFC 6962 Merkle proofs), `maraca publish --oidc`, GitHub Action (`apenugon/setup-maraca@v1`), and agent endpoints at [`maraca.dev/llms.txt`](https://maraca.dev/llms.txt) and [`maraca.dev/skill.md`](https://maraca.dev/skill.md).
 
 ---
 
 ## Quick Start
 
-### Option 1: One-line install (Linux x86-64 & macOS Apple Silicon)
+### Option 1: Homebrew (macOS Apple Silicon & Linux x86-64)
+
+```sh
+brew install apenugon/tap/maraca
+```
+
+### Option 2: One-line install (Linux x86-64 & macOS Apple Silicon)
 
 ```sh
 curl -fsSL https://maraca.dev/install.sh | sh
@@ -126,7 +133,7 @@ curl -fsSL https://maraca.dev/install.sh | sh
 
 This downloads the static `maraca` binary (SHA-256 verified) into `~/.local/bin/maraca` and installs the matching prebuilt Rattle + AnTT toolchain bundle.
 
-### Option 2: Bring your own locally bootstrapped compiler (recommended for maximum trust)
+### Option 3: Bring your own locally bootstrapped compiler (recommended for maximum trust)
 
 ```sh
 # Build maraca from source
