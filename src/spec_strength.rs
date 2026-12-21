@@ -52,6 +52,16 @@ pub struct FnContractReport {
     pub requires_count: usize,
 }
 
+/// A standalone mathematical theorem proved in AnTT (`proofs/*.antt` / `specs/*.antt`),
+/// distinct from compiler-generated verification-condition obligations.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvedTheorem {
+    pub file: String,
+    pub name: String,
+    pub category: String,
+    pub statement: String,
+}
+
 /// Aggregate contract-strength report for a crate.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CrateSpecReport {
@@ -63,6 +73,171 @@ pub struct CrateSpecReport {
     pub proof_tier: String,
     pub proof_tier_label: String,
     pub functions: Vec<FnContractReport>,
+    #[serde(default)]
+    pub proved_theorems: Vec<ProvedTheorem>,
+}
+
+/// Extract standalone proved mathematical theorems from `.antt` proof/spec files
+/// (excluding compiler-generated VC obligations like `*-goal`, `*-overflow_*`, etc.).
+pub fn extract_standalone_theorems(files: &[(String, String)]) -> Vec<ProvedTheorem> {
+    let mut out = Vec::new();
+    let mut seen = BTreeSet::new();
+    for (file_path, text) in files {
+        let lines: Vec<&str> = text.lines().collect();
+        for (i, raw_line) in lines.iter().enumerate() {
+            let trimmed = raw_line.trim();
+            if trimmed.starts_with("--")
+                || trimmed.starts_with("from ")
+                || trimmed.starts_with("pub from ")
+                || trimmed.starts_with("abbrev ")
+                || trimmed.starts_with("unfoldable ")
+                || trimmed.starts_with("data ")
+                || trimmed.starts_with("record ")
+            {
+                continue;
+            }
+            let Some(rest) = trimmed.strip_prefix("pub ") else {
+                continue;
+            };
+            let Some((raw_name, raw_ty)) = rest.split_once(':') else {
+                continue;
+            };
+            let name = raw_name.trim();
+            if name.is_empty()
+                || name.contains(' ')
+                || !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '\''))
+            {
+                continue;
+            }
+            if is_compiler_obligation_name(name) {
+                continue;
+            }
+            let mut stmt = raw_ty.trim().to_string();
+            let mut j = i + 1;
+            while j < lines.len() && j <= i + 6 {
+                let lt = lines[j].trim();
+                if lt.is_empty()
+                    || lt.starts_with("--")
+                    || lt.starts_with("unfolding ")
+                    || lt.starts_with("pub ")
+                    || lt.starts_with("abbrev ")
+                    || lt.starts_with("unfoldable ")
+                    || lt.starts_with(&format!("{name} "))
+                    || lt.starts_with(&format!("{name}="))
+                {
+                    break;
+                }
+                if !stmt.is_empty() {
+                    stmt.push(' ');
+                }
+                stmt.push_str(lt);
+                j += 1;
+            }
+            let stmt_norm = normalize_ws(&stmt);
+            if stmt_norm.contains("-goal")
+                || !(stmt_norm.contains('≡')
+                    || stmt_norm.contains("→")
+                    || stmt_norm.contains("->")
+                    || stmt_norm.contains('∀')
+                    || stmt_norm.contains('≤')
+                    || stmt_norm.contains('<')
+                    || stmt_norm.contains('≢')
+                    || stmt_norm.contains('×'))
+            {
+                continue;
+            }
+            let key = format!("{file_path}:{name}");
+            if !seen.insert(key) {
+                continue;
+            }
+            let category = classify_theorem_category(name, &stmt_norm);
+            out.push(ProvedTheorem {
+                file: file_path.clone(),
+                name: name.to_string(),
+                category: category.to_string(),
+                statement: stmt_norm.chars().take(240).collect(),
+            });
+        }
+    }
+    out
+}
+
+fn is_compiler_obligation_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if lower == "default_tactic" {
+        return true;
+    }
+    let obligation_markers = [
+        "-goal",
+        "-overflow",
+        "-underflow",
+        "-bounds",
+        "-index",
+        "-returns",
+        "-clause",
+        "-invariant",
+        "-init",
+        "-preserved",
+        "-terminates",
+        "-unreachable",
+        "-div_zero",
+        "-rem_zero",
+        "-shift",
+        "-cast",
+        "-pre",
+        "-post",
+        "-assert",
+        "-panic",
+        "-match",
+    ];
+    obligation_markers.iter().any(|m| lower.contains(m))
+}
+
+fn classify_theorem_category(name: &str, stmt: &str) -> &'static str {
+    let n = name.to_ascii_lowercase();
+    let s = stmt.to_ascii_lowercase();
+    if n.contains("roundtrip")
+        || n.contains("round_trip")
+        || n.contains("inverse")
+        || n.contains("invert")
+        || (n.contains("decode") && n.contains("encode"))
+        || (n.contains("decompress") && n.contains("compress"))
+        || (n.contains("unfilter") && n.contains("filter"))
+        || (n.contains("parse") && (n.contains("format") || n.contains("serialize")))
+        || (s.contains("decode") && s.contains("encode"))
+        || (s.contains("decompress") && s.contains("compress"))
+    {
+        "round_trip"
+    } else if n.contains("sound")
+        || n.contains("correct")
+        || n.contains("valid")
+        || n.contains("injective")
+        || n.contains("deterministic")
+        || n.contains("safety")
+        || n.contains("preserve")
+        || n.contains("refin")
+    {
+        "soundness"
+    } else if n.contains("complete")
+        || n.contains("accept")
+        || n.contains("total")
+        || n.contains("canonical")
+    {
+        "completeness"
+    } else if n.contains("assoc")
+        || n.contains("comm")
+        || n.contains("idemp")
+        || n.contains("monoton")
+        || n.contains("trans")
+        || n.contains("sym")
+        || n.contains("refl")
+    {
+        "algebraic"
+    } else {
+        "lemma"
+    }
 }
 
 impl CrateSpecReport {
@@ -299,6 +474,10 @@ pub fn grade_pub_fn_decl(
         "new" | "with_capacity" | "clear" | "reset" | "default"
     );
 
+    let ret_type = extract_return_type(decl);
+    let has_non_unit_payload = return_type_has_non_unit_payload(&ret_type);
+    let takes_mut_self = decl.contains("&mut self");
+
     let mut has_full_spec = false;
     let mut has_true_branch = false;
     let mut has_false_branch = false;
@@ -321,7 +500,14 @@ pub fn grade_pub_fn_decl(
             }
         }
 
-        match classify_single_clause(&norm, is_length_getter, is_empty_init_or_clear, shape_only_specs) {
+        match classify_single_clause(
+            &norm,
+            is_length_getter,
+            is_empty_init_or_clear,
+            has_non_unit_payload,
+            takes_mut_self,
+            shape_only_specs,
+        ) {
             ClauseGrade::FullSpec => {
                 has_full_spec = true;
             }
@@ -406,10 +592,105 @@ fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn extract_return_type(decl: &str) -> String {
+    let head = decl
+        .split("requires")
+        .next()
+        .unwrap_or(decl)
+        .split("ensures")
+        .next()
+        .unwrap_or(decl);
+    if let Some((_, ret)) = head.split_once("->") {
+        ret.split("where").next().unwrap_or(ret).trim().to_string()
+    } else {
+        String::new()
+    }
+}
+
+fn return_type_has_non_unit_payload(ret_type: &str) -> bool {
+    let t = ret_type.trim();
+    if let Some(rest) = t.strip_prefix("Result<") {
+        let inner = rest.trim_start();
+        return !inner.starts_with("(),") && !inner.starts_with("() ,");
+    }
+    if let Some(rest) = t.strip_prefix("Option<") {
+        let inner = rest.trim_start();
+        return !inner.starts_with("()>");
+    }
+    false
+}
+
+fn elim_ignores_payload(clause: &str, takes_mut_self: bool) -> Option<String> {
+    if !clause.contains("elim result") && !clause.contains("elim (result") {
+        return None;
+    }
+    for arm in clause.split('|').skip(1) {
+        let Some((lhs_raw, rhs_raw)) = arm.split_once('↦').or_else(|| arm.split_once("=>")) else {
+            continue;
+        };
+        let lhs = lhs_raw.trim();
+        let rhs = rhs_raw.trim().trim_end_matches(']').trim();
+        let rest_opt = lhs
+            .strip_prefix("Ok ")
+            .or_else(|| lhs.strip_prefix("ok "))
+            .or_else(|| lhs.strip_prefix("Some "))
+            .or_else(|| lhs.strip_prefix("some "));
+        let Some(pat_raw) = rest_opt else {
+            continue;
+        };
+        let pat = pat_raw.trim().trim_matches(|c| c == '(' || c == ')').trim();
+        if pat == "_" || pat.starts_with('_') {
+            return Some(
+                "payload-ignoring contract (`Ok _` / `Some _` discards returned value instead of constraining it)"
+                    .to_string(),
+            );
+        }
+        let binders: Vec<&str> = pat
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty() && *s != "_")
+            .collect();
+        if !binders.is_empty() {
+            let any_used = binders.iter().any(|b| ident_occurs_in(rhs, b));
+            let mutates_self = takes_mut_self && rhs.contains("self.new");
+            if !any_used && !mutates_self {
+                return Some(format!(
+                    "payload-ignoring contract (`Ok {pat}` / `Some {pat}` never constrains the returned value)"
+                ));
+            }
+        }
+    }
+    None
+}
+
+fn ident_occurs_in(haystack: &str, ident: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let needle = ident.as_bytes();
+    if needle.is_empty() || needle.len() > bytes.len() {
+        return false;
+    }
+    let mut i = 0;
+    while i + needle.len() <= bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_ok =
+                i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
+            let next_ok = i + needle.len() == bytes.len()
+                || !(bytes[i + needle.len()].is_ascii_alphanumeric()
+                    || bytes[i + needle.len()] == b'_');
+            if prev_ok && next_ok {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
 fn classify_single_clause(
     clause: &str,
     is_length_getter: bool,
     is_empty_init_or_clear: bool,
+    has_non_unit_payload: bool,
+    takes_mut_self: bool,
     shape_only_specs: &BTreeSet<String>,
 ) -> ClauseGrade {
     // 1. Check top-level propositional `elim ... [ ... ]` clauses.
@@ -422,6 +703,11 @@ fn classify_single_clause(
             return ClauseGrade::Weak(
                 "one-sided elim (`↦ ⊤` arm allows trivial Err/None return)".to_string(),
             );
+        }
+        if has_non_unit_payload {
+            if let Some(reason) = elim_ignores_payload(clause, takes_mut_self) {
+                return ClauseGrade::Weak(reason);
+            }
         }
         // Two-sided `elim` with zero `↦ ⊤` arms: check it's not purely length-only.
         if is_length_only_expr(clause, shape_only_specs) {
@@ -722,12 +1008,26 @@ pub fn extract_pub_fn_decls(src: &str) -> Vec<(String, String)> {
 /// Analyze a whole crate directory (`src/**/*.{rt,rs}` + `specs/**/*.antt`).
 pub fn analyze_crate_spec_strength(root: &Path) -> CrateSpecReport {
     let mut spec_texts = Vec::new();
+    let mut theorem_files: Vec<(String, String)> = Vec::new();
     if root.join("specs").is_dir() {
         for entry in walkdir::WalkDir::new(root.join("specs")).into_iter().flatten() {
             let p = entry.path();
             if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("antt") {
                 if let Ok(t) = fs::read_to_string(p) {
+                    let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().to_string();
+                    theorem_files.push((rel, t.clone()));
                     spec_texts.push(t);
+                }
+            }
+        }
+    }
+    if root.join("proofs").is_dir() {
+        for entry in walkdir::WalkDir::new(root.join("proofs")).into_iter().flatten() {
+            let p = entry.path();
+            if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("antt") {
+                if let Ok(t) = fs::read_to_string(p) {
+                    let rel = p.strip_prefix(root).unwrap_or(p).to_string_lossy().to_string();
+                    theorem_files.push((rel, t));
                 }
             }
         }
@@ -735,6 +1035,7 @@ pub fn analyze_crate_spec_strength(root: &Path) -> CrateSpecReport {
     let shape_only = collect_shape_only_specs(&spec_texts);
 
     let mut report = CrateSpecReport::default();
+    report.proved_theorems = extract_standalone_theorems(&theorem_files);
     if root.join("src").is_dir() {
         let mut src_files: Vec<std::path::PathBuf> = walkdir::WalkDir::new(root.join("src"))
             .into_iter()
