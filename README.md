@@ -53,7 +53,7 @@ Building with Rattle shouldn't require a 4-hour Bazel bootstrap or blind trust i
 | **Proof-Checked SemVer & second-kernel recheck** | `maraca diff <pkg> <v1> <v2> --fail-on-weakening` and `maraca update` automatically block upgrades that drop `ensures`, add `requires`, introduce vacuous specs, or expand `unsafe`/`extern`. `maraca shake --recheck-core` re-verifies theorems with the independent elaborator-free `antt-core` kernel. |
 | **First-class workspaces, AI agents & swarms** | `[workspace]` monorepos, `maraca plan --json` parallel swarm waves, built-in 13-tool MCP stdio server (`maraca mcp`, including `maraca_verify_log`), `maraca doctor`, `maraca inspect`, `maraca shake --brief`, `/llms.txt`, `/skill.md`, and GitHub Actions (`apenugon/setup-maraca@v1`). |
 | **Signed transparency log & secretless OIDC** | Every publish, yank, mirror claim, and toolchain upload is appended to an Ed25519-signed RFC 6962 Merkle tree (`maraca verify-log` / [maraca.dev/#/log](https://maraca.dev/#/log)). Publish from CI with zero stored secrets via GitHub Actions OIDC (`maraca init --ci`, `maraca trust`, `maraca publish --oidc`) and guard installs with supply-chain cooldowns (`[policy] cooldown_hours`). |
-| **Largest verified Rattle registry + BYO Compiler** | 395+ Seeds, installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance and hardware-tagged benchmarks (`maraca bench --publish`) — or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `anthropics/rattle` checkout for full trust independence. |
+| **Largest verified Rattle registry + Live Bazel BCR + BYO Compiler** | 530+ verified Seeds, installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance, Couplet contract-uniqueness checks, a live Bazel Central Registry (`https://maraca.dev/bcr`), live SVG badges (`/badge/<name>.svg`), and hardware-tagged benchmarks (`maraca bench --publish`) — or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `anthropics/rattle` checkout for full trust independence. |
 
 ---
 
@@ -369,6 +369,37 @@ Rattle's compiler and proof checker are part of the trusted computing base (see 
 3. **Transparent proof claims.** `maraca.dev` distinguishes between:
    - **Verified Together** — proved end-to-end with 0 axioms, 0 holes, and verified transitive dependencies under the same compiler hash.
    - **Compiled · Unproved** — compiles cleanly as a Rattle program without full formal proofs (clearly badged so users are never misled).
+
+---
+
+## Live Bazel Central Registry (`https://maraca.dev/bcr`) & SVG Badges
+
+Teams already building with Bazel (`bzlmod`) can consume every verified package on `maraca.dev` directly without leaving Bazel — no hand-maintained module forks needed.
+
+Add the registry to `.bazelrc`:
+
+```text
+common --registry=https://maraca.dev/bcr
+common --registry=https://bcr.bazel.build
+```
+
+Then depend on any verified seed in `MODULE.bazel`:
+
+```starlark
+bazel_dep(name = "sha256", version = "0.1.0")
+```
+
+Every `source.json` served by `https://maraca.dev/bcr` carries an exact SRI `sha256-...` integrity digest, and every generated `MODULE.bazel` includes live sandbox verification provenance.
+
+### Live Verification & Couplet Badges
+
+Embed live server-verified SVG status badges in any README:
+
+```markdown
+[![maraca verified](https://maraca.dev/badge/<name>.svg)](https://maraca.dev/#/seeds/<name>)
+[![couplet](https://maraca.dev/badge/<name>.svg?metric=couplet)](https://maraca.dev/#/seeds/<name>)
+[![downloads](https://maraca.dev/badge/<name>.svg?metric=downloads)](https://maraca.dev/#/seeds/<name>)
+```
 
 ---
 
