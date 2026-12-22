@@ -244,8 +244,11 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | `maraca build [--workspace]` | — | Compile the current project (or workspace in topological order) natively |
 | `maraca test [--workspace]` | — | Compile and execute the test suite (or entire workspace) |
 | `maraca run [-- <args>]` | — | Build and run the binary program (prints program output only unless `-v`) |
-| `maraca verify [--workspace] [--recheck-core] [--mutate]` | `shake` | Check proofs, audit axioms/holes, optional `antt-core` recheck & proof mutation testing, run tests, print Certificate |
-| `maraca audit [--online] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength & mutation guard (`schema_version: 1` JSON) + online yank/SHA provenance check |
+| `maraca verify [--workspace] [--brief] [--recheck-core] [--mutate]` | `shake` | Check proofs (with smart AnTT failure diagnostics in `--brief`), audit axioms/holes, optional `antt-core` recheck & proof mutation testing, run tests, print Certificate |
+| `maraca audit [--online] [--reprove] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength & mutation guard + optional local dependency re-proving (`--reprove`) + online yank/SHA provenance check |
+| `maraca witness [--state <FILE>] [--init-key <KEY>] [--cosign-key <KEY>] [--json]` | — | Independent transparency-log witness: verify monotonic checkpoint growth, reject rollback/equivocation/key-swap, and optionally sign portable Ed25519 cosignatures |
+| `maraca import-bazel [--dir <DIR>] [--dry-run] [--force]` | — | Generate `maraca.toml` from an existing Bazel `BUILD.bazel`/`MODULE.bazel` Rattle workspace without touching Bazel files |
+| `maraca export-bazel [--out <DIR>] [--registry <URL>]` | — | Export pinned Bazel consumer files (`MODULE.bazel` + `BUILD.bazel` with SHA-256 `http_archive` digests from `maraca.lock`) |
 | `maraca tree [--depth <N>] [--io] [--json]` | — | Display the resolved transitive dependency tree with verification tier badges (`★ full_spec`, `✔ proved`), axiom/hole counts, compiler SHA pins, and optional I/O surface (`--io`) |
 | `maraca lemmas [query] [--scope <S>] [--limit <N>] [--json]` | — | Search exported AnTT lemmas, theorems, and specs across the Rattle toolchain (`std.*`, `native.*`, `Rattle.core.*`), deps, and local crate with copy-pasteable `from … use …` imports |
 | `maraca impact <member...> [--json]` | — | Reverse-DAG workspace impact analysis: compute all downstream workspace crates affected by changes in topological re-verification order |
@@ -263,7 +266,7 @@ Both supported targets are tested end-to-end in clean-room CI environments with 
 | `maraca inspect <name>` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` |
 | `maraca publish [--workspace]` | — | Verify and upload a bit-for-bit reproducible `.tar.gz` package (sorted paths, zeroed mtime/uid/gid) to the registry |
 | `maraca yank <name>[@version]` | — | Remove a package or version you own from the registry |
-| `maraca toolchain <install\|list\|active\|package>` | — | Manage local or prebuilt Rattle + AnTT toolchains |
+| `maraca toolchain <install\|build-from-source\|list\|active\|package>` | — | Manage prebuilt or source-bootstrapped (`build-from-source` from `anthropics/rattle`) Rattle + AnTT toolchains |
 | `maraca login` / `maraca whoami` | — | Authenticate with `maraca.dev` via scoped API token (`~/.maraca/config.toml`) |
 
 ---

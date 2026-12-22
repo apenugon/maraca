@@ -22,6 +22,7 @@ use clap::{Parser, Subcommand};
 mod archive;
 mod audit;
 mod bazel;
+mod bazel_interop;
 mod cabi;
 mod diff;
 mod docgen;
@@ -310,6 +311,9 @@ enum Command {
         /// Maximum number of proof mutants to test with --mutate (default: 24)
         #[arg(long, default_value_t = 24)]
         max_mutants: usize,
+        /// Independently re-run local Rattle + AnTT proof verification on every locked dependency
+        #[arg(long)]
+        reprove: bool,
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
@@ -414,6 +418,33 @@ enum Command {
         /// Output header path (prints to stdout if omitted)
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Generate a `maraca.toml` from an existing Bazel Rattle workspace (`BUILD.bazel` / `MODULE.bazel`) without disturbing Bazel files
+    ImportBazel {
+        /// Project directory (defaults to cwd)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Preview the generated `maraca.toml` without writing it
+        #[arg(long)]
+        dry_run: bool,
+        /// Overwrite an existing `maraca.toml`
+        #[arg(long)]
+        force: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export pinned Bazel consumer files (`MODULE.bazel` + `BUILD.bazel` with SHA-256 `http_archive` entries) from `maraca.toml` + `maraca.lock`
+    ExportBazel {
+        /// Output directory (if omitted, prints both files to stdout)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Registry base URL for `http_archive` download URLs
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
     },
     /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents
     Mcp,
@@ -540,6 +571,24 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Independent transparency-log witness: verify monotonic checkpoint growth, reject rollback/equivocation, and optionally cosign
+    Witness {
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Witness state file path (defaults to `~/.maraca/witness_state.json`)
+        #[arg(long)]
+        state: Option<PathBuf>,
+        /// Generate a fresh local Ed25519 witness signing key at this path and exit
+        #[arg(long)]
+        init_key: Option<PathBuf>,
+        /// Optional 32-byte hex Ed25519 witness key file to emit a signed cosignature JSON
+        #[arg(long)]
+        cosign_key: Option<PathBuf>,
+        /// Emit machine-readable JSON witness report
+        #[arg(long)]
+        json: bool,
+    },
     /// Manage GitHub Actions OIDC trusted publishers for secretless CI publishing
     Trust {
         #[command(subcommand)]
@@ -646,6 +695,24 @@ enum ToolchainCommand {
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
+    },
+    /// Build the Rattle compiler directly from upstream Git source (zero prebuilt third-party binaries)
+    BuildFromSource {
+        /// Upstream Rattle Git repository URL
+        #[arg(long, default_value = "https://github.com/anthropics/rattle")]
+        repo: String,
+        /// Optional Git commit SHA, tag, or branch to pin
+        #[arg(long)]
+        rev: Option<String>,
+        /// Version label for the installed toolchain
+        #[arg(long, default_value = "0.1.0")]
+        version: String,
+        /// Target triple (defaults to the host)
+        #[arg(long)]
+        target: Option<String>,
+        /// Optional custom build directory instead of `~/.maraca/toolchains/...`
+        #[arg(long)]
+        dir: Option<PathBuf>,
     },
     /// List installed toolchains
     List,
@@ -809,17 +876,17 @@ fn run_cli() -> Result<()> {
                 cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants)
             }
         }
-        Command::Audit { workspace, level, online, registry, mutate, max_mutants, json } => {
+        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, json } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, json);
+                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, json);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, json)
+                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, json)
             }
         }
         Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
@@ -846,6 +913,12 @@ fn run_cli() -> Result<()> {
             cmd_update(&registry, dry_run, allow_weakening, json)
         }
         Command::ExportHeader { out } => cmd_export_header(out.as_deref()),
+        Command::ImportBazel { dir, dry_run, force, json } => {
+            cmd_import_bazel(dir.as_deref(), dry_run, force, json)
+        }
+        Command::ExportBazel { out, registry, json } => {
+            cmd_export_bazel(out.as_deref(), &registry, json)
+        }
         Command::Mcp => mcp::run_stdio(),
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
@@ -874,6 +947,9 @@ fn run_cli() -> Result<()> {
             ToolchainCommand::Install { version, target, registry } => {
                 cmd_toolchain_install(version.as_deref(), target.as_deref(), &registry)
             }
+            ToolchainCommand::BuildFromSource { repo, rev, version, target, dir } => {
+                cmd_toolchain_build_from_source(&repo, rev.as_deref(), &version, target.as_deref(), dir.as_deref())
+            }
             ToolchainCommand::List => cmd_toolchain_list(),
             ToolchainCommand::Active => cmd_toolchain_active(),
         },
@@ -883,6 +959,9 @@ fn run_cli() -> Result<()> {
         Command::Lock { check, json } => cmd_lock(check, json),
         Command::VerifyLog { spec, registry, json } => {
             cmd_verify_log(spec.as_deref(), &registry, json)
+        }
+        Command::Witness { registry, state, init_key, cosign_key, json } => {
+            cmd_witness(&registry, state.as_deref(), init_key.as_deref(), cosign_key.as_deref(), json)
         }
         Command::Trust { command } => match command {
             TrustCommand::Add { seed, repo, workflow, environment, registry, token } => {
@@ -919,7 +998,10 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::Publish { json, .. }
         | Command::Doctor { json, .. }
         | Command::Lock { json, .. }
-        | Command::VerifyLog { json, .. } => !*json,
+        | Command::VerifyLog { json, .. }
+        | Command::Witness { json, .. }
+        | Command::ImportBazel { json, .. }
+        | Command::ExportBazel { json, .. } => !*json,
         Command::Trust {
             command: TrustCommand::List { json, .. },
         } => !*json,
@@ -973,7 +1055,9 @@ pub fn test_checked_add() {{
 }
 
 fn root_project_json(name: &str) -> String {
-    format!("{{\n  \"name\": \"{name}\",\n  \"mounts\": {{\"std\": \"../antt/lib\"}}\n}}\n")
+    format!(
+        "{{\n  \"name\": \"{name}\",\n  \"native-extensions\": [\"nat\"],\n  \"mounts\": {{\n    \"std\": \"../antt/lib\",\n    \"native\": \"../antt/lib/native\"\n  }}\n}}\n"
+    )
 }
 
 fn root_lib_template(name: &str) -> String {
@@ -1974,12 +2058,14 @@ fn print_mutation_summary(mrep: &mutate::MutationReport) {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_audit(
     level_flag: Option<&str>,
     online: bool,
     registry_flag: &Option<String>,
     run_mutate: bool,
     max_mutants: usize,
+    reprove: bool,
     json: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
@@ -2002,6 +2088,76 @@ fn cmd_audit(
         let config = registry::Config::load();
         let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
         audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref());
+    }
+    let mut reproved_results: Vec<serde_json::Value> = Vec::new();
+    if reprove {
+        let rattle_dir = toolchain::active_toolchain_dir()
+            .context("`--reprove` requires an active Rattle toolchain (`maraca toolchain install` or `maraca toolchain build-from-source`)")?;
+        for (dep_name, dep_dir) in resolution.dep_paths() {
+            let Ok(dep_manifest) = Manifest::load(&dep_dir) else {
+                report.passed = false;
+                report.violations.push(format!(
+                    "reprove `{}`: missing maraca.toml in cached source {}",
+                    dep_name,
+                    dep_dir.display()
+                ));
+                reproved_results.push(serde_json::json!({
+                    "name": dep_name,
+                    "ok": false,
+                    "error": "missing maraca.toml",
+                }));
+                continue;
+            };
+            if !json {
+                eprintln!("Re-proving dependency `{}` v{} locally with active toolchain...", dep_name, dep_manifest.seed.version);
+            }
+            let dep_audit = verify::audit_project(&dep_dir)?;
+            let mut dep_ok = dep_audit.proved();
+            let mut dep_err = if dep_ok {
+                String::new()
+            } else {
+                format!(
+                    "static audit failed (axioms={}, holes={}, unproved={})",
+                    dep_audit.axioms, dep_audit.proof_holes, dep_audit.unproved_modules
+                )
+            };
+            if dep_ok && native::can_use_native(&rattle_dir, &dep_dir, &dep_manifest) {
+                match lockfile::LockStore::load(&dep_dir).and_then(|mut dep_lock| dep_lock.resolve_all(&dep_dir, &dep_manifest)) {
+                    Ok(dep_res) => {
+                        match native::run_native(&dep_dir, &dep_manifest, &dep_res, &rattle_dir, true, false, false) {
+                            Ok(nr) => {
+                                if !nr.ok {
+                                    dep_ok = false;
+                                    dep_err = verify::extract_brief_diagnostics(&nr.output);
+                                }
+                            }
+                            Err(e) => {
+                                dep_ok = false;
+                                dep_err = format!("{:#}", e);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        dep_ok = false;
+                        dep_err = format!("resolving dep `{}`: {:#}", dep_name, e);
+                    }
+                }
+            }
+            if !dep_ok {
+                report.passed = false;
+                report.violations.push(format!(
+                    "local reprove FAILED for `{}`: {}",
+                    dep_name,
+                    dep_err.lines().next().unwrap_or("proof error")
+                ));
+            }
+            reproved_results.push(serde_json::json!({
+                "name": dep_name,
+                "version": dep_manifest.seed.version,
+                "ok": dep_ok,
+                "error": if dep_err.is_empty() { serde_json::Value::Null } else { serde_json::Value::String(dep_err) },
+            }));
+        }
     }
     let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
     let effective_level = override_level.unwrap_or(m.policy.level);
@@ -2043,12 +2199,21 @@ fn cmd_audit(
                 "policy_audit": report,
                 "spec_strength": spec_rep,
                 "mutation": mutation_rep,
+                "reproved": if reprove { Some(&reproved_results) } else { None },
                 "passed": report.passed && !mutation_failed,
             }))?
         );
     } else {
         audit::print_report(&report);
         print_spec_strength_summary(&spec_rep);
+        if reprove {
+            let ok_cnt = reproved_results.iter().filter(|r| r["ok"] == true).count();
+            println!(
+                "  local reprove    : {}/{} dependency crate(s) independently re-verified locally",
+                ok_cnt,
+                reproved_results.len()
+            );
+        }
         if let Some(ref mr) = mutation_rep {
             print_mutation_summary(mr);
         }
@@ -3991,6 +4156,177 @@ fn cmd_toolchain_install(version: Option<&str>, target: Option<&str>, registry_f
     );
     println!("  rattle_sha256: {}", report.rattle_sha256);
     println!("  activated as active toolchain");
+    Ok(())
+}
+
+fn cmd_toolchain_build_from_source(
+    repo: &str,
+    rev: Option<&str>,
+    version: &str,
+    target: Option<&str>,
+    dir: Option<&Path>,
+) -> Result<()> {
+    let target = target
+        .map(|t| t.to_string())
+        .unwrap_or_else(toolchain::default_target);
+    let rep = toolchain::build_from_source(repo, rev, version, &target, dir)?;
+    println!("✓ Built Rattle from upstream source (zero third-party binaries)");
+    println!("  toolchain:     {}", rep.name);
+    println!("  directory:     {}", rep.dir.display());
+    println!("  repo:          {} @ {}", rep.repo, rep.rev);
+    println!("  rattle_sha256: {}", rep.rattle_sha256);
+    if !rep.antt_sha256.is_empty() {
+        println!("  antt_sha256:   {}", rep.antt_sha256);
+    }
+    Ok(())
+}
+
+fn cmd_import_bazel(dir: Option<&Path>, dry_run: bool, force: bool, json: bool) -> Result<()> {
+    let target_dir = match dir {
+        Some(d) => d.to_path_buf(),
+        None => std::env::current_dir().context("reading cwd")?,
+    };
+    let rep = bazel_interop::import_bazel(&target_dir, dry_run, force)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if dry_run {
+        println!("# Preview of maraca.toml for `{}` ({}):\n{}", rep.name, rep.kind, rep.toml_preview);
+    } else {
+        println!(
+            "✓ Imported Bazel workspace into {} (`{}` v{}, kind={}, {} dep(s))",
+            rep.manifest_path,
+            rep.name,
+            rep.version,
+            rep.kind,
+            rep.deps.len()
+        );
+        println!("  Your existing BUILD.bazel / MODULE.bazel were left untouched.");
+        println!("  Next: run `maraca shake --brief` or `maraca audit`.");
+    }
+    Ok(())
+}
+
+fn cmd_export_bazel(out: Option<&Path>, registry_flag: &Option<String>, json: bool) -> Result<()> {
+    let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+        .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let rep = bazel_interop::export_bazel(&root, out, &reg_url)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&rep)?);
+    } else if !rep.written_files.is_empty() {
+        println!(
+            "✓ Exported pinned Bazel files for `{}` v{} ({} pinned dep(s)):",
+            rep.seed_name, rep.version, rep.pinned_deps
+        );
+        for f in &rep.written_files {
+            println!("  {}", f);
+        }
+    } else {
+        println!("=== MODULE.bazel ===\n{}", rep.module_bazel);
+        println!("=== BUILD.bazel ===\n{}", rep.build_bazel);
+    }
+    Ok(())
+}
+
+fn cmd_witness(
+    registry_flag: &Option<String>,
+    state_flag: Option<&Path>,
+    init_key: Option<&Path>,
+    cosign_key: Option<&Path>,
+    json: bool,
+) -> Result<()> {
+    if let Some(key_path) = init_key {
+        let (kid, pk_hex) = tlog::init_witness_key(key_path)?;
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "ok": true,
+                    "key_path": key_path.display().to_string(),
+                    "witness_key_id": kid,
+                    "witness_public_key_hex": pk_hex,
+                }))?
+            );
+        } else {
+            println!("✓ Generated Ed25519 witness key at {}", key_path.display());
+            println!("  witness_key_id:     {}", kid);
+            println!("  witness_public_key: {}", pk_hex);
+        }
+        return Ok(());
+    }
+
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, config.token.clone());
+    let state_path = state_flag
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(tlog::default_witness_state_path);
+
+    let prev: Option<tlog::WitnessState> = if state_path.is_file() {
+        let raw = fs::read_to_string(&state_path)
+            .with_context(|| format!("reading witness state {}", state_path.display()))?;
+        Some(serde_json::from_str(&raw).context("parsing witness state JSON")?)
+    } else {
+        None
+    };
+
+    let cp = reg
+        .log_checkpoint()
+        .with_context(|| format!("fetching signed checkpoint from {url}"))?;
+    let now = Utc::now();
+    let next = tlog::verify_checkpoint_transition(&cp, prev.as_ref(), &now.to_rfc3339())?;
+
+    if let Some(parent) = state_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)?;
+        }
+    }
+    fs::write(&state_path, serde_json::to_string_pretty(&next)?)
+        .with_context(|| format!("writing witness state {}", state_path.display()))?;
+
+    let cosig = match cosign_key {
+        Some(kp) => Some(tlog::cosign_checkpoint(&cp, kp, now.timestamp())?),
+        None => None,
+    };
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "registry": url,
+                "state_path": state_path.display().to_string(),
+                "previous_tree_size": prev.as_ref().map(|p| p.tree_size),
+                "checkpoint": cp,
+                "cosignature": cosig,
+            }))?
+        );
+    } else {
+        let growth = match prev {
+            Some(ref p) if next.tree_size > p.tree_size => {
+                format!("+{} entries since last check", next.tree_size - p.tree_size)
+            }
+            Some(_) => "unchanged (root matches pinned state)".to_string(),
+            None => "initial key & root pinned".to_string(),
+        };
+        println!(
+            "✓ Witness verified {} — tree_size={} ({}), key_id={}, root={}...",
+            next.origin,
+            next.tree_size,
+            growth,
+            next.key_id,
+            &next.root_hash[..16.min(next.root_hash.len())]
+        );
+        println!("  state saved: {}", state_path.display());
+        if let Some(c) = cosig {
+            println!(
+                "  cosignature: witness_key_id={} sig={}...",
+                c.witness_key_id,
+                &c.signature_hex[..24.min(c.signature_hex.len())]
+            );
+        }
+    }
     Ok(())
 }
 

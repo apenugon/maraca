@@ -29,6 +29,14 @@ inputs:
     description: 'Optional [policy] trust level override for maraca audit (strict, full_spec, full_functional, used_functional, proved, permissive)'
     required: false
     default: ''
+  pr-comment:
+    description: 'Post or update a proof-audit summary comment on pull requests (requires permissions: pull-requests: write)'
+    required: false
+    default: 'false'
+  github-token:
+    description: 'GitHub token used when pr-comment is true (defaults to github.token)'
+    required: false
+    default: ${{ github.token }}
   publish:
     description: 'Publish the verified crate to maraca.dev via secretless GitHub Actions OIDC (requires permissions: id-token: write) or MARACA_TOKEN'
     required: false
@@ -106,6 +114,103 @@ runs:
           echo "MARACA_EOF"
         } >> "$GITHUB_OUTPUT"
         echo "$AUDIT_OUT"
+
+    - name: Post PR Proof-Audit Comment
+      if: ${{ always() && inputs.pr-comment == 'true' && github.event_name == 'pull_request' && steps.verify.outputs.audit-json != '' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        AUDIT_JSON: ${{ steps.verify.outputs.audit-json }}
+        GITHUB_REPOSITORY: ${{ github.repository }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+      run: |
+        set -euo pipefail
+        python3 - <<'PY'
+        import json, os, urllib.request
+        from typing import Any, Dict, List
+
+        raw = os.environ.get("AUDIT_JSON", "").strip()
+        if not raw:
+            raise SystemExit(0)
+        data: Dict[str, Any] = json.loads(raw)
+        spec: Dict[str, Any] = data.get("spec_strength", {})
+        policy: Dict[str, Any] = data.get("policy_audit", {})
+        mut: Dict[str, Any] = data.get("mutation") or {}
+        passed = bool(data.get("passed", False))
+        tier = str(spec.get("proof_tier_label") or spec.get("proof_tier") or "Verified")
+        full_n = int(spec.get("full_spec_count", 0))
+        pub_n = int(spec.get("pub_fn_count", 0))
+        seed = str(policy.get("seed_name") or "crate")
+        level = str(policy.get("policy_level") or "proved")
+        violations: List[str] = list(policy.get("violations") or [])
+
+        icon = "✅" if passed else "❌"
+        lines: List[str] = [
+            "<!-- maraca-proof-audit -->",
+            f"### {icon} Maraca Formal Proof Audit — `{seed}`",
+            "",
+            "| Metric | Result |",
+            "|---|---|",
+            f"| **Proof Tier** | **{tier}** |",
+            f"| **Full-Spec Contracts** | `{full_n}/{pub_n}` public functions |",
+            f"| **Policy Level** | `{level}` ({'PASS' if policy.get('passed') else 'FAIL'}) |",
+        ]
+        if mut:
+            lines.append(
+                f"| **Proof Mutation Score** | `{mut.get('killed', 0)}/{mut.get('total_mutants', 0)}` killed ({mut.get('kill_rate_pct', 0):.1f}%) |"
+            )
+
+        weak = [f for f in spec.get("functions", []) if f.get("strength") != "full_spec"]
+        if weak:
+            lines.append("")
+            lines.append(f"<details><summary>{len(weak)} public function(s) below <code>full_spec</code></summary>")
+            lines.append("")
+            lines.append("| Function | File | Strength | Note |")
+            lines.append("|---|---|---|---|")
+            for f in weak[:20]:
+                lines.append(f"| `{f.get('name','')}` | `{f.get('file','')}` | `{f.get('strength','')}` | {f.get('reason','')} |")
+            lines.append("")
+            lines.append("</details>")
+
+        if violations:
+            lines.append("")
+            lines.append("**Policy violations:**")
+            for v in violations[:15]:
+                lines.append(f"- {v}")
+
+        lines.append("")
+        lines.append("_Verified with zero-Bazel Rattle + AnTT via [maraca.dev](https://maraca.dev)_")
+        body = "\n".join(lines)
+
+        repo = os.environ["GITHUB_REPOSITORY"]
+        pr = os.environ["PR_NUMBER"]
+        tok = os.environ["GITHUB_TOKEN"]
+        hdrs = {
+            "Authorization": f"Bearer {tok}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "maraca-proof-audit-action",
+        }
+        list_url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments?per_page=100"
+        req = urllib.request.Request(list_url, headers=hdrs)
+        existing_id = None
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            for c in json.loads(resp.read()):
+                if "<!-- maraca-proof-audit -->" in (c.get("body") or ""):
+                    existing_id = c["id"]
+                    break
+        if existing_id:
+            url = f"https://api.github.com/repos/{repo}/issues/comments/{existing_id}"
+            method = "PATCH"
+        else:
+            url = f"https://api.github.com/repos/{repo}/issues/{pr}/comments"
+            method = "POST"
+        req2 = urllib.request.Request(
+            url, data=json.dumps({"body": body}).encode(), headers=hdrs, method=method
+        )
+        with urllib.request.urlopen(req2, timeout=20) as resp2:
+            print(f"PR proof-audit comment {method}: HTTP {resp2.status}")
+        PY
 
     - name: Publish via secretless GitHub Actions OIDC
       if: ${{ inputs.publish == 'true' }}

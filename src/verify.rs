@@ -472,13 +472,57 @@ pub fn extract_brief_diagnostics(output: &str) -> String {
         }
         i += 1;
     }
-    if kept.is_empty() {
+    let mut result = if kept.is_empty() {
         let tail: Vec<&str> = lines.into_iter().rev().take(20).collect();
         tail.into_iter().rev().collect::<Vec<_>>().join("\n")
     } else {
         kept.truncate(80);
         kept.join("\n")
+    };
+    let hints = diagnose_antt_output(output);
+    if !hints.is_empty() {
+        result.push_str("\n\nmaraca proof hints:");
+        for h in hints {
+            result.push_str("\n  • ");
+            result.push_str(&h);
+        }
     }
+    result
+}
+
+/// Pattern-match common AnTT / Rattle proof failure messages and emit concise,
+/// concrete 1-line remediation tips (including `rattle_proof_kit` + `maraca lemmas`).
+pub fn diagnose_antt_output(output: &str) -> Vec<String> {
+    let lower = output.to_ascii_lowercase();
+    let mut hints = Vec::new();
+    let mut push = |s: &str| {
+        if !hints.iter().any(|h: &String| h == s) {
+            hints.push(s.to_string());
+        }
+    };
+
+    if lower.contains("limit of case splits") || lower.contains("case split limit") {
+        push("Case-split blowup: factor the multi-branch spec call into a helper lemma parameterized by its `Option`/result so `grind only (...)` never unfolds every branch inside a loop invariant.");
+    }
+    if lower.contains("did not look into") {
+        push("Opaque spec in `grind`: list the mentioned spec/helper explicitly in `grind only (fn_a, fn_b)` or `unfold` it first.");
+    }
+    if lower.contains("not a constructor in scope") || lower.contains("not in scope") {
+        push("Missing AnTT symbol: add `from native.List use ...` / `from Rattle.<dep>.specs.Lib use ...`, or search available lemmas with `maraca lemmas <query>`.");
+    }
+    if lower.contains("native-extensions") || lower.contains("prim.native") {
+        push("Native Nat/List extension missing: in a proof root's `antt-project.json`, set `\"native-extensions\": [\"nat\"]` and `\"mounts\": {\"std\": \"../antt/lib\", \"native\": \"../antt/lib/native\"}`.");
+    }
+    if lower.contains("loop-") && lower.contains("preserved") {
+        push("Loop invariant preservation failed: strengthen `invariant { ... }` with the exact index/slice relation needed by the next step. Reusable List/Nat/endianness lemmas are available via `maraca add --root rattle_proof_kit`.");
+    }
+    if lower.contains("overflow_") || lower.contains("in_bounds") || lower.contains("index out of bounds") {
+        push("Arithmetic/bounds goal failed: add a `requires { ... }` precondition or loop invariant bounding the index/accumulator strictly below the integer/slice limit.");
+    }
+    if lower.contains("lets it panic") {
+        push("Totality check: mark helper functions/types `#[total]` or add `#![total(derives)]` at the top of `src/lib.rt`.");
+    }
+    hints
 }
 
 /// Render the human-readable certificate.
@@ -693,6 +737,19 @@ found 1 error\n";
         assert!(brief.contains("#![total(derives)]"));
         assert!(!brief.contains("target-width"));
         assert!(!brief.contains("huge_dump"));
+        assert!(brief.contains("maraca proof hints:"));
+        assert!(brief.contains("Arithmetic/bounds goal failed"));
+        assert!(brief.contains("Totality check:"));
+    }
+
+    #[test]
+    fn smart_antt_diagnostics_match_common_failures() {
+        let h = diagnose_antt_output(
+            "error: reached the limit of case splits in validate-loop-rem-preserved; grind did not look into decode_head_spec",
+        );
+        assert!(h.iter().any(|s| s.contains("Case-split blowup")));
+        assert!(h.iter().any(|s| s.contains("Opaque spec in `grind`")));
+        assert!(h.iter().any(|s| s.contains("rattle_proof_kit")));
     }
 
     #[test]

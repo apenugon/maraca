@@ -412,6 +412,159 @@ pub fn active_toolchain_dir() -> Option<PathBuf> {
     None
 }
 
+/// Result of `maraca toolchain build-from-source`.
+#[derive(Debug, Serialize)]
+pub struct SourceBuildReport {
+    pub dir: PathBuf,
+    pub name: String,
+    pub version: String,
+    pub target: String,
+    pub repo: String,
+    pub rev: String,
+    pub rattle_sha256: String,
+    pub antt_sha256: String,
+}
+
+/// Build the Rattle compiler (`//build:rattle`) directly from upstream Git source
+/// with zero third-party prebuilt binaries, compute SHA-256 digests, and activate
+/// the resulting toolchain under `~/.maraca/toolchains/`.
+pub fn build_from_source(
+    repo: &str,
+    rev: Option<&str>,
+    version: &str,
+    target: &str,
+    work_dir: Option<&Path>,
+) -> Result<SourceBuildReport> {
+    let tc_name = format!("rattle-{}-{}-source", version, target);
+    let dest = work_dir
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| crate::registry::toolchains_dir().join(&tc_name));
+
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    if !dest.join(".git").exists() {
+        eprintln!("Cloning upstream Rattle source from {}...", repo);
+        let status = std::process::Command::new("git")
+            .args(["clone", repo, &dest.to_string_lossy()])
+            .status()
+            .context("spawning git clone")?;
+        if !status.success() {
+            bail!("git clone {} failed", repo);
+        }
+    } else {
+        eprintln!("Reusing existing source checkout at {}", dest.display());
+    }
+
+    if let Some(r) = rev {
+        if !r.trim().is_empty() {
+            eprintln!("Checking out pinned revision {}...", r);
+            let status = std::process::Command::new("git")
+                .args(["checkout", r])
+                .current_dir(&dest)
+                .status()
+                .context("spawning git checkout")?;
+            if !status.success() {
+                bail!("git checkout {} failed", r);
+            }
+        }
+    }
+
+    let resolved_rev = std::process::Command::new("git")
+        .args(["rev-parse", "HEAD"])
+        .current_dir(&dest)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| rev.unwrap_or("HEAD").to_string());
+
+    // Upstream repo may place the Bazel root in `<repo>/rattle` or directly at `<repo>`.
+    let rattle_root = if dest.join("rattle/MODULE.bazel").is_file() {
+        dest.join("rattle")
+    } else {
+        dest.clone()
+    };
+
+    let bazel_bin = crate::bazel::find_bazel()
+        .context("building Rattle from source requires Bazel 9 (`bazel` / `bazelisk`)")?;
+    eprintln!(
+        "Building Rattle from source in {} (rev {}) using {}...",
+        rattle_root.display(),
+        &resolved_rev[..resolved_rev.len().min(12)],
+        bazel_bin.display()
+    );
+    let mut cmd = std::process::Command::new(&bazel_bin);
+    cmd.args(["build", "//build:rattle"])
+        .current_dir(&rattle_root);
+    for (k, v) in crate::bazel::bazel_extra_env() {
+        cmd.env(k, v);
+    }
+    let status = cmd.status().context("running bazel build //build:rattle")?;
+    if !status.success() {
+        bail!(
+            "upstream `bazel build //build:rattle` failed in {} (rev {})",
+            rattle_root.display(),
+            resolved_rev
+        );
+    }
+
+    let rattle_bin = [
+        rattle_root.join("build/rattle"),
+        rattle_root.join("bazel-bin/build/rattle"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .with_context(|| {
+        format!(
+            "build completed but neither build/rattle nor bazel-bin/build/rattle exists in {}",
+            rattle_root.display()
+        )
+    })?;
+
+    // Ensure `build/rattle` exists at the standard location expected by maraca.
+    let std_bin = rattle_root.join("build/rattle");
+    if rattle_bin != std_bin {
+        if let Some(p) = std_bin.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(&rattle_bin, &std_bin)?;
+    }
+
+    let rattle_sha256 = crate::archive::hash_file(&std_bin)?;
+    let antt_bin = rattle_root.join("build/cargo/release/antt");
+    let antt_sha256 = if antt_bin.is_file() {
+        crate::archive::hash_file(&antt_bin)?
+    } else {
+        String::new()
+    };
+
+    let _ = fs::write(
+        rattle_root.join(".source_provenance"),
+        format!(
+            "repo={}\nrev={}\nrattle_sha256={}\nantt_sha256={}\n",
+            repo, resolved_rev, rattle_sha256, antt_sha256
+        ),
+    );
+
+    if work_dir.is_none() {
+        let mut config = crate::registry::Config::load();
+        config.set_active(&tc_name)?;
+    }
+
+    Ok(SourceBuildReport {
+        dir: rattle_root,
+        name: tc_name,
+        version: version.to_string(),
+        target: target.to_string(),
+        repo: repo.to_string(),
+        rev: resolved_rev,
+        rattle_sha256,
+        antt_sha256,
+    })
+}
+
 #[allow(dead_code)] // used by `toolchain install` resolution tests
 /// Pick the toolchain release for a project's `[toolchain] rattle = "<ver>"`.
 pub fn resolve_release(listing: &[ToolchainRelease], version: &str, target: &str) -> Option<ToolchainRelease> {
