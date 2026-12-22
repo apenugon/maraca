@@ -24,6 +24,7 @@ mod audit;
 mod bazel;
 mod bazel_interop;
 mod cabi;
+mod couplet;
 mod diff;
 mod docgen;
 mod lemmas;
@@ -290,6 +291,12 @@ enum Command {
         /// Maximum number of proof mutants to test with --mutate (default: 24)
         #[arg(long, default_value_t = 24)]
         max_mutants: usize,
+        /// Require Couplet (github.com/notrabbits/rattle-couplet) uniqueness verification (fails if Couplet/Bazel is unavailable)
+        #[arg(long)]
+        couplet: bool,
+        /// Skip default Couplet uniqueness verification during rapid local iteration
+        #[arg(long)]
+        no_couplet: bool,
     },
     /// Run a zero-trust dependency policy, contract-strength, and optional proof-mutation audit
     Audit {
@@ -314,6 +321,9 @@ enum Command {
         /// Independently re-run local Rattle + AnTT proof verification on every locked dependency
         #[arg(long)]
         reprove: bool,
+        /// Run Couplet (github.com/notrabbits/rattle-couplet) formal contract-uniqueness verification
+        #[arg(long)]
+        couplet: bool,
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
@@ -863,30 +873,30 @@ fn run_cli() -> Result<()> {
         Command::Run { no_gen, regen, recheck_std, verbose, args } => {
             cmd_run(no_gen, regen, recheck_std, verbose, &args)
         }
-        Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants } => {
+        Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants);
+                    let r = cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants)
+                cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet)
             }
         }
-        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, json } => {
+        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, couplet, json } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, json);
+                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, json);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, json)
+                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, json)
             }
         }
         Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
@@ -2066,6 +2076,7 @@ fn cmd_audit(
     run_mutate: bool,
     max_mutants: usize,
     reprove: bool,
+    run_couplet: bool,
     json: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
@@ -2190,6 +2201,27 @@ fn cmd_audit(
     };
 
     let mutation_failed = mutation_rep.as_ref().map(|r| r.survived > 0).unwrap_or(false);
+    let couplet_rep = if run_couplet {
+        let rattle_dir = toolchain::active_toolchain_dir()
+            .context("`--couplet` requires an active Rattle toolchain (`maraca toolchain install`)")?;
+        if !json {
+            eprintln!("Running Couplet formal contract-uniqueness check (github.com/notrabbits/rattle-couplet)...");
+        }
+        Some(couplet::run_couplet(&root, &m, &resolution, &rattle_dir)?)
+    } else {
+        None
+    };
+    let couplet_failed = couplet_rep.as_ref().map(|r| !r.passes_highest_tier()).unwrap_or(false);
+    if couplet_failed {
+        if let Some(ref cr) = couplet_rep {
+            report.passed = false;
+            report.violations.push(format!(
+                "Couplet (notrabbits/rattle-couplet) failed highest-tier gate: {} COUPLET (loose), {} WRITER'S BLOCK (impossible)",
+                cr.couplets + cr.revised,
+                cr.impossible
+            ));
+        }
+    }
     if json {
         println!(
             "{}",
@@ -2199,8 +2231,9 @@ fn cmd_audit(
                 "policy_audit": report,
                 "spec_strength": spec_rep,
                 "mutation": mutation_rep,
+                "couplet": couplet_rep,
                 "reproved": if reprove { Some(&reproved_results) } else { None },
-                "passed": report.passed && !mutation_failed,
+                "passed": report.passed && !mutation_failed && !couplet_failed,
             }))?
         );
     } else {
@@ -2217,8 +2250,11 @@ fn cmd_audit(
         if let Some(ref mr) = mutation_rep {
             print_mutation_summary(mr);
         }
+        if let Some(ref cr) = couplet_rep {
+            couplet::print_couplet_summary(cr);
+        }
     }
-    if !report.passed || mutation_failed {
+    if !report.passed || mutation_failed || couplet_failed {
         std::process::exit(1);
     }
     Ok(())
@@ -3056,6 +3092,8 @@ fn cmd_verify(
     recheck_core: bool,
     run_mutate: bool,
     max_mutants: usize,
+    require_couplet: bool,
+    no_couplet: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no Seed.toml found in this directory or any parent")?;
@@ -3253,12 +3291,67 @@ fn cmd_verify(
         None
     };
 
+    // Run Couplet (github.com/notrabbits/rattle-couplet) by default whenever installed
+    // alongside the active toolchain (and not skipped via --no-couplet or --skip-bazel).
+    // Explicit --couplet requires Couplet to be installed and fails if unavailable.
+    let mut couplet_skip_note: Option<String> = None;
+    let couplet_rep = if !no_couplet && !skip_bazel && build_ok && proved && m.seed.kind != SeedKind::Root {
+        if let Some(ref tc_dir) = rattle_dir {
+            let has_couplet = couplet::find_couplet_dir(tc_dir).is_some();
+            if has_couplet || require_couplet {
+                if !json && !brief {
+                    eprintln!("Running Couplet formal contract-uniqueness check (github.com/notrabbits/rattle-couplet)...");
+                }
+                match couplet::run_couplet(&root, &m, &resolution, tc_dir) {
+                    Ok(cr) => {
+                        if !cr.passes_highest_tier() {
+                            failures.push(format!(
+                                "Couplet uniqueness check failed: {} COUPLET (loose), {} WRITER'S BLOCK (impossible)",
+                                cr.couplets + cr.revised,
+                                cr.impossible
+                            ));
+                        }
+                        Some(cr)
+                    }
+                    Err(e) if require_couplet => return Err(e),
+                    Err(e) => {
+                        couplet_skip_note = Some(format!(
+                            "skipped ({}; checked automatically server-side on `maraca publish`)",
+                            e.to_string().lines().next().unwrap_or("unavailable")
+                        ));
+                        None
+                    }
+                }
+            } else {
+                couplet_skip_note = Some(
+                    "not installed locally (clone https://github.com/notrabbits/rattle-couplet into <toolchain>/playground/couplet; checked automatically server-side on `maraca publish`)"
+                        .to_string(),
+                );
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
     let (cert_tier, cert_tier_label) = if !proved {
         ("unproved_bin".to_string(), "Compiled (Unproved)".to_string())
     } else if m.seed.kind == SeedKind::Root {
         ("proof_root".to_string(), "AnTT Proof Library".to_string())
     } else if m.seed.kind == SeedKind::Bin && spec_rep.pub_fn_count == 0 {
         ("verified_bin".to_string(), "Verified Binary".to_string())
+    } else if couplet_rep.as_ref().map(|cr| cr.impossible > 0).unwrap_or(false) {
+        (
+            "partial_spec".to_string(),
+            "Partial (Couplet: Impossible Contract)".to_string(),
+        )
+    } else if couplet_rep.as_ref().map(|cr| !cr.passes_highest_tier()).unwrap_or(false) {
+        (
+            "partial_spec".to_string(),
+            "Partial (Couplet: Non-Unique Spec)".to_string(),
+        )
     } else if mutation_rep.as_ref().map(|mr| mr.survived > 0).unwrap_or(false) {
         (
             "partial_spec".to_string(),
@@ -3295,6 +3388,9 @@ fn cmd_verify(
             if let Some(ref mr) = mutation_rep {
                 obj.insert("mutation".to_string(), serde_json::to_value(mr)?);
             }
+            if let Some(ref cr) = couplet_rep {
+                obj.insert("couplet".to_string(), serde_json::to_value(cr)?);
+            }
         }
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -3302,6 +3398,11 @@ fn cmd_verify(
         print_spec_strength_summary(&spec_rep);
         if let Some(ref mr) = mutation_rep {
             print_mutation_summary(mr);
+        }
+        if let Some(ref cr) = couplet_rep {
+            couplet::print_couplet_summary(cr);
+        } else if let Some(ref note) = couplet_skip_note {
+            println!("  couplet          : {}", note);
         }
     }
 
