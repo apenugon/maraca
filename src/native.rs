@@ -264,6 +264,20 @@ pub struct CrateOutputs {
     pub is_stdlib: bool,
 }
 
+/// Typed error distinguishing a genuine Rattle compiler / AnTT proof rejection
+/// (non-zero exit from an executed `rattle` step) from infrastructure failures
+/// (missing toolchain, failed spawn, I/O errors).
+#[derive(Debug)]
+struct RattleStepFailed(String);
+
+impl std::fmt::Display for RattleStepFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RattleStepFailed {}
+
 #[derive(Debug)]
 pub struct NativeRunResult {
     pub ok: bool,
@@ -1495,7 +1509,7 @@ fn compile_and_prove_crate(
     let (ok, out) = run_rattle(&cache.layout.rattle_bin, &args)?;
     logs.push_str(&out);
     if !ok {
-        bail!("{}", logs);
+        return Err(anyhow::Error::new(RattleStepFailed(logs)));
     }
 
     // 2. bodies + export
@@ -1523,7 +1537,7 @@ fn compile_and_prove_crate(
     let (ok, out) = run_rattle(&cache.layout.rattle_bin, &b_args)?;
     logs.push_str(&out);
     if !ok {
-        bail!("{}", logs);
+        return Err(anyhow::Error::new(RattleStepFailed(logs)));
     }
 
     // 2b. Platform codegen artifact: `.rts` object on Linux x86-64, `.mir` on macOS arm64.
@@ -1551,7 +1565,7 @@ fn compile_and_prove_crate(
             let (ok, out) = run_rattle(&cache.layout.rattle_bin, &obj_args)?;
             logs.push_str(&out);
             if !ok {
-                bail!("{}", logs);
+                return Err(anyhow::Error::new(RattleStepFailed(logs)));
             }
             (Some(rts), None)
         }
@@ -1579,7 +1593,7 @@ fn compile_and_prove_crate(
             let (ok, out) = run_rattle(&cache.layout.rattle_bin, &mir_args)?;
             logs.push_str(&out);
             if !ok {
-                bail!("{}", logs);
+                return Err(anyhow::Error::new(RattleStepFailed(logs)));
             }
             (None, Some(mir))
         }
@@ -1666,7 +1680,7 @@ fn compile_and_prove_crate(
         let (ok, out) = run_rattle(&cache.layout.rattle_bin, &c_args)?;
         logs.push_str(&out);
         if !ok {
-            bail!("{}", logs);
+            return Err(anyhow::Error::new(RattleStepFailed(logs)));
         }
         final_contracts = Some(contracts_out.clone());
     }
@@ -1720,7 +1734,7 @@ fn compile_and_prove_crate(
     let (ok, out) = run_rattle(&cache.layout.rattle_bin, &t_args)?;
     logs.push_str(&out);
     if !ok {
-        bail!("{}", logs);
+        return Err(anyhow::Error::new(RattleStepFailed(logs)));
     }
 
     let final_theorem = if is_shared {
@@ -1751,7 +1765,7 @@ fn compile_and_prove_crate(
         let (ok, out) = run_rattle(&cache.layout.rattle_bin, &ty_args)?;
         logs.push_str(&out);
         if !ok {
-            bail!("{}", logs);
+            return Err(anyhow::Error::new(RattleStepFailed(logs)));
         }
         typing_out
     } else {
@@ -1920,7 +1934,7 @@ pub fn run_native(
                 dep_name
             );
         }
-        let (co, out) = compile_and_prove_crate(
+        match compile_and_prove_crate(
             &cache,
             dep_name,
             dep_dir,
@@ -1930,9 +1944,25 @@ pub fn run_native(
             true,
             proved,
             false,
-        )?;
-        logs.push_str(&out);
-        built.insert(dep_name.clone(), co);
+        ) {
+            Ok((co, out)) => {
+                logs.push_str(&out);
+                built.insert(dep_name.clone(), co);
+            }
+            Err(e) => {
+                if let Some(rf) = e.downcast_ref::<RattleStepFailed>() {
+                    logs.push_str(&rf.0);
+                    return Ok(NativeRunResult {
+                        ok: false,
+                        binary_path: None,
+                        tests_passed: 0,
+                        tests_failed: 0,
+                        output: logs,
+                    });
+                }
+                return Err(e);
+            }
+        }
     }
 
     // 2. Compile (and prove when `proved`) root crate
@@ -1944,7 +1974,7 @@ pub fn run_native(
         );
     }
     let root_out_dir = out_root.join("crate");
-    let (root_co, out) = compile_and_prove_crate(
+    let root_co = match compile_and_prove_crate(
         &cache,
         &m.seed.name,
         root,
@@ -1954,8 +1984,25 @@ pub fn run_native(
         !is_bin,
         proved,
         false,
-    )?;
-    logs.push_str(&out);
+    ) {
+        Ok((co, out)) => {
+            logs.push_str(&out);
+            co
+        }
+        Err(e) => {
+            if let Some(rf) = e.downcast_ref::<RattleStepFailed>() {
+                logs.push_str(&rf.0);
+                return Ok(NativeRunResult {
+                    ok: false,
+                    binary_path: None,
+                    tests_passed: 0,
+                    tests_failed: 0,
+                    output: logs,
+                });
+            }
+            return Err(e);
+        }
+    };
 
     // 3. Link binary executable if kind == bin
     let mut binary_path = None;
