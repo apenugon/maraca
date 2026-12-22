@@ -271,7 +271,11 @@ pub fn find_antt_core(rattle_dir: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
-/// Recheck generated `.oantt` theorem files using the independent `antt-core` second kernel.
+/// Recheck generated `.oantt` cache directories using the independent `antt-core` second kernel.
+///
+/// Upstream `antt-core` (Rattle `3237c1496bb7`) accepts folders of `.oantt` files, `.core.antt`
+/// files, or GNU `.a` archives — NOT individual `.oantt` files — and requires inputs in
+/// dependency order (`checked_logic` first, then dependency caches, then crate caches).
 pub fn recheck_with_antt_core(
     project_root: &Path,
     rattle_dir: Option<&Path>,
@@ -284,66 +288,193 @@ pub fn recheck_with_antt_core(
         );
     };
 
-    let mut oantt_files = Vec::new();
-    for search_dir in [
+    let (inputs, skipped_theorem_dirs) = collect_antt_core_inputs(project_root, rattle_dir);
+    if inputs.is_empty() {
+        anyhow::bail!(
+            "no compiled .oantt cache directories found under target/maraca/ or bazel-bin/ to recheck"
+        );
+    }
+
+    // `Prim.Axiom.lem` and `Prim.Axiom.ac` are declared in AnTT's built-in stdlib logic
+    // (matching upstream `rattle/bootstrap/recheck/recheck.sh`); any other axiom is rejected.
+    let mut cmd = Command::new(&core_bin);
+    cmd.args([
+        "--kernel",
+        "proved",
+        "--allow-native-ext",
+        "nat,char,string",
+        "--allow-axioms",
+        "Prim.Axiom.lem,Prim.Axiom.ac",
+    ]);
+    for dir in &inputs {
+        cmd.arg(dir);
+    }
+    let out = cmd
+        .output()
+        .with_context(|| format!("running {}", core_bin.display()))?;
+    let mut text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    if !out.status.success() {
+        anyhow::bail!(
+            "antt-core second-kernel recheck FAILED (exit {:?}):\n{}",
+            out.status.code(),
+            text
+        );
+    }
+    if !skipped_theorem_dirs.is_empty() {
+        text.push_str(&format!(
+            "\nnote: rechecked base logic and contracts caches ({} dir(s)); skipped {} theorem/typing cache dir(s) because unpacked stdlib .cache directories (e.g. core.contracts.cache from a full Bazel build) are not present in native-cache.\n",
+            inputs.len(),
+            skipped_theorem_dirs.len()
+        ));
+    }
+    Ok((inputs.len(), text))
+}
+
+/// Collect `antt-core` input directories in dependency order:
+/// 1. Base logic directory (`checked_logic` / `checked_linux_logic`)
+/// 2. Stdlib/dependency `.cache` directories (when present on disk, e.g. under `bazel-bin/`)
+/// 3. Crate `.contracts.cache` directories (and theorem/typing/verdict caches when stdlib caches exist)
+fn collect_antt_core_inputs(
+    project_root: &Path,
+    rattle_dir: Option<&Path>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let mut logic_dirs = Vec::new();
+    let mut stdlib_caches = Vec::new();
+    let mut contract_caches = Vec::new();
+    let mut theorem_caches = Vec::new();
+    let mut typing_caches = Vec::new();
+    let mut verdict_caches = Vec::new();
+
+    // 1. Base checked logic folder (prefer checked_logic, fall back to checked_linux_logic).
+    let mut logic_candidates = Vec::new();
+    if let Some(d) = rattle_dir {
+        logic_candidates.push(d.join("native-cache/bazel/checked_logic"));
+        logic_candidates.push(d.join("native-cache/bazel/checked_linux_logic"));
+        logic_candidates.push(d.join("bazel-bin/bazel/checked_logic"));
+        logic_candidates.push(d.join("bazel-bin/bazel/checked_linux_logic"));
+    }
+    logic_candidates.push(project_root.join("bazel-bin/bazel/checked_logic"));
+    logic_candidates.push(project_root.join("bazel-bin/bazel/checked_linux_logic"));
+    for cand in logic_candidates {
+        if dir_has_oantt(&cand) {
+            logic_dirs.push(cand);
+            break;
+        }
+    }
+
+    // 2. Discover .cache directories containing .oantt files under target/maraca and bazel-bin.
+    let mut raw_dirs = Vec::new();
+    for root in [
         project_root.join("target/maraca"),
         project_root.join("bazel-bin"),
     ] {
-        collect_oantt(&search_dir, &mut oantt_files);
+        collect_oantt_dirs(&root, &mut raw_dirs);
     }
-    oantt_files.sort();
-    oantt_files.dedup();
-    if oantt_files.is_empty() {
-        anyhow::bail!(
-            "no compiled .oantt theorem files found under target/maraca/ or bazel-bin/ to recheck"
-        );
+    raw_dirs.sort();
+    raw_dirs.dedup();
+
+    for dir in raw_dirs {
+        let name = dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        let path_str = dir.to_string_lossy();
+        if name == "checked_logic" || name == "checked_linux_logic" {
+            if logic_dirs.is_empty() {
+                logic_dirs.push(dir);
+            }
+            continue;
+        }
+        if path_str.contains("/library/") {
+            stdlib_caches.push(dir);
+        } else if name.ends_with(".contracts.cache") {
+            contract_caches.push(dir);
+        } else if name.ends_with(".theorem.cache") || name.ends_with(".untyped-theorem.cache") {
+            theorem_caches.push(dir);
+        } else if name.ends_with(".typing.cache") {
+            typing_caches.push(dir);
+        } else if name.ends_with(".verdict.cache") {
+            verdict_caches.push(dir);
+        } else {
+            contract_caches.push(dir);
+        }
     }
 
-    let mut checked = 0usize;
-    let mut summary = String::new();
-    for f in &oantt_files {
-        let out = Command::new(&core_bin)
-            .args(["--kernel", "proved", "--allow-native-ext", "nat,list,char,string"])
-            .arg(f)
-            .output()
-            .with_context(|| format!("running {} {}", core_bin.display(), f.display()))?;
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        if !out.status.success() {
-            anyhow::bail!(
-                "antt-core second-kernel recheck FAILED on {}:\n{}",
-                f.display(),
-                text
-            );
-        }
-        checked += 1;
-        if !text.trim().is_empty() {
-            summary.push_str(text.trim());
-            summary.push('\n');
-        }
+    // Order stdlib caches: contracts before theorems before typing.
+    stdlib_caches.sort_by_key(|p| {
+        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let phase = if n.ends_with(".contracts.cache") {
+            0
+        } else if n.ends_with(".theorem.cache") || n.ends_with(".untyped-theorem.cache") {
+            1
+        } else {
+            2
+        };
+        (phase, p.clone())
+    });
+
+    let has_stdlib_caches = !stdlib_caches.is_empty();
+    let mut ordered = Vec::new();
+    ordered.extend(logic_dirs);
+    ordered.extend(stdlib_caches);
+    ordered.extend(contract_caches);
+
+    let mut skipped = Vec::new();
+    if has_stdlib_caches {
+        ordered.extend(theorem_caches);
+        ordered.extend(typing_caches);
+        ordered.extend(verdict_caches);
+    } else {
+        // Without unpacked stdlib `.cache` directories (e.g. core.contracts.cache),
+        // crate theorem/typing caches reference Rattle-core-mir definitions that are
+        // only carried inside packed native-cache `.contracts` bundles.
+        skipped.extend(theorem_caches);
+        skipped.extend(typing_caches);
+        skipped.extend(verdict_caches);
     }
-    Ok((checked, summary))
+
+    (ordered, skipped)
 }
 
-fn collect_oantt(dir: &Path, out: &mut Vec<PathBuf>) {
+fn dir_has_oantt(dir: &Path) -> bool {
     let Ok(entries) = fs::read_dir(dir) else {
-        return;
+        return false;
     };
     for e in entries.flatten() {
         let p = e.path();
-        if p.is_dir() {
-            collect_oantt(&p, out);
-        } else if p.extension().and_then(|s| s.to_str()) == Some("oantt")
-            && p.file_name()
-                .and_then(|s| s.to_str())
-                .map(|n| n.contains("theorems") || n.contains("verdict"))
-                .unwrap_or(false)
-        {
-            out.push(p);
+        if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("oantt") {
+            return true;
         }
+    }
+    false
+}
+
+fn collect_oantt_dirs(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut has_oantt = false;
+    let mut subdirs = Vec::new();
+    for e in entries.flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            // `antt-core` descends into `long/` automatically when given its parent folder.
+            if p.file_name().and_then(|s| s.to_str()) != Some("long") {
+                subdirs.push(p);
+            }
+        } else if p.extension().and_then(|s| s.to_str()) == Some("oantt") {
+            has_oantt = true;
+        }
+    }
+    if has_oantt {
+        out.push(dir.to_path_buf());
+    }
+    for sub in subdirs {
+        collect_oantt_dirs(&sub, out);
     }
 }
 

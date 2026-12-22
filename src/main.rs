@@ -2055,11 +2055,20 @@ fn print_spec_strength_summary(spec_rep: &spec_strength::CrateSpecReport) {
 }
 
 fn print_mutation_summary(mrep: &mutate::MutationReport) {
-    let icon = if mrep.survived == 0 { "✔" } else { "✘" };
-    println!(
-        "  proof mutation   : {}/{} mutants killed ({:.1}%) {}",
-        mrep.killed, mrep.total_mutants, mrep.kill_rate_pct, icon
-    );
+    match mrep.kill_rate_pct {
+        None => {
+            println!(
+                "  proof mutation   : 0/0 mutants (N/A — no contract-carrying pub fn mutation candidates)"
+            );
+        }
+        Some(pct) => {
+            let icon = if mrep.survived == 0 { "✔" } else { "✘" };
+            println!(
+                "  proof mutation   : {}/{} mutants killed ({:.1}%) {}",
+                mrep.killed, mrep.total_mutants, pct, icon
+            );
+        }
+    }
     for r in mrep.results.iter().filter(|r| !r.killed) {
         println!(
             "    ✘ SURVIVED: {}::{} ({}) — contract allowed sabotaged body to pass AnTT!",
@@ -3224,9 +3233,15 @@ fn cmd_verify(
     if recheck_core && build_ok {
         let tc = toolchain::active_toolchain_dir();
         match verify::recheck_with_antt_core(&root, tc.as_deref()) {
-            Ok((n, _summary)) => {
+            Ok((n, summary)) => {
                 if !json && !brief {
-                    println!("antt-core second-kernel recheck PASSED ✓ ({} .oantt file(s))", n);
+                    println!(
+                        "antt-core second-kernel recheck PASSED ✓ ({} cache dir(s))",
+                        n
+                    );
+                    for line in summary.lines().filter(|l| l.starts_with("note:")) {
+                        println!("  {}", line);
+                    }
                 }
             }
             Err(e) => {

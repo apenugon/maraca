@@ -752,12 +752,30 @@ fn header_has_functional_contract(lines: &[&str], start_idx: usize) -> bool {
             }
             if seen_lparen && paren_depth == 0 && bracket_depth == 0 {
                 // Check for `ensures` or `requires` keyword before the body `{`
+                // (allowing an optional clause label, e.g. `ensures value { ... }`).
                 if starts_with_word(&s[idx..], "ensures") || starts_with_word(&s[idx..], "requires") {
                     has_contract = true;
                     let kw_len = if starts_with_word(&s[idx..], "ensures") { 7 } else { 8 };
                     idx += kw_len;
                     while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
                         idx += 1;
+                    }
+                    if idx < bytes.len() && (bytes[idx].is_ascii_alphabetic() || bytes[idx] == b'_') {
+                        let mut label_end = idx + 1;
+                        while label_end < bytes.len()
+                            && (bytes[label_end].is_ascii_alphanumeric()
+                                || bytes[label_end] == b'_'
+                                || bytes[label_end] == b'-')
+                        {
+                            label_end += 1;
+                        }
+                        let mut after_label = label_end;
+                        while after_label < bytes.len() && bytes[after_label].is_ascii_whitespace() {
+                            after_label += 1;
+                        }
+                        if after_label < bytes.len() && bytes[after_label] == b'{' {
+                            idx = after_label;
+                        }
                     }
                     if idx < bytes.len() && bytes[idx] == b'{' {
                         in_contract_braces = 1;

@@ -385,7 +385,8 @@ fn is_shape_only_spec_body(body: &str) -> bool {
     true
 }
 
-/// Extract balanced `{ ... }` blocks following `keyword` (`ensures` or `requires`).
+/// Extract balanced `{ ... }` blocks following `keyword` (`ensures` or `requires`),
+/// allowing an optional clause label (e.g. `ensures value { ... }` or `requires bounds-end { ... }`).
 pub fn extract_contract_clauses(decl: &str, keyword: &str) -> Vec<String> {
     let mut out = Vec::new();
     let bytes = decl.as_bytes();
@@ -395,27 +396,50 @@ pub fn extract_contract_clauses(decl: &str, keyword: &str) -> Vec<String> {
         if &bytes[i..i + kw.len()] == kw {
             let prev_ok = i == 0
                 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_');
-            let mut j = i + kw.len();
-            while j < bytes.len() && bytes[j].is_ascii_whitespace() {
-                j += 1;
-            }
-            if prev_ok && j < bytes.len() && bytes[j] == b'{' {
-                let start = j + 1;
-                let mut depth = 1usize;
-                j += 1;
-                while j < bytes.len() && depth > 0 {
-                    if bytes[j] == b'{' {
-                        depth += 1;
-                    } else if bytes[j] == b'}' {
-                        depth -= 1;
-                    }
+            let after_kw = i + kw.len();
+            let next_ok = after_kw < bytes.len()
+                && (bytes[after_kw].is_ascii_whitespace() || bytes[after_kw] == b'{');
+            if prev_ok && next_ok {
+                let mut j = after_kw;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
                     j += 1;
                 }
-                if depth == 0 {
-                    let body = decl[start..j - 1].trim().to_string();
-                    out.push(body);
-                    i = j;
-                    continue;
+                // Optional clause label identifier before `{` (e.g. `ensures value { ... }`).
+                if j < bytes.len() && (bytes[j].is_ascii_alphabetic() || bytes[j] == b'_') {
+                    let mut label_end = j + 1;
+                    while label_end < bytes.len()
+                        && (bytes[label_end].is_ascii_alphanumeric()
+                            || bytes[label_end] == b'_'
+                            || bytes[label_end] == b'-')
+                    {
+                        label_end += 1;
+                    }
+                    let mut after_label = label_end;
+                    while after_label < bytes.len() && bytes[after_label].is_ascii_whitespace() {
+                        after_label += 1;
+                    }
+                    if after_label < bytes.len() && bytes[after_label] == b'{' {
+                        j = after_label;
+                    }
+                }
+                if j < bytes.len() && bytes[j] == b'{' {
+                    let start = j + 1;
+                    let mut depth = 1usize;
+                    j += 1;
+                    while j < bytes.len() && depth > 0 {
+                        if bytes[j] == b'{' {
+                            depth += 1;
+                        } else if bytes[j] == b'}' {
+                            depth -= 1;
+                        }
+                        j += 1;
+                    }
+                    if depth == 0 {
+                        let body = decl[start..j - 1].trim().to_string();
+                        out.push(body);
+                        i = j;
+                        continue;
+                    }
                 }
             }
         }
@@ -1465,5 +1489,21 @@ blake3_compress_spec cv m c l f = bit_xor (get_or cv 0 0) l ∷ []
             &shape,
         );
         assert_eq!(r_val_elim.strength, ContractStrength::FullSpec);
+
+        // 8. Named ensures / requires clauses (`ensures value { ... }`, `requires bounds-end { ... }`) -> FullSpec
+        let r_named = grade_pub_fn_decl(
+            "src/lib.rt",
+            "eval_policy",
+            "#[total]\npub fn eval_policy(p: &Policy, policy: &Policy) -> bool\n  requires bounds-end { p.now ≤ policy.now }\n  ensures value { result ≡ specs.eval p.now policy.now }",
+            &shape,
+        );
+        assert_eq!(r_named.strength, ContractStrength::FullSpec);
+        assert_eq!(
+            extract_contract_clauses(
+                "pub fn f() requires bounds-end { x < 10 } ensures value { result ≡ g x }",
+                "requires"
+            ),
+            vec!["x < 10".to_string()]
+        );
     }
 }

@@ -31,10 +31,12 @@ pub struct MutantResult {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MutationReport {
+    pub baseline_verified: bool,
     pub total_mutants: usize,
     pub killed: usize,
     pub survived: usize,
-    pub kill_rate_pct: f64,
+    /// Percentage of mutants killed, or `None` (`null` / `N/A`) when `total_mutants == 0`.
+    pub kill_rate_pct: Option<f64>,
     pub results: Vec<MutantResult>,
 }
 
@@ -403,7 +405,40 @@ pub fn run_proof_mutation(
     let _guard = TempDirGuard(tmp_path.clone());
     copy_project_for_mutation(root, &tmp_path)?;
 
-    let mut report = MutationReport::default();
+    // Always verify the unmutated baseline inside the mutation sandbox first so
+    // broken toolchains or sandbox setup errors can never produce false "kills".
+    let _ = fs::remove_dir_all(tmp_path.join("target/maraca/crate"));
+    let baseline = native::run_native(
+        &tmp_path,
+        manifest,
+        resolution,
+        rattle_dir,
+        true,
+        false,
+        false,
+    )
+    .context("mutation sandbox unmutated baseline failed to run")?;
+    if !baseline.ok {
+        let detail = baseline
+            .output
+            .lines()
+            .rev()
+            .take(12)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect::<Vec<_>>()
+            .join("\n");
+        anyhow::bail!(
+            "mutation sandbox unmutated baseline failed proof verification (refusing to score mutants):\n{}",
+            detail
+        );
+    }
+
+    let mut report = MutationReport {
+        baseline_verified: true,
+        ..MutationReport::default()
+    };
     for (rel_path, rel_str, fn_name, desc, mutated_src) in plan {
         let dst_file = tmp_path.join(&rel_path);
         let orig_backup = fs::read_to_string(&dst_file)?;
@@ -424,10 +459,15 @@ pub fn run_proof_mutation(
         // Restore original file before next mutant.
         fs::write(&dst_file, &orig_backup)?;
 
-        let killed = match res {
-            Ok(r) => !r.ok,
-            Err(_) => true,
-        };
+        // Distinguish runner/toolchain errors from genuine AnTT proof rejections:
+        // infrastructure errors must surface loudly, never count as killed mutants.
+        let run = res.with_context(|| {
+            format!(
+                "mutation runner infrastructure error on {}::{} ({})",
+                rel_str, fn_name, desc
+            )
+        })?;
+        let killed = !run.ok;
         report.total_mutants += 1;
         if killed {
             report.killed += 1;
@@ -447,9 +487,9 @@ pub fn run_proof_mutation(
     }
 
     report.kill_rate_pct = if report.total_mutants == 0 {
-        100.0
+        None
     } else {
-        (report.killed as f64) * 100.0 / (report.total_mutants as f64)
+        Some((report.killed as f64) * 100.0 / (report.total_mutants as f64))
     };
     Ok(report)
 }
@@ -526,5 +566,60 @@ pub fn format_val(x: u64) -> String
         let m1 = generate_mutants_for_fn(src, &spans[1]);
         assert_eq!(m1.len(), 1);
         assert_eq!(m1[0].1, "{ String::new() }");
+    }
+
+    #[test]
+    fn named_ensures_clause_is_detected_and_zero_mutants_has_none_rate() {
+        let src = r#"
+#[total]
+pub fn eval_policy(x: u64) -> bool
+    ensures value { result ≡ specs.eval x }
+{
+    x > 0
+}
+"#;
+        let spans = find_pub_fn_spans(src);
+        assert_eq!(spans.len(), 1);
+        assert!(spans[0].has_ensures);
+        let mutants = generate_mutants_for_fn(src, &spans[0]);
+        assert!(!mutants.is_empty());
+
+        let empty = MutationReport::default();
+        assert_eq!(empty.total_mutants, 0);
+        assert_eq!(empty.kill_rate_pct, None);
+    }
+
+    #[test]
+    fn broken_rattle_dir_errors_instead_of_counting_fake_kills() {
+        let tmp = std::env::temp_dir().join(format!("maraca-mutate-err-test-{}", std::process::id()));
+        let empty_tc = tmp.join("empty_tc");
+        let proj = tmp.join("proj");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(proj.join("src")).unwrap();
+        fs::create_dir_all(&empty_tc).unwrap();
+        fs::write(
+            proj.join("maraca.toml"),
+            "[seed]\nname = \"neg_ctrl\"\nversion = \"0.1.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        fs::write(
+            proj.join("src/lib.rt"),
+            "#[total]\npub fn ok(x: u64) -> bool\n    ensures { result ≡ true }\n{\n    true\n}\n",
+        )
+        .unwrap();
+        let manifest = Manifest::load(&proj).unwrap();
+        let res = run_proof_mutation(
+            &proj,
+            &manifest,
+            &Resolution::default(),
+            &empty_tc,
+            8,
+            true,
+        );
+        let _ = fs::remove_dir_all(&tmp);
+        assert!(
+            res.is_err(),
+            "empty rattle_dir must fail loudly, not score fake mutant kills"
+        );
     }
 }
