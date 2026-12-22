@@ -326,7 +326,7 @@ pub fn recheck_with_antt_core(
     }
     if !skipped_theorem_dirs.is_empty() {
         text.push_str(&format!(
-            "\nnote: rechecked base logic and contracts caches ({} dir(s)); skipped {} theorem/typing cache dir(s) because unpacked stdlib .cache directories (e.g. core.contracts.cache from a full Bazel build) are not present in native-cache.\n",
+            "\nnote: rechecked {} cache dir(s); skipped {} cache dir(s) that depend on unpacked stdlib .cache directories (e.g. core.contracts.cache / std.theorem.cache from a full Rattle Bazel build) not found under project or toolchain paths.\n",
             inputs.len(),
             skipped_theorem_dirs.len()
         ));
@@ -334,107 +334,463 @@ pub fn recheck_with_antt_core(
     Ok((inputs.len(), text))
 }
 
-/// Collect `antt-core` input directories in dependency order:
-/// 1. Base logic directory (`checked_logic` / `checked_linux_logic`)
-/// 2. Stdlib/dependency `.cache` directories (when present on disk, e.g. under `bazel-bin/`)
-/// 3. Crate `.contracts.cache` directories (and theorem/typing/verdict caches when stdlib caches exist)
-fn collect_antt_core_inputs(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheKind {
+    Logic,
+    StdlibContracts,
+    StdlibTheorem,
+    StdlibTyping,
+    CrateContracts,
+    CrateTheorem,
+    CrateTyping,
+    Verdict,
+}
+
+impl CacheKind {
+    fn phase_rank(self) -> u8 {
+        match self {
+            CacheKind::Logic => 0,
+            CacheKind::StdlibContracts => 1,
+            CacheKind::StdlibTheorem => 2,
+            CacheKind::StdlibTyping => 3,
+            CacheKind::CrateContracts => 4,
+            CacheKind::CrateTheorem => 5,
+            CacheKind::CrateTyping => 6,
+            CacheKind::Verdict => 7,
+        }
+    }
+
+    fn is_stdlib(self) -> bool {
+        matches!(
+            self,
+            CacheKind::StdlibContracts | CacheKind::StdlibTheorem | CacheKind::StdlibTyping
+        )
+    }
+}
+
+#[derive(Debug, Default)]
+struct CacheMeta {
+    whole_modules: std::collections::BTreeSet<String>,
+    all_modules: std::collections::BTreeSet<String>,
+    deps: std::collections::BTreeSet<String>,
+    has_verdict_modules: bool,
+}
+
+const STDLIB_CRATES: &[&str] = &[
+    "core",
+    "global",
+    "access",
+    "alloc",
+    "arena",
+    "bump",
+    "heap",
+    "os",
+    "rattle_io",
+    "linux_syscall",
+    "collections",
+    "std_io",
+    "std",
+];
+
+fn stdlib_crate_rank(path: &Path, meta: &CacheMeta) -> usize {
+    let fname = path.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    for (idx, &crate_name) in STDLIB_CRATES.iter().enumerate() {
+        if fname.starts_with(&format!("{crate_name}.")) {
+            return idx;
+        }
+    }
+    for m in &meta.whole_modules {
+        if m.ends_with("-'-'") {
+            continue;
+        }
+        for (idx, &crate_name) in STDLIB_CRATES.iter().enumerate() {
+            if m.starts_with(&format!("Rattle-{crate_name}-")) {
+                return idx;
+            }
+        }
+    }
+    STDLIB_CRATES.len()
+}
+
+fn is_stdlib_module(m: &str) -> bool {
+    if m.ends_with("-'-'") {
+        return false;
+    }
+    STDLIB_CRATES
+        .iter()
+        .any(|c| m.starts_with(&format!("Rattle-{c}-")))
+}
+
+fn inspect_oantt_header(path: &Path, meta: &mut CacheMeta) {
+    use std::io::{BufRead, BufReader};
+    let Ok(file) = fs::File::open(path) else {
+        return;
+    };
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut module_name: Option<String> = None;
+    let mut is_part = false;
+    loop {
+        line.clear();
+        let Ok(n) = reader.read_line(&mut line) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+        let Some(rest) = trimmed.strip_prefix("--@ ") else {
+            break;
+        };
+        let (key, value) = rest.split_once(' ').unwrap_or((rest, ""));
+        match key {
+            "body" => break,
+            "module" => {
+                let m = value.trim().to_string();
+                if m.starts_with("Program") || m.starts_with("Quoted") {
+                    meta.has_verdict_modules = true;
+                }
+                module_name = Some(m);
+            }
+            "part" => {
+                is_part = true;
+            }
+            "import" | "saw" => {
+                if let Some(dep) = value.split_whitespace().next() {
+                    if !dep.is_empty() {
+                        meta.deps.insert(dep.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if let Some(m) = module_name {
+        if !is_part {
+            meta.whole_modules.insert(m.clone());
+        }
+        meta.all_modules.insert(m);
+    }
+}
+
+fn inspect_cache_dir(dir: &Path) -> CacheMeta {
+    let mut meta = CacheMeta::default();
+    let mut folders = vec![dir.to_path_buf()];
+    let long_dir = dir.join("long");
+    if long_dir.is_dir() {
+        folders.push(long_dir);
+    }
+    for folder in folders {
+        let Ok(entries) = fs::read_dir(&folder) else {
+            continue;
+        };
+        for e in entries.flatten() {
+            let p = e.path();
+            if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("oantt") {
+                if let Some(stem) = p.file_stem().and_then(|s| s.to_str()) {
+                    if stem.starts_with("Program") || stem.starts_with("Quoted") {
+                        meta.has_verdict_modules = true;
+                    }
+                }
+                inspect_oantt_header(&p, &mut meta);
+            }
+        }
+    }
+    meta
+}
+
+fn classify_cache_dir(dir: &Path, meta: &CacheMeta) -> CacheKind {
+    let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let path_str = dir.to_string_lossy();
+    if name == "checked_logic" || name == "checked_linux_logic" {
+        return CacheKind::Logic;
+    }
+    let is_stdlib_path = path_str.contains("/library/")
+        || (!meta.has_verdict_modules
+            && meta.whole_modules.iter().any(|m| is_stdlib_module(m))
+            && !meta
+                .whole_modules
+                .iter()
+                .any(|m| m.starts_with("Rattle-") && !m.ends_with("-'-'") && !is_stdlib_module(m)));
+    if is_stdlib_path {
+        if name.ends_with(".contracts.cache") {
+            return CacheKind::StdlibContracts;
+        }
+        if name.ends_with(".theorem.cache")
+            || name.ends_with(".untyped-theorem.cache")
+            || name.ends_with(".linked-theorem.cache")
+        {
+            return CacheKind::StdlibTheorem;
+        }
+        if name.ends_with(".typing.cache") {
+            return CacheKind::StdlibTyping;
+        }
+        return CacheKind::StdlibContracts;
+    }
+    if name.ends_with(".verdict.cache") || meta.has_verdict_modules {
+        return CacheKind::Verdict;
+    }
+    if name.ends_with(".contracts.cache") {
+        return CacheKind::CrateContracts;
+    }
+    if name.ends_with(".theorem.cache")
+        || name.ends_with(".untyped-theorem.cache")
+        || name.ends_with(".linked-theorem.cache")
+    {
+        return CacheKind::CrateTheorem;
+    }
+    if name.ends_with(".typing.cache") {
+        return CacheKind::CrateTyping;
+    }
+    // Native binary verdicts are written to `<exe>.cache` (no `.verdict` infix).
+    if name.ends_with(".cache") {
+        return CacheKind::Verdict;
+    }
+    CacheKind::CrateContracts
+}
+
+/// Collect `antt-core` input directories in topological dependency order:
+/// 1. Base logic directory (`checked_linux_logic` preferred as a superset of `checked_logic`)
+/// 2. Unpacked stdlib `.cache` directories (from project `bazel-bin/` OR toolchain `rattle_dir`)
+/// 3. Multi-crate contracts, theorem, typing, and verdict caches sorted topologically by
+///    their `.oantt` `--@ module` / `--@ import` / `--@ saw` dependency graph.
+pub(crate) fn collect_antt_core_inputs(
     project_root: &Path,
     rattle_dir: Option<&Path>,
 ) -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let mut logic_dirs = Vec::new();
-    let mut stdlib_caches = Vec::new();
-    let mut contract_caches = Vec::new();
-    let mut theorem_caches = Vec::new();
-    let mut typing_caches = Vec::new();
-    let mut verdict_caches = Vec::new();
+    use std::collections::{BTreeMap, BTreeSet};
 
-    // 1. Base checked logic folder (prefer checked_logic, fall back to checked_linux_logic).
+    // 1. Base checked logic folder (prefer checked_linux_logic, which is a strict superset
+    //    of checked_logic and is required by program verdict caches).
     let mut logic_candidates = Vec::new();
     if let Some(d) = rattle_dir {
-        logic_candidates.push(d.join("native-cache/bazel/checked_logic"));
         logic_candidates.push(d.join("native-cache/bazel/checked_linux_logic"));
-        logic_candidates.push(d.join("bazel-bin/bazel/checked_logic"));
         logic_candidates.push(d.join("bazel-bin/bazel/checked_linux_logic"));
+        logic_candidates.push(d.join("native-cache/bazel/checked_logic"));
+        logic_candidates.push(d.join("bazel-bin/bazel/checked_logic"));
+        if let Some(parent) = d.parent() {
+            logic_candidates.push(parent.join("bazel-bin/bazel/checked_linux_logic"));
+            logic_candidates.push(parent.join("bazel-bin/bazel/checked_logic"));
+        }
     }
-    logic_candidates.push(project_root.join("bazel-bin/bazel/checked_logic"));
     logic_candidates.push(project_root.join("bazel-bin/bazel/checked_linux_logic"));
+    logic_candidates.push(project_root.join("bazel-bin/bazel/checked_logic"));
+
+    let mut chosen_logic: Option<PathBuf> = None;
     for cand in logic_candidates {
         if dir_has_oantt(&cand) {
-            logic_dirs.push(cand);
+            chosen_logic = Some(cand);
             break;
         }
     }
 
-    // 2. Discover .cache directories containing .oantt files under target/maraca and bazel-bin.
-    let mut raw_dirs = Vec::new();
-    for root in [
+    // 2. Discover .cache directories containing .oantt files under project AND toolchain paths.
+    let mut search_roots = vec![
         project_root.join("target/maraca"),
         project_root.join("bazel-bin"),
-    ] {
-        collect_oantt_dirs(&root, &mut raw_dirs);
+    ];
+    if let Some(d) = rattle_dir {
+        search_roots.push(d.join("native-cache/library"));
+        search_roots.push(d.join("bazel-bin/library"));
+        search_roots.push(d.join("library"));
+        if let Some(parent) = d.parent() {
+            search_roots.push(parent.join("bazel-bin/library"));
+        }
+    }
+    if let Ok(extra) = std::env::var("MARACA_ANTT_STDLIB_CACHES") {
+        for p in std::env::split_paths(&extra) {
+            if !p.as_os_str().is_empty() {
+                search_roots.push(p);
+            }
+        }
+    }
+
+    let mut raw_dirs = Vec::new();
+    for root in search_roots {
+        if root.is_dir() {
+            collect_oantt_dirs(&root, &mut raw_dirs);
+        }
+    }
+
+    // Deduplicate by canonical path while keeping stable display paths.
+    let mut seen_canon: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut unique_dirs: Vec<PathBuf> = Vec::new();
+    if let Some(ref logic) = chosen_logic {
+        let canon = fs::canonicalize(logic).unwrap_or_else(|_| logic.clone());
+        seen_canon.insert(canon);
+        unique_dirs.push(logic.clone());
     }
     raw_dirs.sort();
-    raw_dirs.dedup();
-
     for dir in raw_dirs {
-        let name = dir
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("");
-        let path_str = dir.to_string_lossy();
+        let name = dir.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if name == "checked_logic" || name == "checked_linux_logic" {
-            if logic_dirs.is_empty() {
-                logic_dirs.push(dir);
+            if chosen_logic.is_none() {
+                let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+                if seen_canon.insert(canon) {
+                    chosen_logic = Some(dir.clone());
+                    unique_dirs.push(dir);
+                }
             }
             continue;
         }
-        if path_str.contains("/library/") {
-            stdlib_caches.push(dir);
-        } else if name.ends_with(".contracts.cache") {
-            contract_caches.push(dir);
-        } else if name.ends_with(".theorem.cache") || name.ends_with(".untyped-theorem.cache") {
-            theorem_caches.push(dir);
-        } else if name.ends_with(".typing.cache") {
-            typing_caches.push(dir);
-        } else if name.ends_with(".verdict.cache") {
-            verdict_caches.push(dir);
-        } else {
-            contract_caches.push(dir);
+        let canon = fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone());
+        if seen_canon.insert(canon) {
+            unique_dirs.push(dir);
         }
     }
 
-    // Order stdlib caches: contracts before theorems before typing.
-    stdlib_caches.sort_by_key(|p| {
-        let n = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let phase = if n.ends_with(".contracts.cache") {
-            0
-        } else if n.ends_with(".theorem.cache") || n.ends_with(".untyped-theorem.cache") {
-            1
-        } else {
-            2
-        };
-        (phase, p.clone())
-    });
+    if unique_dirs.is_empty() {
+        return (Vec::new(), Vec::new());
+    }
 
-    let has_stdlib_caches = !stdlib_caches.is_empty();
+    // 3. Inspect .oantt headers and classify each cache directory.
+    struct CacheNode {
+        path: PathBuf,
+        kind: CacheKind,
+        stdlib_rank: usize,
+        meta: CacheMeta,
+    }
+
+    let nodes: Vec<CacheNode> = unique_dirs
+        .into_iter()
+        .map(|path| {
+            let meta = inspect_cache_dir(&path);
+            let kind = classify_cache_dir(&path, &meta);
+            let stdlib_rank = stdlib_crate_rank(&path, &meta);
+            CacheNode {
+                path,
+                kind,
+                stdlib_rank,
+                meta,
+            }
+        })
+        .collect();
+
+    let has_stdlib_caches = nodes.iter().any(|n| n.kind.is_stdlib());
+
+    // 4. Map each defined whole module (excluding `-'-'` piece-aggregator stubs duplicated
+    //    across sibling caches) to its canonical provider node index.
+    let mut mod_counts: BTreeMap<&str, usize> = BTreeMap::new();
+    for n in &nodes {
+        for m in &n.meta.whole_modules {
+            *mod_counts.entry(m.as_str()).or_insert(0) += 1;
+        }
+    }
+    let mut provider: BTreeMap<&str, usize> = BTreeMap::new();
+    for (idx, n) in nodes.iter().enumerate() {
+        for m in &n.meta.whole_modules {
+            if m.ends_with("-'-'") && mod_counts.get(m.as_str()).copied().unwrap_or(0) > 1 {
+                continue;
+            }
+            provider
+                .entry(m.as_str())
+                .and_modify(|cur| {
+                    let cur_key = (
+                        nodes[*cur].kind.phase_rank(),
+                        nodes[*cur].stdlib_rank,
+                        &nodes[*cur].path,
+                    );
+                    let new_key = (n.kind.phase_rank(), n.stdlib_rank, &n.path);
+                    if new_key < cur_key {
+                        *cur = idx;
+                    }
+                })
+                .or_insert(idx);
+        }
+    }
+
+    // 5. Build directed dependency DAG u -> v whenever cache v imports/sees a module
+    //    provided by cache u (including dotted submodules `Root.Sub`).
+    let n_nodes = nodes.len();
+    let mut adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n_nodes];
+    let mut indeg: Vec<usize> = vec![0; n_nodes];
+
+    let logic_idx = nodes.iter().position(|n| n.kind == CacheKind::Logic);
+    for (v, node) in nodes.iter().enumerate() {
+        if let Some(l_idx) = logic_idx {
+            if v != l_idx && adj[l_idx].insert(v) {
+                indeg[v] += 1;
+            }
+        }
+        for dep in &node.meta.deps {
+            if dep.starts_with("Prim.") || node.meta.all_modules.contains(dep) {
+                continue;
+            }
+            let u_opt = provider.get(dep.as_str()).copied().or_else(|| {
+                dep.split('.')
+                    .next()
+                    .and_then(|root| provider.get(root).copied())
+            });
+            if let Some(u) = u_opt {
+                if u != v && adj[u].insert(v) {
+                    indeg[v] += 1;
+                }
+            }
+        }
+    }
+
+    // 6. Kahn's topological sort with deterministic priority tie-breaking by
+    //    (phase_rank, stdlib_rank, path).
+    let mut ready: BTreeSet<(u8, usize, PathBuf, usize)> = BTreeSet::new();
+    for (i, n) in nodes.iter().enumerate() {
+        if indeg[i] == 0 {
+            ready.insert((n.kind.phase_rank(), n.stdlib_rank, n.path.clone(), i));
+        }
+    }
+    let mut topo_indices = Vec::with_capacity(n_nodes);
+    while let Some((_, _, _, u)) = ready.pop_first() {
+        topo_indices.push(u);
+        for &v in &adj[u] {
+            indeg[v] -= 1;
+            if indeg[v] == 0 {
+                let nv = &nodes[v];
+                ready.insert((nv.kind.phase_rank(), nv.stdlib_rank, nv.path.clone(), v));
+            }
+        }
+    }
+    if topo_indices.len() < n_nodes {
+        let mut remaining: Vec<usize> = (0..n_nodes)
+            .filter(|i| !topo_indices.contains(i))
+            .collect();
+        remaining.sort_by_key(|&i| {
+            (
+                nodes[i].kind.phase_rank(),
+                nodes[i].stdlib_rank,
+                nodes[i].path.clone(),
+            )
+        });
+        topo_indices.extend(remaining);
+    }
+
+    // 7. When unpacked stdlib caches are present, pass the entire topologically sorted chain
+    //    (logic -> stdlib -> crate contracts/theorems/typing -> verdicts).
+    //    When unpacked stdlib caches are absent (e.g. stripped prebuilt native-cache), keep
+    //    logic + crate contracts whose stdlib dependencies are satisfied and report skipped dirs.
     let mut ordered = Vec::new();
-    ordered.extend(logic_dirs);
-    ordered.extend(stdlib_caches);
-    ordered.extend(contract_caches);
-
     let mut skipped = Vec::new();
-    if has_stdlib_caches {
-        ordered.extend(theorem_caches);
-        ordered.extend(typing_caches);
-        ordered.extend(verdict_caches);
-    } else {
-        // Without unpacked stdlib `.cache` directories (e.g. core.contracts.cache),
-        // crate theorem/typing caches reference Rattle-core-mir definitions that are
-        // only carried inside packed native-cache `.contracts` bundles.
-        skipped.extend(theorem_caches);
-        skipped.extend(typing_caches);
-        skipped.extend(verdict_caches);
+    let mut provided_so_far: BTreeSet<String> = BTreeSet::new();
+
+    for idx in topo_indices {
+        let node = &nodes[idx];
+        if has_stdlib_caches || node.kind == CacheKind::Logic {
+            provided_so_far.extend(node.meta.all_modules.iter().cloned());
+            ordered.push(node.path.clone());
+            continue;
+        }
+        let needs_missing_stdlib = node.kind != CacheKind::CrateContracts
+            || node.meta.deps.iter().any(|dep| {
+                let root = dep.split('.').next().unwrap_or(dep.as_str());
+                is_stdlib_module(root)
+                    && !node.meta.all_modules.contains(dep)
+                    && !provided_so_far.contains(dep)
+                    && !provided_so_far.contains(root)
+            });
+        if needs_missing_stdlib {
+            skipped.push(node.path.clone());
+        } else {
+            provided_so_far.extend(node.meta.all_modules.iter().cloned());
+            ordered.push(node.path.clone());
+        }
     }
 
     (ordered, skipped)
@@ -900,5 +1256,103 @@ found 1 error\n";
             crate::archive::hash_bytes(b"bin")
         );
         let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn recheck_core_orders_multicrate_stdlib_and_native_verdict() {
+        // Regression test for issue #2 follow-up:
+        // 1. Multi-crate topological ordering (gate_text before gate_glob, unicode before aggregate)
+        // 2. Unpacked stdlib .cache discovery under rattle_dir (core, std)
+        // 3. Native <exe>.cache verdict directories placed last (not grouped with contracts)
+        let root = std::env::temp_dir().join("maraca-test-recheck-order");
+        let _ = fs::remove_dir_all(&root);
+        let proj = root.join("proj");
+        let rattle = root.join("rattle");
+
+        let write_oantt = |dir: &Path, file: &str, module: &str, imports: &[&str]| {
+            fs::create_dir_all(dir).unwrap();
+            let mut body = format!("--@ antt-checked 98\n--@ module {module}\n");
+            for imp in imports {
+                body.push_str(&format!("--@ import {imp} - -\n"));
+            }
+            body.push_str("--@ body 0\n");
+            fs::write(dir.join(file), body).unwrap();
+        };
+
+        // Toolchain: checked_linux_logic + unpacked stdlib caches under rattle_dir/bazel-bin/library
+        let logic = rattle.join("bazel-bin/bazel/checked_linux_logic");
+        write_oantt(&logic, "RattleGlue.Logic.oantt", "RattleGlue.Logic", &[]);
+
+        let core_c = rattle.join("bazel-bin/library/core/core.contracts.cache");
+        write_oantt(
+            &core_c,
+            "Rattle-core-crate-declarations.oantt",
+            "Rattle-core-crate-declarations",
+            &["RattleGlue.Logic"],
+        );
+        let std_t = rattle.join("bazel-bin/library/std/std.theorem.cache");
+        write_oantt(
+            &std_t,
+            "Rattle-std-crate-gathered.oantt",
+            "Rattle-std-crate-gathered",
+            &["Rattle-core-crate-declarations"],
+        );
+
+        // Project: alphabetically inverted crate names (gate_glob < gate_text, aggregate < unicode)
+        // plus a native verdict cache named `gate.cache` (NOT `.verdict.cache`).
+        let gate_glob_c = proj.join("target/maraca/deps/gate_glob/gate_glob.contracts.cache");
+        write_oantt(
+            &gate_glob_c,
+            "Rattle-gate_glob-contracts.oantt",
+            "Rattle-gate_glob-contracts",
+            &["Rattle-gate_text-contracts", "Rattle-core-crate-declarations"],
+        );
+        let gate_text_c = proj.join("target/maraca/deps/gate_text/gate_text.contracts.cache");
+        write_oantt(
+            &gate_text_c,
+            "Rattle-gate_text-contracts.oantt",
+            "Rattle-gate_text-contracts",
+            &["Rattle-core-crate-declarations"],
+        );
+        let agg_c = proj.join("target/maraca/crate/aggregate.contracts.cache");
+        write_oantt(
+            &agg_c,
+            "Rattle-aggregate-contracts.oantt",
+            "Rattle-aggregate-contracts",
+            &["Rattle-unicode-contracts", "Rattle-gate_glob-contracts"],
+        );
+        let uni_c = proj.join("target/maraca/deps/unicode/unicode.contracts.cache");
+        write_oantt(
+            &uni_c,
+            "Rattle-unicode-contracts.oantt",
+            "Rattle-unicode-contracts",
+            &["Rattle-core-crate-declarations"],
+        );
+        let verdict = proj.join("target/maraca/crate/gate.cache");
+        write_oantt(
+            &verdict,
+            "Program-gate.oantt",
+            "Program-gate",
+            &["Rattle-aggregate-contracts", "Rattle-std-crate-gathered"],
+        );
+
+        let (inputs, skipped) = collect_antt_core_inputs(&proj, Some(&rattle));
+        assert!(skipped.is_empty(), "expected no skipped dirs when stdlib caches exist, got {skipped:?}");
+
+        let pos = |p: &Path| {
+            inputs
+                .iter()
+                .position(|x| x == p)
+                .unwrap_or_else(|| panic!("missing {} in {inputs:?}", p.display()))
+        };
+        assert_eq!(pos(&logic), 0, "logic must be first");
+        assert!(pos(&core_c) < pos(&std_t), "core must precede std");
+        assert!(pos(&core_c) < pos(&gate_text_c), "stdlib must precede crates");
+        assert!(pos(&gate_text_c) < pos(&gate_glob_c), "gate_text must precede gate_glob");
+        assert!(pos(&uni_c) < pos(&agg_c), "unicode must precede aggregate");
+        assert!(pos(&gate_glob_c) < pos(&agg_c), "gate_glob must precede aggregate");
+        assert_eq!(pos(&verdict), inputs.len() - 1, "native <exe>.cache verdict must be last");
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
