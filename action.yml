@@ -29,6 +29,14 @@ inputs:
     description: 'Optional [policy] trust level override for maraca audit (strict, full_spec, full_functional, used_functional, proved, permissive)'
     required: false
     default: ''
+  publish:
+    description: 'Publish the verified crate to maraca.dev via secretless GitHub Actions OIDC (requires permissions: id-token: write) or MARACA_TOKEN'
+    required: false
+    default: 'false'
+  registry:
+    description: 'Registry base URL for OIDC publish'
+    required: false
+    default: 'https://maraca.dev'
 
 outputs:
   maraca-version:
@@ -98,3 +106,38 @@ runs:
           echo "MARACA_EOF"
         } >> "$GITHUB_OUTPUT"
         echo "$AUDIT_OUT"
+
+    - name: Publish via secretless GitHub Actions OIDC
+      if: ${{ inputs.publish == 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working-directory }}
+      env:
+        MARACA_REGISTRY: ${{ inputs.registry }}
+      run: |
+        set -euo pipefail
+        export PATH="$HOME/.local/bin:$PATH"
+        if [ -z "${MARACA_TOKEN:-}" ]; then
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ] || [ -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]; then
+            echo "::error::Secretless OIDC publish requires 'permissions: id-token: write' in your workflow (or set MARACA_TOKEN)."
+            exit 1
+          fi
+          OIDC_JWT="$(curl -fsSL \
+            -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${MARACA_REGISTRY}" \
+            | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')"
+          MARACA_TOKEN="$(OIDC_JWT="$OIDC_JWT" python3 -c '
+import json, os, urllib.request
+req = urllib.request.Request(
+    os.environ["MARACA_REGISTRY"] + "/api/v1/auth/oidc/github",
+    data=json.dumps({"token": os.environ["OIDC_JWT"]}).encode(),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(req, timeout=20) as r:
+    res = json.loads(r.read())
+    print(res["token"])
+')"
+          echo "::add-mask::${MARACA_TOKEN}"
+          export MARACA_TOKEN
+        fi
+        maraca publish --json
