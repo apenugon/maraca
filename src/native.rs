@@ -2653,6 +2653,18 @@ fn run_native_tests(
     }
 
     // 4. Execute each test ID directly in Rust (exact bazel/run_tests.sh protocol)
+    //    with a hard per-test memory cap (default 4 GiB RLIMIT_AS on Linux) and
+    //    timeout (default 30s) so an infinite allocation loop in a buggy test
+    //    can never OOM-kill the host or parent shell/session.
+    let mem_limit_mb: u64 = std::env::var("MARACA_TEST_MEM_MB")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(4096);
+    let timeout_secs: u64 = std::env::var("MARACA_TEST_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(30);
+
     let mut passed = 0u32;
     let mut failed = 0u32;
     let mut report = String::new();
@@ -2669,23 +2681,75 @@ fn run_native_tests(
             report.push_str(&line);
             continue;
         }
-        let out = Command::new(&harness_bin).arg(id).output()?;
+        let mut cmd = Command::new(&harness_bin);
+        cmd.arg(id)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        #[cfg(target_os = "linux")]
+        if mem_limit_mb > 0 {
+            use std::os::unix::process::CommandExt;
+            let bytes = mem_limit_mb.saturating_mul(1024 * 1024);
+            // SAFETY: setrlimit is async-signal-safe and only mutates the child's
+            // address-space limit between fork and exec.
+            unsafe {
+                cmd.pre_exec(move || {
+                    #[repr(C)]
+                    struct RLimit {
+                        rlim_cur: u64,
+                        rlim_max: u64,
+                    }
+                    extern "C" {
+                        fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+                    }
+                    const RLIMIT_AS: i32 = 9;
+                    let lim = RLimit {
+                        rlim_cur: bytes,
+                        rlim_max: bytes,
+                    };
+                    let _ = setrlimit(RLIMIT_AS, &lim);
+                    Ok(())
+                });
+            }
+        }
+        let mut child = cmd.spawn()?;
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(st) = child.try_wait()? {
+                break st;
+            }
+            if timeout_secs > 0 && std::time::Instant::now() >= deadline {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait()?;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        };
+        let mut stderr_buf = Vec::new();
+        if let Some(mut se) = child.stderr.take() {
+            let _ = std::io::Read::read_to_end(&mut se, &mut stderr_buf);
+        }
         #[cfg(unix)]
         let status_code = {
             use std::os::unix::process::ExitStatusExt;
-            out.status
+            status
                 .code()
-                .unwrap_or_else(|| 128 + out.status.signal().unwrap_or(0))
+                .unwrap_or_else(|| 128 + status.signal().unwrap_or(0))
         };
         #[cfg(not(unix))]
-        let status_code = out.status.code().unwrap_or(1);
+        let status_code = status.code().unwrap_or(1);
 
-        let stderr_txt = String::from_utf8_lossy(&out.stderr);
-        let ok_test = match (expected, status_code) {
-            ("", 50) => true,
-            ("panics", 132) => true,
-            _ => false,
+        let stderr_txt = if timed_out {
+            format!("timed out after {}s (killed)", timeout_secs)
+        } else {
+            String::from_utf8_lossy(&stderr_buf).into_owned()
         };
+        let ok_test = !timed_out
+            && match (expected, status_code) {
+                ("", 50) => true,
+                ("panics", 132) => true,
+                _ => false,
+            };
         if ok_test {
             passed += 1;
             let _ = writeln!(std::io::stdout(), "ok      {}", tname);
