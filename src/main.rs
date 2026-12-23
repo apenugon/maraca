@@ -324,6 +324,12 @@ enum Command {
         /// Run Couplet (github.com/notrabbits/rattle-couplet) formal contract-uniqueness verification
         #[arg(long)]
         couplet: bool,
+        /// Contract-freeze gate (credit: mysticriverx/maracas): fail if `specs/**/*.antt` changed or any public contract weakened vs `<git-ref>`
+        #[arg(long, value_name = "GIT_REF")]
+        protect_specs: Option<String>,
+        /// Emit SARIF 2.1.0 report for GitHub Code Scanning / CI (credit: Krshs90/rattle-guard)
+        #[arg(long)]
+        sarif: bool,
         /// Emit machine-readable JSON audit report
         #[arg(long)]
         json: bool,
@@ -886,17 +892,17 @@ fn run_cli() -> Result<()> {
                 cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet)
             }
         }
-        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, couplet, json } => {
+        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, couplet, protect_specs, sarif, json } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, json);
+                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, json)
+                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json)
             }
         }
         Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
@@ -996,10 +1002,10 @@ fn run_cli() -> Result<()> {
 fn command_allows_update_notice(cmd: &Command) -> bool {
     match cmd {
         Command::Mcp => false,
+        Command::Audit { json, sarif, .. } => !json && !sarif,
         Command::Add { json, .. }
         | Command::Bench { json, .. }
         | Command::Verify { json, .. }
-        | Command::Audit { json, .. }
         | Command::Plan { json, .. }
         | Command::Search { json, .. }
         | Command::Info { json, .. }
@@ -2052,6 +2058,181 @@ fn print_spec_strength_summary(spec_rep: &spec_strength::CrateSpecReport) {
             println!("    … and {} more function(s)", weak.len() - 12);
         }
     }
+    if !spec_rep.review_warnings.is_empty() {
+        println!(
+            "  contract review  : {} semantic warning(s) (rattle-guard / rattle-audit rules)",
+            spec_rep.review_warnings.len()
+        );
+        for w in spec_rep.review_warnings.iter().take(12) {
+            println!(
+                "    ⚠ [{}] {} ({}): {} (credit: {})",
+                w.rule_id, w.fn_name, w.file, w.message, w.credit
+            );
+        }
+        if spec_rep.review_warnings.len() > 12 {
+            println!(
+                "    … and {} more review warning(s)",
+                spec_rep.review_warnings.len() - 12
+            );
+        }
+    }
+}
+
+/// Contract-freeze gate (MARACA-P1, crediting mysticriverx/maracas):
+/// extracts `<git_ref>` into a temp dir and fails if any `specs/**/*.antt` file
+/// was modified/deleted OR if any public contract weakened relative to `<git_ref>`.
+fn check_protect_specs_gate(root: &Path, pkg_name: &str, git_ref: &str) -> Result<Vec<String>> {
+    let tmp = std::env::temp_dir().join(format!(
+        "maraca-protect-specs-{}-{}",
+        pkg_name,
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp)?;
+
+    let tar_out = std::process::Command::new("git")
+        .args(["archive", "--format=tar", git_ref])
+        .current_dir(root)
+        .output()
+        .context("failed to run `git archive` for `--protect-specs`")?;
+    if !tar_out.status.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        anyhow::bail!(
+            "`--protect-specs {}` failed: {}",
+            git_ref,
+            String::from_utf8_lossy(&tar_out.stderr).trim()
+        );
+    }
+
+    let mut unpack = std::process::Command::new("tar")
+        .args(["-xf", "-", "-C"])
+        .arg(&tmp)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .context("failed to spawn `tar` for `--protect-specs`")?;
+    if let Some(mut stdin) = unpack.stdin.take() {
+        use std::io::Write;
+        stdin.write_all(&tar_out.stdout)?;
+    }
+    let st = unpack.wait()?;
+    if !st.success() {
+        let _ = fs::remove_dir_all(&tmp);
+        anyhow::bail!("`tar` extraction failed during `--protect-specs {}`", git_ref);
+    }
+
+    let mut violations = Vec::new();
+    // 1. Check `specs/**/*.antt` byte-for-byte freeze (no edits or deletions allowed).
+    let collect_spec_hashes = |base: &Path| -> std::collections::BTreeMap<String, String> {
+        let mut map = std::collections::BTreeMap::new();
+        let sp = base.join("specs");
+        if sp.is_dir() {
+            for e in walkdir::WalkDir::new(&sp).into_iter().flatten() {
+                let p = e.path();
+                if p.is_file() && p.extension().and_then(|s| s.to_str()) == Some("antt") {
+                    if let Ok(h) = archive::hash_file(p) {
+                        let rel = p.strip_prefix(base).unwrap_or(p).to_string_lossy().to_string();
+                        map.insert(rel, h);
+                    }
+                }
+            }
+        }
+        map
+    };
+    let old_specs = collect_spec_hashes(&tmp);
+    let new_specs = collect_spec_hashes(root);
+    for (rel, old_h) in &old_specs {
+        match new_specs.get(rel) {
+            None => violations.push(format!(
+                "[MARACA-P1] frozen spec file `{rel}` was deleted vs `{git_ref}` (credit: mysticriverx/maracas)"
+            )),
+            Some(new_h) if new_h != old_h => violations.push(format!(
+                "[MARACA-P1] frozen spec file `{rel}` was modified vs `{git_ref}` (sha256 {} -> {}; credit: mysticriverx/maracas)",
+                &old_h[..12.min(old_h.len())],
+                &new_h[..12.min(new_h.len())]
+            )),
+            _ => {}
+        }
+    }
+
+    // 2. Check for any public contract weakening (`requires`/`ensures`/vacuous/escape hatches).
+    let old_snap = diff::snapshot_package_dir(&tmp)?;
+    let new_snap = diff::snapshot_package_dir(root)?;
+    let drep = diff::diff_snapshots(pkg_name, git_ref, "working-tree", &old_snap, &new_snap);
+    if drep.has_weakening {
+        violations.push(format!(
+            "[MARACA-P1] public contract weakening detected vs `{git_ref}` ({} contract change(s), {} new vacuous clause(s); run `maraca diff --old-dir ...` for details; credit: mysticriverx/maracas)",
+            drep.changes.len(),
+            drep.new_vacuous.len()
+        ));
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+    Ok(violations)
+}
+
+/// Render an audit + contract-review report as SARIF 2.1.0 JSON
+/// (GitHub Code Scanning compatible; credit: Krshs90/rattle-guard).
+fn build_sarif_report(
+    report: &audit::AuditReport,
+    spec_rep: &spec_strength::CrateSpecReport,
+) -> serde_json::Value {
+    let mut results = Vec::new();
+    for v in &report.violations {
+        let rule_id = if v.contains("[MARACA-P1]") {
+            "MARACA-P1"
+        } else if v.contains("Couplet") {
+            "MARACA-COUPLET"
+        } else {
+            "MARACA-POLICY"
+        };
+        results.push(serde_json::json!({
+            "ruleId": rule_id,
+            "level": "error",
+            "message": { "text": v },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": "maraca.toml" }
+                }
+            }]
+        }));
+    }
+    for w in &spec_rep.review_warnings {
+        results.push(serde_json::json!({
+            "ruleId": w.rule_id,
+            "level": "warning",
+            "message": { "text": format!("`{}`: {} (credit: {})", w.fn_name, w.message, w.credit) },
+            "locations": [{
+                "physicalLocation": {
+                    "artifactLocation": { "uri": w.file }
+                }
+            }]
+        }));
+    }
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": {
+                    "name": "maraca",
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "informationUri": "https://maraca.dev",
+                    "rules": [
+                        { "id": "MARACA-POLICY", "shortDescription": { "text": "Zero-trust dependency or proof-tier policy violation" } },
+                        { "id": "MARACA-P1", "shortDescription": { "text": "Contract-freeze violation against base git ref (credit: mysticriverx/maracas)" } },
+                        { "id": "MARACA-COUPLET", "shortDescription": { "text": "Couplet contract-uniqueness violation (credit: notrabbits/rattle-couplet)" } },
+                        { "id": "RG013", "shortDescription": { "text": "Vacuous panics_only_if clause (credit: Krshs90/rattle-guard)" } },
+                        { "id": "RG014", "shortDescription": { "text": "Result-free postcondition on non-unit return (credit: Krshs90/rattle-guard + dhruvildarji/rattle-audit)" } },
+                        { "id": "RG016", "shortDescription": { "text": "Type-redundant unsigned bound in ensures (credit: Krshs90/rattle-guard)" } },
+                        { "id": "RA-NEW-IN-REQ", "shortDescription": { "text": "Post-state .new referenced in requires (credit: dhruvildarji/rattle-audit)" } },
+                        { "id": "RA-OLD-FORGOTTEN", "shortDescription": { "text": "Mutable ensures mentions .new without .old (credit: dhruvildarji/rattle-audit)" } },
+                        { "id": "RA-CHANGE-FREE", "shortDescription": { "text": "Mutable function ensures never mentions .new (credit: dhruvildarji/rattle-audit)" } }
+                    ]
+                }
+            },
+            "results": results
+        }]
+    })
 }
 
 fn print_mutation_summary(mrep: &mutate::MutationReport) {
@@ -2086,6 +2267,8 @@ fn cmd_audit(
     max_mutants: usize,
     reprove: bool,
     run_couplet: bool,
+    protect_specs: Option<&str>,
+    sarif: bool,
     json: bool,
 ) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
@@ -2180,6 +2363,13 @@ fn cmd_audit(
         }
     }
     let spec_rep = spec_strength::analyze_crate_spec_strength(&root);
+    if let Some(base_ref) = protect_specs {
+        let freeze_violations = check_protect_specs_gate(&root, &m.seed.name, base_ref)?;
+        if !freeze_violations.is_empty() {
+            report.passed = false;
+            report.violations.extend(freeze_violations);
+        }
+    }
     let effective_level = override_level.unwrap_or(m.policy.level);
     if effective_level == manifest::TrustLevel::FullSpec
         && m.seed.kind != manifest::SeedKind::Root
@@ -2231,7 +2421,10 @@ fn cmd_audit(
             ));
         }
     }
-    if json {
+    if sarif {
+        let sarif_doc = build_sarif_report(&report, &spec_rep);
+        println!("{}", serde_json::to_string_pretty(&sarif_doc)?);
+    } else if json {
         println!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
