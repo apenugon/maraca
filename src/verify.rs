@@ -157,18 +157,11 @@ pub fn audit_project(root: &Path) -> Result<Audit> {
 }
 
 /// SHA-256 of the Rattle compiler binary inside the active toolchain
-/// (`<toolchain>/build/rattle` on Linux x86-64, or
-/// `<toolchain>/rattle/build/native/rattle` on macOS Apple Silicon).
+/// (`<toolchain>/build/rattle` on Linux x86-64, `<toolchain>/rattle/build/native/rattle`
+/// on macOS Apple Silicon, or `rattle-foundation/rattle` package layouts).
 pub fn compiler_sha256(rattle_dir: &Path) -> Result<String> {
-    for rel in [
-        "build/rattle",
-        "rattle/build/native/rattle",
-        "build/native/rattle",
-    ] {
-        let bin = rattle_dir.join(rel);
-        if bin.is_file() {
-            return crate::archive::hash_file(&bin);
-        }
+    if let Some(bin) = crate::toolchain::find_rattle_binary(rattle_dir) {
+        return crate::archive::hash_file(&bin);
     }
     // Fall back to an empty digest so certificates remain computable for
     // projects that have not installed a toolchain yet.
@@ -248,6 +241,8 @@ pub fn find_antt_core(rattle_dir: Option<&Path>) -> Option<PathBuf> {
             d.join("build/cargo/release/antt-core"),
             d.join("rattle/build/cargo/release/antt-core"),
             d.join("antt/target/release/antt-core"),
+            d.join("antt-core"),
+            d.join("rattle-x86_64-linux/antt-core"),
         ] {
             if cand.is_file() {
                 return Some(cand);
@@ -566,8 +561,12 @@ pub(crate) fn collect_antt_core_inputs(
     if let Some(d) = rattle_dir {
         logic_candidates.push(d.join("native-cache/bazel/checked_linux_logic"));
         logic_candidates.push(d.join("bazel-bin/bazel/checked_linux_logic"));
+        logic_candidates.push(d.join("prove/prebuilt/checked_linux_logic"));
+        logic_candidates.push(d.join("rattle-x86_64-linux/prove/prebuilt/checked_linux_logic"));
         logic_candidates.push(d.join("native-cache/bazel/checked_logic"));
         logic_candidates.push(d.join("bazel-bin/bazel/checked_logic"));
+        logic_candidates.push(d.join("prove/prebuilt/checked_logic"));
+        logic_candidates.push(d.join("rattle-x86_64-linux/prove/prebuilt/checked_logic"));
         if let Some(parent) = d.parent() {
             logic_candidates.push(parent.join("bazel-bin/bazel/checked_linux_logic"));
             logic_candidates.push(parent.join("bazel-bin/bazel/checked_logic"));
@@ -592,6 +591,8 @@ pub(crate) fn collect_antt_core_inputs(
     if let Some(d) = rattle_dir {
         search_roots.push(d.join("native-cache/library"));
         search_roots.push(d.join("bazel-bin/library"));
+        search_roots.push(d.join("prove/prebuilt/library"));
+        search_roots.push(d.join("rattle-x86_64-linux/prove/prebuilt/library"));
         search_roots.push(d.join("library"));
         if let Some(parent) = d.parent() {
             search_roots.push(parent.join("bazel-bin/library"));

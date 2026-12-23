@@ -38,6 +38,10 @@ pub struct ToolchainLayout {
     pub antt_bin: PathBuf,
     pub mirc_bin: Option<PathBuf>,
     pub runtime_dir: Option<PathBuf>,
+    /// Prebuilt `std/` directory in a `rattle-foundation/rattle` package layout (`docs/package-layout.md`).
+    pub rf_std_dir: Option<PathBuf>,
+    /// Prebuilt `prove/` kit directory in a `rattle-foundation/rattle` Linux package layout.
+    pub rf_prove_dir: Option<PathBuf>,
 }
 
 struct StdlibSpec {
@@ -174,7 +178,47 @@ pub fn detect_layout(tc_dir: &Path) -> Option<ToolchainLayout> {
                 antt_bin,
                 mirc_bin: None,
                 runtime_dir: None,
+                rf_std_dir: None,
+                rf_prove_dir: None,
             });
+        }
+
+        // `rattle-foundation/rattle` Linux package layout (`docs/package-layout.md`):
+        // `<root>/rattle`, `<root>/std/`, optional `<root>/antt`, optional `<root>/prove/`.
+        let rf_candidates: Vec<PathBuf> = vec![
+            tc_dir.to_path_buf(),
+            tc_dir.join("rattle-x86_64-linux"),
+        ];
+        for rf_root in rf_candidates {
+            let rf_rattle = rf_root.join("rattle");
+            let rf_std = rf_root.join("std");
+            if rf_rattle.is_file() && rf_std.is_dir() {
+                let rf_prove = rf_root.join("prove");
+                let rf_prove_dir = if rf_prove.join("prebuilt/checked_logic").is_dir() {
+                    Some(rf_prove)
+                } else {
+                    None
+                };
+                let antt_bin = rf_root.join("antt");
+                let antt_root = if rf_root.join("lib").is_dir() {
+                    rf_root.clone()
+                } else {
+                    rf_root.join("antt")
+                };
+                return Some(ToolchainLayout {
+                    platform: PlatformKind::LinuxX86_64,
+                    tc_dir: tc_dir.to_path_buf(),
+                    rattle_root: rf_root.clone(),
+                    antt_root,
+                    x86_model_dir: rf_root.join("x86-model"),
+                    rattle_bin: rf_rattle,
+                    antt_bin,
+                    mirc_bin: None,
+                    runtime_dir: None,
+                    rf_std_dir: Some(rf_std),
+                    rf_prove_dir,
+                });
+            }
         }
     }
 
@@ -227,6 +271,8 @@ pub fn detect_layout(tc_dir: &Path) -> Option<ToolchainLayout> {
             antt_bin,
             mirc_bin: Some(mirc_bin),
             runtime_dir: Some(runtime_dir),
+            rf_std_dir: None,
+            rf_prove_dir: None,
         });
     }
 
@@ -296,6 +342,9 @@ struct NativeCache {
     logic_hashes: PathBuf,
     linux_logic_hashes: PathBuf,
     call_table_src: PathBuf,
+    /// Optional explicit `--logic NAME=DIR` tables parsed from `prove/recipe.json`
+    /// in a `rattle-foundation/rattle` package layout: `(logic_libs, linux_logic_libs)`.
+    custom_logic: Option<(Vec<(String, PathBuf)>, Vec<(String, PathBuf)>)>,
     stdlib: BTreeMap<String, CrateOutputs>,
 }
 
@@ -332,6 +381,14 @@ impl NativeCache {
             .to_string_lossy()
             .into_owned(),
         );
+        if let Some((ref base_libs, ref linux_libs)) = self.custom_logic {
+            let libs = if linux { linux_libs } else { base_libs };
+            for (name, dir) in libs {
+                args.push("--logic".into());
+                args.push(format!("{}={}", name, dir.display()));
+            }
+            return args;
+        }
         for &(name, rel) in LOGIC_LIBRARIES {
             let dir = self.resolve_logic_dir(rel);
             args.push("--logic".into());
@@ -346,6 +403,129 @@ impl NativeCache {
     }
 }
 
+/// Extract `(logic_libs, linux_logic_libs)` `--logic NAME=<prove>/source/<rel>`
+/// pairs directly from a `rattle-foundation/rattle` `prove/recipe.json`.
+fn parse_rf_recipe_logic(
+    prove_dir: &Path,
+) -> Result<(Vec<(String, PathBuf)>, Vec<(String, PathBuf)>)> {
+    let recipe_path = prove_dir.join("recipe.json");
+    let text = fs::read_to_string(&recipe_path)
+        .with_context(|| format!("reading {}", recipe_path.display()))?;
+    let steps: Vec<serde_json::Value> = serde_json::from_str(&text)
+        .with_context(|| format!("parsing {}", recipe_path.display()))?;
+    let source_dir = prove_dir.join("source");
+
+    let extract = |label: &str| -> Result<Vec<(String, PathBuf)>> {
+        let step = steps
+            .iter()
+            .find(|s| {
+                s.get("mnemonic").and_then(|v| v.as_str()) == Some("RattleLogic")
+                    && s.get("label").and_then(|v| v.as_str()) == Some(label)
+            })
+            .with_context(|| format!("missing RattleLogic step `{}` in {}", label, recipe_path.display()))?;
+        let args = step
+            .get("args")
+            .and_then(|v| v.as_array())
+            .with_context(|| format!("missing args array for `{}` in {}", label, recipe_path.display()))?;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i + 1 < args.len() {
+            if args[i].as_str() == Some("--logic") {
+                if let Some(kv) = args[i + 1].as_str() {
+                    if let Some((name, rel)) = kv.split_once('=') {
+                        out.push((name.to_string(), source_dir.join(rel)));
+                    }
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+        }
+        Ok(out)
+    };
+
+    Ok((
+        extract("//bazel:checked_logic")?,
+        extract("//bazel:checked_linux_logic")?,
+    ))
+}
+
+fn ensure_rf_linux_native_cache(layout: &ToolchainLayout) -> Result<NativeCache> {
+    let std_dir = layout
+        .rf_std_dir
+        .as_ref()
+        .context("missing std/ in rattle-foundation layout")?;
+    let prove_dir = layout.rf_prove_dir.clone();
+
+    let (checked_logic, checked_linux_logic, logic_hashes, linux_logic_hashes, custom_logic) =
+        if let Some(ref pdir) = prove_dir {
+            let parsed = parse_rf_recipe_logic(pdir)?;
+            (
+                pdir.join("prebuilt/checked_logic"),
+                pdir.join("prebuilt/checked_linux_logic"),
+                pdir.join("logic.hashes"),
+                pdir.join("linux_logic.hashes"),
+                Some(parsed),
+            )
+        } else {
+            (
+                layout.rattle_root.join("prove/prebuilt/checked_logic"),
+                layout.rattle_root.join("prove/prebuilt/checked_linux_logic"),
+                layout.rattle_root.join("prove/logic.hashes"),
+                layout.rattle_root.join("prove/linux_logic.hashes"),
+                None,
+            )
+        };
+
+    let mut stdlib = BTreeMap::new();
+    for spec in STDLIB_SPECS {
+        let name = spec.name;
+        let rts_path = {
+            let s = std_dir.join(format!("{}.rts", name));
+            if s.exists() {
+                s
+            } else {
+                std_dir.join(format!("{}.rto", name))
+            }
+        };
+        let (contracts, theorem) = if let Some(ref pdir) = prove_dir {
+            let lib_dir = pdir.join("prebuilt/library").join(name);
+            let c = lib_dir.join(format!("{}.contracts", name));
+            let t = lib_dir.join(format!("{}.theorem", name));
+            (c.is_file().then_some(c), t.is_file().then_some(t))
+        } else {
+            (None, None)
+        };
+        stdlib.insert(
+            name.to_string(),
+            CrateOutputs {
+                name: name.to_string(),
+                rti: std_dir.join(format!("{}.rti", name)),
+                rtc: std_dir.join(format!("{}.rtc", name)),
+                rtb: std_dir.join(format!("{}.rtb", name)),
+                rtg: std_dir.join(format!("{}.rtg", name)),
+                rts: Some(rts_path),
+                mir: None,
+                contracts,
+                theorem,
+                is_stdlib: true,
+            },
+        );
+    }
+
+    Ok(NativeCache {
+        layout: layout.clone(),
+        cache_dir: layout.rattle_root.clone(),
+        checked_logic,
+        checked_linux_logic,
+        logic_hashes,
+        linux_logic_hashes,
+        call_table_src: layout.rattle_root.join("prove/source"),
+        custom_logic,
+        stdlib,
+    })
+}
+
 /// Prepare (or reuse) `<tc_dir>/native-cache/` containing stdlib build artifacts
 /// and (when `need_proofs` is true) checked logic + stdlib contracts/theorems.
 fn ensure_native_cache(
@@ -354,7 +534,13 @@ fn ensure_native_cache(
     verbose: bool,
 ) -> Result<NativeCache> {
     match layout.platform {
-        PlatformKind::LinuxX86_64 => ensure_linux_native_cache(layout, verbose),
+        PlatformKind::LinuxX86_64 => {
+            if layout.rf_std_dir.is_some() {
+                ensure_rf_linux_native_cache(layout)
+            } else {
+                ensure_linux_native_cache(layout, verbose)
+            }
+        }
         PlatformKind::MacosArm64 => ensure_macos_native_cache(layout, need_proofs, verbose),
     }
 }
@@ -544,6 +730,7 @@ fn ensure_linux_native_cache(layout: &ToolchainLayout, verbose: bool) -> Result<
         logic_hashes,
         linux_logic_hashes,
         call_table_src,
+        custom_logic: None,
         stdlib,
     })
 }
@@ -880,6 +1067,7 @@ fn ensure_macos_native_cache(
         logic_hashes,
         linux_logic_hashes,
         call_table_src,
+        custom_logic: None,
         stdlib,
     })
 }
@@ -2280,8 +2468,20 @@ fn run_native_tests(
         true,
     )?;
 
-    // 3. Build plain test harness executable
-    let harness_rt = cache.layout.rattle_root.join("bazel/harness/plain.rt");
+    // 3. Build plain test harness executable (fall back to embedded harness when using
+    //    `rattle-foundation/rattle` packages that don't ship `bazel/harness/`).
+    let bundled_harness = cache.layout.rattle_root.join("bazel/harness/plain.rt");
+    let harness_rt = if bundled_harness.is_file() {
+        bundled_harness
+    } else {
+        let hdir = test_dir.join("harness_src");
+        fs::create_dir_all(&hdir)?;
+        let plain = hdir.join("plain.rt");
+        let proto = hdir.join("protocol.rt");
+        fs::write(&plain, EMBEDDED_HARNESS_PLAIN_RT)?;
+        fs::write(&proto, EMBEDDED_HARNESS_PROTOCOL_RT)?;
+        plain
+    };
     let harness_rtb = test_dir.join("test_harness.rtb");
     let harness_rtg = test_dir.join("test_harness.rtg");
     let harness_bin = test_dir.join("harness");
@@ -2509,4 +2709,134 @@ fn run_native_tests(
     let _ = write!(std::io::stdout(), "{}", summary);
     report.push_str(&summary);
     Ok((passed, failed, report))
+}
+
+const EMBEDDED_HARNESS_PLAIN_RT: &str = r#"#![dialect(Rust)]
+
+#[macro_use]
+mod protocol;
+
+macro_rules! with_tests {
+    ($callback:ident) => { builtin # with_tests };
+}
+
+fn main() -> u8 {
+    with_tests!(run_requested)
+}
+"#;
+
+const EMBEDDED_HARNESS_PROTOCOL_RT: &str = r#"const PASSED: u8 = 50;
+const RETURNED_AN_ERROR: u8 = 51;
+pub const NO_SUCH_TEST: u8 = 52;
+
+macro_rules! run_requested {
+    ($($id:literal => $test:path,)*) => {
+        match protocol::requested() {
+            $(Some($id) => protocol::Outcome::status($test()),)*
+            _ => protocol::NO_SUCH_TEST,
+        }
+    };
+}
+
+pub fn requested() -> Option<u64> {
+    let argument = std::env::args().nth(1)?;
+    u64::from_str_radix(&argument, 16).ok()
+}
+
+pub trait Outcome {
+    fn status(self) -> u8;
+}
+
+impl Outcome for () {
+    fn status(self) -> u8 {
+        PASSED
+    }
+}
+
+impl Outcome for u8 {
+    fn status(self) -> u8 {
+        if self == 0 { PASSED } else { RETURNED_AN_ERROR }
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_rattle_foundation_linux_layout_and_recipe() {
+        let dir = std::env::temp_dir().join("maraca-test-rf-layout");
+        let _ = fs::remove_dir_all(&dir);
+        let rf = dir.join("rattle-x86_64-linux");
+        fs::create_dir_all(rf.join("std")).unwrap();
+        fs::create_dir_all(rf.join("prove/prebuilt/checked_logic")).unwrap();
+        fs::create_dir_all(rf.join("prove/prebuilt/checked_linux_logic")).unwrap();
+        fs::create_dir_all(rf.join("prove/source/antt/lib/src")).unwrap();
+        fs::create_dir_all(rf.join("prove/source/logic/linux/host/src")).unwrap();
+        fs::write(rf.join("rattle"), b"ELF-rattle").unwrap();
+        fs::write(rf.join("antt"), b"ELF-antt").unwrap();
+        fs::write(rf.join("antt-core"), b"ELF-antt-core").unwrap();
+        fs::write(rf.join("prove/logic.hashes"), b"std deadbeef Lib.antt\n").unwrap();
+        fs::write(rf.join("prove/linux_logic.hashes"), b"std deadbeef Lib.antt\n").unwrap();
+
+        for spec in STDLIB_SPECS {
+            let n = spec.name;
+            for ext in ["rti", "rtc", "rtb", "rtg", "rto"] {
+                fs::write(rf.join("std").join(format!("{n}.{ext}")), b"ok").unwrap();
+            }
+            let lib_dir = rf.join("prove/prebuilt/library").join(n);
+            fs::create_dir_all(&lib_dir).unwrap();
+            fs::write(lib_dir.join(format!("{n}.contracts")), b"c").unwrap();
+            fs::write(lib_dir.join(format!("{n}.theorem")), b"t").unwrap();
+        }
+
+        let recipe = serde_json::json!([
+            {
+                "label": "//bazel:checked_logic",
+                "mnemonic": "RattleLogic",
+                "args": ["logic", "--logic", "std=antt/lib/src"],
+                "writes": []
+            },
+            {
+                "label": "//bazel:checked_linux_logic",
+                "mnemonic": "RattleLogic",
+                "args": ["logic", "--logic", "std=antt/lib/src", "--logic", "RattleLinuxHost=logic/linux/host/src"],
+                "writes": []
+            }
+        ]);
+        fs::write(rf.join("prove/recipe.json"), recipe.to_string()).unwrap();
+
+        // Cross-module checks: find_rattle_binary, compiler_sha256, find_antt_core
+        assert_eq!(crate::toolchain::find_rattle_binary(&dir), Some(rf.join("rattle")));
+        assert_eq!(crate::verify::find_antt_core(Some(&dir)), Some(rf.join("antt-core")));
+        assert_eq!(
+            crate::verify::compiler_sha256(&dir).unwrap(),
+            crate::archive::hash_bytes(b"ELF-rattle")
+        );
+
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        {
+            let layout = detect_layout(&dir).expect("should detect rattle-foundation layout");
+            assert_eq!(layout.rattle_bin, rf.join("rattle"));
+            assert_eq!(layout.antt_bin, rf.join("antt"));
+            assert_eq!(layout.rf_std_dir, Some(rf.join("std")));
+            assert_eq!(layout.rf_prove_dir, Some(rf.join("prove")));
+
+            let cache = ensure_rf_linux_native_cache(&layout).unwrap();
+            assert_eq!(cache.stdlib.len(), STDLIB_SPECS.len());
+            assert!(cache.stdlib["std"].contracts.is_some());
+            assert!(cache.stdlib["std"].theorem.is_some());
+            assert_eq!(cache.stdlib["std"].rts, Some(rf.join("std/std.rto")));
+
+            let l_args = cache.logic_args(false);
+            assert!(l_args.iter().any(|a| a.ends_with("prove/source/antt/lib/src")));
+            assert!(!l_args.iter().any(|a| a.contains("RattleLinuxHost=")));
+
+            let lx_args = cache.logic_args(true);
+            assert!(lx_args.iter().any(|a| a.contains("RattleLinuxHost=")));
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

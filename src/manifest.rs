@@ -403,14 +403,16 @@ impl Dependency {
     }
 }
 
-/// Primary manifest filename (`maraca.toml`) and legacy fallback (`Seed.toml`).
+/// Primary manifest filename (`maraca.toml`), legacy fallback (`Seed.toml`),
+/// and `cargo rattle` / RFC 0000 manifest fallback (`Rattle.json`).
 pub const MANIFEST_FILE: &str = "maraca.toml";
 pub const LEGACY_MANIFEST_FILE: &str = "Seed.toml";
+pub const RATTLE_JSON_FILE: &str = "Rattle.json";
 /// Primary lockfile filename (`maraca.lock`) and legacy fallback (`Seed.lock`).
 pub const LOCK_FILE: &str = "maraca.lock";
 pub const LEGACY_LOCK_FILE: &str = "Seed.lock";
 
-/// Locate an existing manifest in `dir` (`maraca.toml` takes precedence over `Seed.toml`).
+/// Locate an existing manifest in `dir` (`maraca.toml` > `Seed.toml` > `Rattle.json`).
 pub fn manifest_path(dir: &Path) -> Option<PathBuf> {
     let primary = dir.join(MANIFEST_FILE);
     if primary.is_file() {
@@ -419,6 +421,10 @@ pub fn manifest_path(dir: &Path) -> Option<PathBuf> {
     let legacy = dir.join(LEGACY_MANIFEST_FILE);
     if legacy.is_file() {
         return Some(legacy);
+    }
+    let rattle_json = dir.join(RATTLE_JSON_FILE);
+    if rattle_json.is_file() {
+        return Some(rattle_json);
     }
     None
 }
@@ -494,12 +500,156 @@ impl Manifest {
         Ok(m)
     }
 
-    /// Parse `path/maraca.toml` (falling back to legacy `path/Seed.toml`).
+    /// Parse `path/maraca.toml` (falling back to legacy `path/Seed.toml` or `path/Rattle.json`).
     pub fn load(path: &Path) -> Result<Manifest> {
         let file = manifest_path(path).unwrap_or_else(|| path.join(MANIFEST_FILE));
         let text = fs::read_to_string(&file)
             .with_context(|| format!("reading {}", file.display()))?;
-        Manifest::from_str(&text)
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n == RATTLE_JSON_FILE)
+            .unwrap_or(false)
+        {
+            Manifest::from_rattle_json(&text, Some(path))
+        } else {
+            Manifest::from_str(&text)
+        }
+    }
+
+    /// Parse a `cargo rattle` / RFC 0000 `Rattle.json` manifest into a maraca [`Manifest`].
+    pub fn from_rattle_json(s: &str, dir: Option<&Path>) -> Result<Manifest> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum CrateDef {
+            PathOnly(String),
+            Table {
+                #[serde(default)]
+                path: String,
+                #[serde(default)]
+                deps: Option<Vec<String>>,
+                #[serde(default)]
+                kind: String,
+            },
+        }
+
+        #[derive(Deserialize)]
+        struct RattleJson {
+            name: String,
+            version: String,
+            #[serde(default)]
+            crates: BTreeMap<String, CrateDef>,
+            #[serde(default)]
+            requires: BTreeMap<String, String>,
+            #[serde(default)]
+            rattle: Option<String>,
+            #[serde(default)]
+            description: String,
+            #[serde(default)]
+            license: String,
+            #[serde(default)]
+            repository: String,
+            #[serde(default)]
+            edition: String,
+        }
+
+        let rj: RattleJson =
+            serde_json::from_str(s).with_context(|| "failed to parse Rattle.json")?;
+        let norm_name = rj.name.trim().replace('-', "_");
+
+        // Inspect primary crate entry (matching package name, normalized name, or single entry).
+        let primary_crate = rj
+            .crates
+            .get(&rj.name)
+            .or_else(|| rj.crates.get(&norm_name))
+            .or_else(|| rj.crates.values().next());
+
+        let (mut kind, mut no_std) = (SeedKind::Lib, false);
+        if let Some(cdef) = primary_crate {
+            match cdef {
+                CrateDef::PathOnly(p) => {
+                    if p.ends_with("main.rt") || p.ends_with("main.rs") {
+                        kind = SeedKind::Bin;
+                    }
+                }
+                CrateDef::Table { path, deps, kind: k } => {
+                    if k.eq_ignore_ascii_case("bin")
+                        || path.ends_with("main.rt")
+                        || path.ends_with("main.rs")
+                    {
+                        kind = SeedKind::Bin;
+                    } else if k.eq_ignore_ascii_case("root") {
+                        kind = SeedKind::Root;
+                    }
+                    if let Some(dlist) = deps {
+                        if !dlist.iter().any(|d| d == "std") {
+                            no_std = true;
+                        }
+                    }
+                }
+            }
+        }
+        // If path was "." (or omitted), detect bin vs lib from `src/main.rt` vs `src/lib.rt`.
+        if kind == SeedKind::Lib {
+            if let Some(d) = dir {
+                let has_lib = d.join("src/lib.rt").is_file() || d.join("src/lib.rs").is_file();
+                let has_main = d.join("src/main.rt").is_file() || d.join("src/main.rs").is_file();
+                if has_main && !has_lib {
+                    kind = SeedKind::Bin;
+                }
+            }
+        }
+
+        let mut dependencies = BTreeMap::new();
+        for (dep_raw, ver_req) in rj.requires {
+            let dep_name = dep_raw.trim().replace('-', "_");
+            if dep_name.is_empty() || dep_name == "std" || dep_name == norm_name {
+                continue;
+            }
+            dependencies.insert(dep_name, Dependency::Simple(ver_req));
+        }
+
+        let rattle_ver = rj
+            .rattle
+            .as_deref()
+            .filter(|v| semver::Version::parse(v).is_ok())
+            .unwrap_or("0.1.0")
+            .to_string();
+
+        let m = Manifest {
+            seed: SeedMeta {
+                name: norm_name,
+                version: rj.version.trim().to_string(),
+                edition: if rj.edition.is_empty() {
+                    "2026".to_string()
+                } else {
+                    rj.edition
+                },
+                kind,
+                description: rj.description,
+                license: if rj.license.is_empty() {
+                    "Apache-2.0".to_string()
+                } else {
+                    rj.license
+                },
+                repository: rj.repository,
+                keywords: Vec::new(),
+                bin_name: String::new(),
+                const_eval: false,
+                o3: false,
+                no_std,
+                proved: None,
+            },
+            toolchain: ToolchainReq {
+                rattle: rattle_ver,
+                require_proved: true,
+            },
+            dependencies,
+            policy: AuditPolicy::default(),
+            workspace: WorkspaceSpec::default(),
+        };
+        validate(&m).context("invalid Rattle.json")?;
+        Ok(m)
     }
 
     /// Serialize back to TOML text.
@@ -1052,5 +1202,66 @@ license = "Apache-2.0"
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&legacy);
+    }
+
+    #[test]
+    fn rattle_json_fallback_manifest_loading() {
+        let dir = std::env::temp_dir().join("maraca-test-rattle-json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+
+        let rj = r#"{
+  "name": "my-hmac",
+  "version": "0.4.0",
+  "crates": {
+    "my-hmac": {
+      "path": "src/lib.rt",
+      "deps": ["std", "sha256"]
+    }
+  },
+  "requires": {
+    "sha-256": "0.4.0"
+  },
+  "rattle": "3237c1496bb7",
+  "unknown_future_field": true
+}"#;
+        fs::write(dir.join("Rattle.json"), rj).unwrap();
+
+        assert_eq!(find_manifest_dir(&dir), Some(dir.clone()));
+        let loaded = Manifest::load(&dir).unwrap();
+        assert_eq!(loaded.seed.name, "my_hmac");
+        assert_eq!(loaded.seed.version, "0.4.0");
+        assert_eq!(loaded.seed.kind, SeedKind::Lib);
+        assert!(!loaded.seed.no_std);
+        assert_eq!(loaded.dependencies["sha_256"].version(), Some("0.4.0"));
+        assert_eq!(loaded.toolchain.rattle, "0.1.0");
+
+        // Binary detection via src/main.rt when path is "." and no_std when std omitted
+        let bin_dir = std::env::temp_dir().join("maraca-test-rattle-json-bin");
+        let _ = fs::remove_dir_all(&bin_dir);
+        fs::create_dir_all(bin_dir.join("src")).unwrap();
+        fs::write(bin_dir.join("src/main.rt"), "pub fn main() {}\n").unwrap();
+        fs::write(
+            bin_dir.join("Rattle.json"),
+            r#"{"name":"sift","version":"0.1.0","crates":{"sift":{"path":".","deps":["core"]}}}"#,
+        )
+        .unwrap();
+        let bl = Manifest::load(&bin_dir).unwrap();
+        assert_eq!(bl.seed.name, "sift");
+        assert_eq!(bl.seed.kind, SeedKind::Bin);
+        assert!(bl.seed.no_std);
+
+        // maraca.toml takes precedence over Rattle.json when both exist
+        fs::write(
+            dir.join("maraca.toml"),
+            "[seed]\nname = \"override_name\"\nversion = \"1.0.0\"\nedition = \"2026\"\n",
+        )
+        .unwrap();
+        let ov = Manifest::load(&dir).unwrap();
+        assert_eq!(ov.seed.name, "override_name");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&bin_dir);
     }
 }

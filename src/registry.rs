@@ -600,15 +600,19 @@ impl Registry {
     pub fn download_toolchain(&self, rel: &ToolchainRelease) -> Result<Vec<u8>> {
         use std::io::{Read, Write};
 
-        let path = format!(
-            "/api/v1/toolchains/{}/{}/download",
+        let url = format!(
+            "{}/api/v1/toolchains/{}/{}/download",
+            self.base,
             urlencode(&rel.version),
             urlencode(&rel.target)
         );
+        // Public download endpoint: omit Authorization so 302 redirects to external
+        // hosts (e.g. GitHub Releases) never fail or forward registry tokens.
         let resp = self
-            .request("GET", &path)
+            .agent
+            .get(&url)
             .call()
-            .with_context(|| format!("GET {}/{}", self.base, path))?;
+            .with_context(|| format!("GET {}", url))?;
         let total = resp
             .header("Content-Length")
             .and_then(|s| s.parse::<u64>().ok())

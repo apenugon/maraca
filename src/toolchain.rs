@@ -250,13 +250,20 @@ pub fn install(
     let installed_archive_sha = fs::read_to_string(dir.join(".archive_sha256"))
         .ok()
         .map(|s| s.trim().to_string());
-    let has_bin = dir.join("build/rattle").is_file() || dir.join("rattle/build/native/rattle").is_file();
+    let has_bin = find_rattle_binary(&dir).is_some();
     let already = has_bin
         && installed_archive_sha
             .as_deref()
             .map(|s| !rel.archive_sha256.is_empty() && s == rel.archive_sha256)
             .unwrap_or(false);
     let rattle_sha256 = rel.rattle_sha256.clone();
+
+    if !rel.credit.is_empty() {
+        eprintln!("  Credit: {}", rel.credit);
+    }
+    if !rel.caveat.is_empty() {
+        eprintln!("  Note:   {}", rel.caveat);
+    }
 
     if !already {
         if has_bin {
@@ -272,14 +279,8 @@ pub fn install(
         // Extract into a staging dir, then move into place atomically-ish.
         let staging = dir.with_file_name(format!(".{}.staging", dir.file_name().unwrap().to_string_lossy()));
         let _ = fs::remove_dir_all(&staging);
-        // Auto-detect gzip (0x1f 0x8b) vs zstd (0x28 0xb5 0x2f 0xfd) so macOS bundles need zero zstd!
-        if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-            crate::archive::extract_tar_gz(&bytes, &staging)
-                .context("extracting .tar.gz toolchain archive")?;
-        } else {
-            crate::archive::extract_tar_zst(&bytes, &staging)
-                .context("extracting .tar.zst toolchain archive")?;
-        }
+        // Auto-detect .tar.gz, .tar.xz, .zip, or .tar.zst purely in-process.
+        crate::archive::extract_toolchain_archive(&bytes, &staging)?;
         verify_extracted(&staging, &rattle_sha256)?;
         let _ = fs::write(staging.join(".archive_sha256"), format!("{}\n", rel.archive_sha256));
         let _ = fs::remove_dir_all(&dir);
@@ -309,14 +310,48 @@ pub fn install(
     })
 }
 
+/// Locate the Rattle compiler binary inside an installed or extracted toolchain
+/// directory (supports maraca Linux/macOS layouts and `rattle-foundation/rattle`
+/// `docs/package-layout.md` Linux/Windows preview layouts).
+pub fn find_rattle_binary(dir: &Path) -> Option<PathBuf> {
+    for rel in [
+        "build/rattle",
+        "rattle/build/native/rattle",
+        "build/native/rattle",
+        "rattle",
+        "rattle.exe",
+        "rattle-x86_64-linux/rattle",
+        "rattle-x86_64-windows/rattle.exe",
+    ] {
+        let p = dir.join(rel);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    // Generic single top-level directory fallback (e.g. rattle-aarch64-linux/rattle)
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                for name in ["rattle", "rattle.exe"] {
+                    let cand = p.join(name);
+                    if cand.is_file() {
+                        return Some(cand);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 fn verify_extracted(dir: &Path, expected_rattle_sha: &str) -> Result<()> {
-    let bin = if dir.join("build/rattle").is_file() {
-        dir.join("build/rattle")
-    } else if dir.join("rattle/build/native/rattle").is_file() {
-        dir.join("rattle/build/native/rattle")
-    } else {
-        bail!("extracted archive has no build/rattle or rattle/build/native/rattle");
-    };
+    let bin = find_rattle_binary(dir).with_context(|| {
+        format!(
+            "extracted archive in {} has no Rattle compiler binary (expected build/rattle, rattle/build/native/rattle, or rattle-x86_64-*/rattle[.exe])",
+            dir.display()
+        )
+    })?;
     let actual = crate::archive::hash_file(&bin)?;
     if !expected_rattle_sha.is_empty() && actual != expected_rattle_sha {
         bail!(

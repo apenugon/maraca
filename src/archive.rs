@@ -266,6 +266,68 @@ pub fn extract_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Extract a `.tar.xz` byte buffer into `dest` completely in-process using
+/// pure-Rust `lzma-rust2` + `tar` (handles single- and multi-block XZ streams
+/// with CRC-64 and zero external `xz` / `tar` binaries, matching
+/// `rattle-foundation/rattle` `docs/package-layout.md`).
+pub fn extract_tar_xz(bytes: &[u8], dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest).context("creating extraction dir")?;
+    let decoder = lzma_rust2::XzReader::new(std::io::Cursor::new(bytes), true);
+    let mut archive = tar::Archive::new(decoder);
+    archive
+        .unpack(dest)
+        .with_context(|| format!("unpacking .tar.xz into {}", dest.display()))?;
+    Ok(())
+}
+
+/// Extract a `.zip` byte buffer into `dest` completely in-process using
+/// pure-Rust `zip`, rejecting path traversal and preserving Unix mode bits.
+pub fn extract_zip(bytes: &[u8], dest: &Path) -> Result<()> {
+    fs::create_dir_all(dest).context("creating extraction dir")?;
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+        .context("opening .zip archive")?;
+    for i in 0..archive.len() {
+        let mut entry = archive
+            .by_index(i)
+            .with_context(|| format!("reading zip entry #{}", i))?;
+        let Some(rel) = entry.enclosed_name().map(|p| p.to_path_buf()) else {
+            bail!("zip entry {:?} contains unsafe path traversal", entry.name());
+        };
+        let out_path = dest.join(&rel);
+        if entry.is_dir() {
+            fs::create_dir_all(&out_path)?;
+        } else {
+            if let Some(parent) = out_path.parent() {
+                fs::create_dir_all(parent)?;
+            }
+            let mut out_file = fs::File::create(&out_path)
+                .with_context(|| format!("creating {}", out_path.display()))?;
+            std::io::copy(&mut entry, &mut out_file)
+                .with_context(|| format!("extracting {}", out_path.display()))?;
+            #[cfg(unix)]
+            if let Some(mode) = entry.unix_mode() {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Auto-detect and extract a toolchain archive (`.tar.gz`, `.tar.xz`, `.zip`,
+/// or `.tar.zst`) completely in-process by inspecting magic header bytes.
+pub fn extract_toolchain_archive(bytes: &[u8], dest: &Path) -> Result<()> {
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        extract_tar_gz(bytes, dest).context("extracting .tar.gz toolchain archive")
+    } else if bytes.len() >= 6 && bytes[..6] == [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00] {
+        extract_tar_xz(bytes, dest).context("extracting .tar.xz toolchain archive")
+    } else if bytes.len() >= 4 && bytes[..4] == [0x50, 0x4b, 0x03, 0x04] {
+        extract_zip(bytes, dest).context("extracting .zip toolchain archive")
+    } else {
+        extract_tar_zst(bytes, dest).context("extracting .tar.zst toolchain archive")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +473,58 @@ mod tests {
         assert!(!dest.join("README.md").exists());
         let _ = fs::remove_dir_all(&d);
         let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn tar_xz_and_zip_auto_extract() {
+        // 1. Build an in-memory .tar.xz using pure-Rust lzma-rust2 + tar
+        let mut tar_buf = Vec::new();
+        {
+            let mut tb = tar::Builder::new(&mut tar_buf);
+            let payload = b"#!/bin/sh\necho rattle\n";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o755);
+            hdr.set_cksum();
+            tb.append_data(&mut hdr, "rattle-x86_64-linux/rattle", &payload[..])
+                .unwrap();
+            tb.finish().unwrap();
+        }
+        let mut xz_bytes = Vec::new();
+        {
+            let mut enc = lzma_rust2::XzWriter::new(
+                &mut xz_bytes,
+                lzma_rust2::XzOptions::with_preset(1),
+            )
+            .unwrap();
+            enc.write_all(&tar_buf).unwrap();
+            enc.finish().unwrap();
+        }
+        let dest_xz = tmpdir("xz-out");
+        extract_toolchain_archive(&xz_bytes, &dest_xz).unwrap();
+        assert_eq!(
+            fs::read(dest_xz.join("rattle-x86_64-linux/rattle")).unwrap(),
+            b"#!/bin/sh\necho rattle\n"
+        );
+        let _ = fs::remove_dir_all(&dest_xz);
+
+        // 2. Build an in-memory .zip archive and auto-extract
+        let mut zip_buf = std::io::Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut zip_buf);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("rattle-x86_64-windows/rattle.exe", opts)
+                .unwrap();
+            zw.write_all(b"MZ-rattle").unwrap();
+            zw.finish().unwrap();
+        }
+        let dest_zip = tmpdir("zip-out");
+        extract_toolchain_archive(zip_buf.get_ref(), &dest_zip).unwrap();
+        assert_eq!(
+            fs::read(dest_zip.join("rattle-x86_64-windows/rattle.exe")).unwrap(),
+            b"MZ-rattle"
+        );
+        let _ = fs::remove_dir_all(&dest_zip);
     }
 }

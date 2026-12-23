@@ -3983,6 +3983,7 @@ fn cmd_publish(
         Path::new("maraca.lock"),
         Path::new("Seed.toml"),
         Path::new("Seed.lock"),
+        Path::new("Rattle.json"),
         Path::new("antt-project.json"),
         Path::new("src"),
         Path::new("specs"),
