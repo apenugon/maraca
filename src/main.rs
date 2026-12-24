@@ -2461,14 +2461,19 @@ fn cmd_audit(
     } else {
         None
     };
-    let couplet_failed = couplet_rep.as_ref().map(|r| !r.passes_highest_tier()).unwrap_or(false);
+    let couplet_failed = couplet_rep.as_ref().map(|r| !r.is_strict_pass()).unwrap_or(false);
     if couplet_failed {
         if let Some(ref cr) = couplet_rep {
             report.passed = false;
             report.violations.push(format!(
-                "Couplet (notrabbits/rattle-couplet) failed highest-tier gate: {} COUPLET (loose), {} WRITER'S BLOCK (impossible)",
+                "Couplet (notrabbits/rattle-couplet) strict gate did not pass: {}/{} ONE-LINER, {} COUPLET (loose), {} WRITER'S BLOCK (impossible), {} DRAFT, {} unread_public{}",
+                cr.one_liners,
+                cr.checked_fns,
                 cr.couplets + cr.revised,
-                cr.impossible
+                cr.impossible,
+                cr.draft_undecided + cr.draft_unsupported,
+                cr.unread_public,
+                if cr.note.is_empty() { String::new() } else { format!(" ({})", cr.note) }
             ));
         }
     }
@@ -3588,19 +3593,30 @@ fn cmd_verify(
                     Ok(cr) => {
                         if !cr.passes_highest_tier() {
                             failures.push(format!(
-                                "Couplet uniqueness check failed: {} COUPLET (loose), {} WRITER'S BLOCK (impossible)",
+                                "Couplet uniqueness check failed: {} COUPLET (loose), {} WRITER'S BLOCK (impossible), {} DRAFT(no_input/no_answer){}",
                                 cr.couplets + cr.revised,
-                                cr.impossible
+                                cr.impossible,
+                                cr.draft_no_input + cr.draft_no_answer,
+                                if cr.note.is_empty() { String::new() } else { format!(" ({})", cr.note) }
+                            ));
+                        } else if require_couplet && !cr.is_strict_pass() {
+                            failures.push(format!(
+                                "Couplet strict check (--couplet) did not pass: {}/{} ONE-LINER, {} DRAFT, {} unread_public (DRAFT/unread_public is not a pass)",
+                                cr.one_liners,
+                                cr.checked_fns,
+                                cr.draft_undecided + cr.draft_unsupported,
+                                cr.unread_public
                             ));
                         }
                         Some(cr)
                     }
                     Err(e) if require_couplet => return Err(e),
                     Err(e) => {
-                        couplet_skip_note = Some(format!(
-                            "skipped ({}; checked automatically server-side on `maraca publish`)",
-                            e.to_string().lines().next().unwrap_or("unavailable")
+                        let first_line = e.to_string().lines().next().unwrap_or("error").to_string();
+                        failures.push(format!(
+                            "Couplet errored (not a pass): {first_line} (pass --no-couplet to bypass locally)"
                         ));
+                        couplet_skip_note = Some(format!("error — NOT checked ({first_line})"));
                         None
                     }
                 }

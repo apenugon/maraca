@@ -247,10 +247,15 @@ pub fn install(
         });
     }
 
+    let is_addon_backend = rel.target.starts_with("wasm32-") || rel.build_mode == "wasm-backend" || rel.target.ends_with("-antt");
     let installed_archive_sha = fs::read_to_string(dir.join(".archive_sha256"))
         .ok()
         .map(|s| s.trim().to_string());
-    let has_bin = find_rattle_binary(&dir).is_some();
+    let has_bin = if is_addon_backend {
+        dir.is_dir()
+    } else {
+        find_rattle_binary(&dir).is_some()
+    };
     let already = has_bin
         && installed_archive_sha
             .as_deref()
@@ -281,7 +286,9 @@ pub fn install(
         let _ = fs::remove_dir_all(&staging);
         // Auto-detect .tar.gz, .tar.xz, .zip, or .tar.zst purely in-process.
         crate::archive::extract_toolchain_archive(&bytes, &staging)?;
-        verify_extracted(&staging, &rattle_sha256)?;
+        if !is_addon_backend {
+            verify_extracted(&staging, &rattle_sha256)?;
+        }
         let _ = fs::write(staging.join(".archive_sha256"), format!("{}\n", rel.archive_sha256));
         let _ = fs::remove_dir_all(&dir);
         fs::rename(&staging, &dir)
@@ -295,11 +302,20 @@ pub fn install(
         );
     }
 
-    let mut config = crate::registry::Config::load();
-    config.set_active(&format!(
-        "rattle-{}-{}",
-        rel.version, rel.target
-    ))?;
+    if is_addon_backend {
+        eprintln!(
+            "installed add-on backend {}:{} at {} (kept existing active native Rattle toolchain)",
+            rel.version,
+            rel.target,
+            dir.display()
+        );
+    } else {
+        let mut config = crate::registry::Config::load();
+        config.set_active(&format!(
+            "rattle-{}-{}",
+            rel.version, rel.target
+        ))?;
+    }
 
     Ok(InstallReport {
         dir,

@@ -42,12 +42,41 @@ pub struct CoupletReport {
     pub accepted: usize,
     pub draft_undecided: usize,
     pub draft_unsupported: usize,
+    #[serde(default)]
+    pub draft_no_input: usize,
+    #[serde(default)]
+    pub draft_no_answer: usize,
+    #[serde(default)]
+    pub unread_public: usize,
+    #[serde(default)]
+    pub skipped: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub note: String,
     pub findings: Vec<CoupletFinding>,
 }
 
 impl CoupletReport {
+    /// Zero refuted/impossible/vacuous contracts and no crate-level skip/error.
     pub fn passes_highest_tier(&self) -> bool {
-        self.couplets == 0 && self.impossible == 0 && self.revised == 0
+        !self.skipped
+            && self.note.is_empty()
+            && self.couplets == 0
+            && self.impossible == 0
+            && self.revised == 0
+            && self.draft_no_input == 0
+            && self.draft_no_answer == 0
+    }
+
+    /// Strict Couplet pass per `docs/json.md#as-a-gate-for-other-peoples-crates`:
+    /// every public function read (`unread_public == 0`), at least one function checked,
+    /// and 100% proved `ONE-LINER` (or `FREE VERSE` from the local ledger), with zero `DRAFT`.
+    pub fn is_strict_pass(&self) -> bool {
+        self.passes_highest_tier()
+            && self.unread_public == 0
+            && self.checked_fns > 0
+            && (self.one_liners + self.accepted) == self.checked_fns
+            && self.draft_undecided == 0
+            && self.draft_unsupported == 0
     }
 }
 
@@ -79,18 +108,32 @@ pub fn parse_couplet_json(raw: &str) -> Result<CoupletReport> {
         version: v
             .get("version")
             .and_then(|x| x.as_str())
-            .unwrap_or("0.6.0")
+            .unwrap_or("0.7.0")
             .to_string(),
         ..Default::default()
     };
+    if let Some(err) = v.get("error").and_then(|x| x.as_str()) {
+        if !err.is_empty() {
+            bail!("Couplet error: {err}");
+        }
+    }
     let Some(crates) = v.get("crates").and_then(|x| x.as_array()) else {
         return Ok(rep);
     };
     for cr in crates {
+        if let Some(skip) = cr.get("skipped").and_then(|x| x.as_str()) {
+            if !skip.is_empty() {
+                rep.skipped = true;
+                rep.note = format!("skipped: {skip}");
+            }
+        }
         if let Some(err) = cr.get("error").and_then(|x| x.as_str()) {
             if !err.is_empty() {
                 bail!("Couplet error on crate: {err}");
             }
+        }
+        if let Some(unread) = cr.get("unread_public").and_then(|x| x.as_u64()) {
+            rep.unread_public += unread as usize;
         }
         let Some(fns) = cr.get("functions").and_then(|x| x.as_array()) else {
             continue;
@@ -155,6 +198,14 @@ pub fn parse_couplet_json(raw: &str) -> Result<CoupletReport> {
                 _ => {
                     if reason == "unsupported" {
                         rep.draft_unsupported += 1;
+                    } else if reason == "no_input" {
+                        rep.checked_fns += 1;
+                        rep.draft_no_input += 1;
+                        rep.draft_undecided += 1;
+                    } else if reason == "no_answer" {
+                        rep.checked_fns += 1;
+                        rep.draft_no_answer += 1;
+                        rep.draft_undecided += 1;
                     } else {
                         rep.checked_fns += 1;
                         rep.draft_undecided += 1;
@@ -313,16 +364,29 @@ pub fn run_couplet(
 }
 
 pub fn print_couplet_summary(rep: &CoupletReport) {
-    let icon = if rep.passes_highest_tier() { "✔" } else { "✘" };
+    let total_draft = rep.draft_undecided + rep.draft_unsupported;
+    let (icon, status_note) = if rep.is_strict_pass() {
+        ("✔", "all public fns tight")
+    } else if !rep.passes_highest_tier() {
+        ("✘", "failed gate")
+    } else {
+        ("◐", "partial — DRAFT/unread_public is NOT a Couplet pass")
+    };
     println!(
-        "  couplet v{}   : {}/{} ONE-LINER · {} COUPLET (loose) · {} WRITER'S BLOCK (impossible) {}  [github.com/notrabbits/rattle-couplet]",
+        "  couplet v{}   : {}/{} ONE-LINER · {} COUPLET (loose) · {} WRITER'S BLOCK · {} DRAFT · {} unread_public {} ({})  [github.com/notrabbits/rattle-couplet]",
         rep.version,
         rep.one_liners,
         rep.checked_fns,
         rep.couplets + rep.revised,
         rep.impossible,
-        icon
+        total_draft,
+        rep.unread_public,
+        icon,
+        status_note,
     );
+    if !rep.note.is_empty() {
+        println!("    ⚠ {}", rep.note);
+    }
     for f in &rep.findings {
         match f.verdict.as_str() {
             "tight" => println!("    ✓ {} — ONE-LINER ({})", f.function, f.strategy),
@@ -334,7 +398,7 @@ pub fn print_couplet_summary(rep: &CoupletReport) {
             ),
             "impossible" => println!("    ✘ {} — WRITER'S BLOCK ({})", f.function, f.why),
             "accepted" => println!("    ○ {} — FREE VERSE ({})", f.function, f.why),
-            _ => println!("    ? {} — DRAFT ({})", f.function, f.why),
+            _ => println!("    ? {} — DRAFT ({}: {})", f.function, f.reason, f.why),
         }
     }
 }
