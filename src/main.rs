@@ -37,6 +37,7 @@ mod native;
 mod planner;
 mod registry;
 mod spec_strength;
+mod target;
 mod tlog;
 mod toolchain;
 mod update_check;
@@ -211,8 +212,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Build the package natively (or every workspace member with --workspace)
+    /// Build the package natively or for a specific target (`--target linux|mac|windows|wasm|wasm32-*`)
     Build {
+        /// Target platform or backend (linux, mac/macos, windows, wasm/wasm32, wasm32-ygg, wasm32-sdk, wasm32-llvm, wasm32-proved)
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
         /// Build every member in `[workspace]` in topological dependency order
         #[arg(long)]
         workspace: bool,
@@ -228,7 +232,7 @@ enum Command {
     },
     /// Run the package's tests natively (or every workspace member with --workspace)
     Test {
-        /// Test every member in `[workspace]` in topological dependency order
+        /// Build every member in `[workspace]` in topological dependency order
         #[arg(long)]
         workspace: bool,
         /// Do not generate Bazel files
@@ -241,8 +245,11 @@ enum Command {
         #[arg(long)]
         recheck_std: bool,
     },
-    /// Run the seed binary via `bazel build` + direct execution (only program output unless `-v`)
+    /// Run the seed binary natively or as WebAssembly (`--target wasm`)
     Run {
+        /// Target platform or backend (linux, mac/macos, windows, wasm/wasm32, wasm32-ygg)
+        #[arg(long, value_name = "TARGET")]
+        target: Option<String>,
         /// Do not generate Bazel files
         #[arg(long)]
         no_gen: bool,
@@ -857,17 +864,18 @@ fn run_cli() -> Result<()> {
             &token,
             json,
         ),
-        Command::Build { workspace, no_gen, regen, recheck_std } => {
+        Command::Build { target, workspace, no_gen, regen, recheck_std } => {
             if workspace {
+                let target_ref = target.clone();
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build);
+                    let r = cmd_build_target(target_ref.as_deref(), no_gen, regen, recheck_std);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build)
+                cmd_build_target(target.as_deref(), no_gen, regen, recheck_std)
             }
         }
         Command::Test { workspace, no_gen, regen, recheck_std } => {
@@ -883,8 +891,8 @@ fn run_cli() -> Result<()> {
                 cmd_bazel_run(no_gen, regen, recheck_std, Phase::Test)
             }
         }
-        Command::Run { no_gen, regen, recheck_std, verbose, args } => {
-            cmd_run(no_gen, regen, recheck_std, verbose, &args)
+        Command::Run { target, no_gen, regen, recheck_std, verbose, args } => {
+            cmd_run_target(target.as_deref(), no_gen, regen, recheck_std, verbose, &args)
         }
         Command::Verify { workspace, json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet } => {
             if workspace {
@@ -1523,6 +1531,73 @@ fn cmd_remove(name: &str) -> Result<()> {
 enum Phase {
     Build,
     Test,
+}
+
+fn cmd_build_target(
+    target_flag: Option<&str>,
+    no_gen: bool,
+    regen: bool,
+    recheck_std: bool,
+) -> Result<()> {
+    let Some(raw) = target_flag else {
+        return cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build);
+    };
+    let parsed = target::BuildTarget::parse(raw)?;
+    match parsed {
+        target::BuildTarget::Wasm(backend) => {
+            let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+                .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+            let m = Manifest::load(&root)?;
+            let resolution = ensure_workspace_inner(&root, &m, true, false, false)?;
+            let _ = target::build_wasm(&root, &m, &resolution, backend.as_deref())?;
+            Ok(())
+        }
+        native_target => {
+            let tc_dir = target::resolve_native_toolchain_for_target(&native_target)?;
+            let prev = std::env::var_os("MARACA_RATTLE_DIR");
+            std::env::set_var("MARACA_RATTLE_DIR", &tc_dir);
+            let res = cmd_bazel_run(no_gen, regen, recheck_std, Phase::Build);
+            match prev {
+                Some(v) => std::env::set_var("MARACA_RATTLE_DIR", v),
+                None => std::env::remove_var("MARACA_RATTLE_DIR"),
+            }
+            res
+        }
+    }
+}
+
+fn cmd_run_target(
+    target_flag: Option<&str>,
+    no_gen: bool,
+    regen: bool,
+    recheck_std: bool,
+    verbose: bool,
+    args: &[String],
+) -> Result<()> {
+    let Some(raw) = target_flag else {
+        return cmd_run(no_gen, regen, recheck_std, verbose, args);
+    };
+    let parsed = target::BuildTarget::parse(raw)?;
+    match parsed {
+        target::BuildTarget::Wasm(backend) => {
+            let root = manifest::find_manifest_dir(&std::env::current_dir()?)
+                .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+            let m = Manifest::load(&root)?;
+            let resolution = ensure_workspace_inner(&root, &m, true, false, verbose)?;
+            target::run_wasm(&root, &m, &resolution, backend.as_deref(), args)
+        }
+        native_target => {
+            let tc_dir = target::resolve_native_toolchain_for_target(&native_target)?;
+            let prev = std::env::var_os("MARACA_RATTLE_DIR");
+            std::env::set_var("MARACA_RATTLE_DIR", &tc_dir);
+            let res = cmd_run(no_gen, regen, recheck_std, verbose, args);
+            match prev {
+                Some(v) => std::env::set_var("MARACA_RATTLE_DIR", v),
+                None => std::env::remove_var("MARACA_RATTLE_DIR"),
+            }
+            res
+        }
+    }
 }
 
 fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> Result<()> {

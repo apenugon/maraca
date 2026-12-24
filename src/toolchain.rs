@@ -431,6 +431,47 @@ pub fn list_installed() -> Result<Vec<InstalledToolchain>> {
     Ok(out)
 }
 
+/// Locate an installed toolchain directory matching `target_triple` (e.g. `x86_64-linux`,
+/// `aarch64-darwin`, `wasm32-ygg`, `wasm32-proved`). Prefers the active toolchain if it
+/// matches, otherwise picks the highest-versioned installed match.
+pub fn find_toolchain_for_target(target_triple: &str) -> Option<PathBuf> {
+    let installed = list_installed().ok()?;
+    let suffix = format!("-{target_triple}");
+    let matches: Vec<&InstalledToolchain> = installed
+        .iter()
+        .filter(|tc| {
+            tc.target.as_deref() == Some(target_triple)
+                || tc.name.ends_with(&suffix)
+        })
+        .collect();
+    if let Some(act) = matches.iter().find(|tc| tc.active) {
+        return Some(act.dir.clone());
+    }
+    matches.last().map(|tc| tc.dir.clone())
+}
+
+/// Locate a Linux x86-64 Rattle checkout containing `build/rattle` + `library/std`
+/// (required by MIR-to-WebAssembly backends via `RATTLE_HOME`).
+pub fn find_native_rattle_home() -> Option<PathBuf> {
+    if let Some(active) = active_toolchain_dir() {
+        if active.join("build/rattle").is_file() && active.join("library/std").is_dir() {
+            return Some(active);
+        }
+    }
+    if let Ok(installed) = list_installed() {
+        for tc in installed {
+            if tc.dir.join("build/rattle").is_file() && tc.dir.join("library/std").is_dir() {
+                return Some(tc.dir);
+            }
+        }
+    }
+    let fallback = PathBuf::from("/home/akul/DevProjects/rattle/rattle");
+    if fallback.join("build/rattle").is_file() {
+        return Some(fallback);
+    }
+    None
+}
+
 /// Locate the active Rattle toolchain directory.
 ///
 /// Priority: `MARACA_RATTLE_DIR` env > `~/.maraca/config.toml` active entry >
