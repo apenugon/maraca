@@ -2179,6 +2179,7 @@ fn check_protect_specs_gate(root: &Path, pkg_name: &str, git_ref: &str) -> Resul
 fn build_sarif_report(
     report: &audit::AuditReport,
     spec_rep: &spec_strength::CrateSpecReport,
+    mutation_rep: Option<&mutate::MutationReport>,
 ) -> serde_json::Value {
     let mut results = Vec::new();
     for v in &report.violations {
@@ -2212,6 +2213,32 @@ fn build_sarif_report(
             }]
         }));
     }
+    if let Some(mrep) = mutation_rep {
+        for r in mrep.results.iter().filter(|r| !r.killed) {
+            results.push(serde_json::json!({
+                "ruleId": "MARACA-MUT-SURVIVED",
+                "level": "error",
+                "message": { "text": format!("`{}`: contract allowed sabotaged body ({}) to pass AnTT proof checking", r.fn_name, r.mutation) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": r.file }
+                    }
+                }]
+            }));
+        }
+        for r in mrep.requires_results.iter().filter(|r| !r.needed) {
+            results.push(serde_json::json!({
+                "ruleId": "MARACA-REQ-REDUNDANT",
+                "level": "warning",
+                "message": { "text": format!("`{}`: redundant precondition `{}` — proof still passes when dropped", r.fn_name, r.clause) },
+                "locations": [{
+                    "physicalLocation": {
+                        "artifactLocation": { "uri": r.file }
+                    }
+                }]
+            }));
+        }
+    }
     serde_json::json!({
         "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
         "version": "2.1.0",
@@ -2225,6 +2252,8 @@ fn build_sarif_report(
                         { "id": "MARACA-POLICY", "shortDescription": { "text": "Zero-trust dependency or proof-tier policy violation" } },
                         { "id": "MARACA-P1", "shortDescription": { "text": "Contract-freeze violation against base git ref (credit: mysticriverx/maracas)" } },
                         { "id": "MARACA-COUPLET", "shortDescription": { "text": "Couplet contract-uniqueness violation (credit: notrabbits/rattle-couplet)" } },
+                        { "id": "MARACA-MUT-SURVIVED", "shortDescription": { "text": "Proof-level mutation survived: contract allowed sabotaged body to pass AnTT" } },
+                        { "id": "MARACA-REQ-REDUNDANT", "shortDescription": { "text": "Redundant requires precondition: proof still passes when clause is dropped" } },
                         { "id": "RG013", "shortDescription": { "text": "Vacuous panics_only_if clause (credit: Krshs90/rattle-guard)" } },
                         { "id": "RG014", "shortDescription": { "text": "Result-free postcondition on non-unit return (credit: Krshs90/rattle-guard + dhruvildarji/rattle-audit)" } },
                         { "id": "RG016", "shortDescription": { "text": "Type-redundant unsigned bound in ensures (credit: Krshs90/rattle-guard)" } },
@@ -2259,6 +2288,20 @@ fn print_mutation_summary(mrep: &mutate::MutationReport) {
             "    ✘ SURVIVED: {}::{} ({}) — contract allowed sabotaged body to pass AnTT!",
             r.file, r.fn_name, r.mutation
         );
+    }
+    if mrep.requires_checked > 0 {
+        let needed_cnt = mrep.requires_checked.saturating_sub(mrep.redundant_requires);
+        let icon = if mrep.redundant_requires == 0 { "✔" } else { "⚠" };
+        println!(
+            "  requires ablation: {}/{} precondition(s) needed ({} redundant) {}",
+            needed_cnt, mrep.requires_checked, mrep.redundant_requires, icon
+        );
+        for r in mrep.requires_results.iter().filter(|r| !r.needed) {
+            println!(
+                "    ⚠ REDUNDANT: {}::{} — `{}` (proof still passes if dropped)",
+                r.file, r.fn_name, r.clause
+            );
+        }
     }
 }
 
@@ -2426,7 +2469,7 @@ fn cmd_audit(
         }
     }
     if sarif {
-        let sarif_doc = build_sarif_report(&report, &spec_rep);
+        let sarif_doc = build_sarif_report(&report, &spec_rep, mutation_rep.as_ref());
         println!("{}", serde_json::to_string_pretty(&sarif_doc)?);
     } else if json {
         println!(
