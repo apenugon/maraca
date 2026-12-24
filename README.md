@@ -57,6 +57,20 @@ Building with Rattle shouldn't require a 4-hour Bazel bootstrap or blind trust i
 
 ---
 
+## Zero-Dependency Verified CLI Tools (Built with `maraca`)
+
+Install any of these standalone verified Rattle programs directly from [maraca.dev/#/programs](https://maraca.dev/#/programs) (or grab the <500 KB prebuilt static Linux ELF binaries from their GitHub Releases):
+
+| Tool | Replaces | Binary Size | Measured Speed | What AnTT Proves (0 axioms / 0 holes) | Install |
+|---|---|---:|---|---|---|
+| **[`markitdown-rattle`](https://github.com/apenugon/markitdown-rattle)** | Python `markitdown` | **362 KB** | **~0.1 ms** (zero Python) | Pure-Rattle ZIP + DEFLATE, zip-bomb bounds & XXE rejection | `maraca install markitdown_rattle` |
+| **[`merm`](https://github.com/apenugon/merm)** | `mermaid-cli` (Node+Chromium) | **444 KB** | **7,200× faster** (`0.1 ms` vs `~900 ms`) | Layout bounds & XSS-free XML escaping | `maraca install merm` |
+| **[`vhs-rattle`](https://github.com/apenugon/vhs-rattle)** | Charm `vhs` (Chromium+FFmpeg) | **263 KB** | **315 ms** vs `15–45 s` GIF render | Frame buffer bounds & LZW GIF89a core | `maraca install vhs_rattle` |
+| **[`pbr-rattle`](https://github.com/apenugon/pbr-rattle)** | Blender / Substance / Pillow | **186 KB** | **22–76 ms** 5-map 512² PBR pack | Deterministic tileable PBR math & pixel bounds | `maraca install pbr_rattle` |
+| **[`moviepy-rattle`](https://github.com/apenugon/moviepy-rattle)** | Python MoviePy + FFmpeg | **231 KB** | **69 FPS** 720p PNG / GIF89a / Y4M | Timeline/SDF compositor bounds & memory safety | `maraca install moviepy_rattle` |
+
+---
+
 ## Zero-Trust Verification Pipeline (What `maraca.dev` Checks on Every Publish)
 
 Most package registries just host tarballs and trust whatever badges a publisher claims. Every single publish to [maraca.dev](https://maraca.dev) passes a **6-stage zero-trust verification pipeline**:
