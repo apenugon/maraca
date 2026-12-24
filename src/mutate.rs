@@ -261,8 +261,20 @@ pub fn generate_mutants_for_fn(src: &str, span: &PubFnSpan) -> Vec<(String, Stri
         if body_trimmed != "{ true }" {
             mutants.push(("replace body with `{ true }`".to_string(), "{ true }".to_string()));
         }
-    } else if rt.starts_with("Option<") {
+    } else if let Some(inner) = rt.strip_prefix("Option<").and_then(|s| s.strip_suffix('>')) {
+        let inner = inner.trim();
         mutants.push(("replace body with `{ None }`".to_string(), "{ None }".to_string()));
+        // Also perturb `Some(...)` payload for scalar/bool/String Option returns so
+        // contracts that only check `is_some()` or bind a shadowed pattern (`Some N ↦ ⊤`)
+        // are caught (rattle-foundation/rattle#408 W7 finding).
+        if matches!(
+            inner,
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
+        ) {
+            mutants.push(("replace body with `{ Some(0) }`".to_string(), "{ Some(0) }".to_string()));
+        } else if inner == "bool" {
+            mutants.push(("replace body with `{ Some(false) }`".to_string(), "{ Some(false) }".to_string()));
+        }
     } else if matches!(
         rt,
         "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize"
@@ -736,5 +748,23 @@ pub fn bounded_sub(x: u32, y: u32) -> u32
         assert_eq!(spans[0].requires_spans.len(), 2);
         assert_eq!(spans[0].requires_spans[0].2, "requires { y ≤ x }");
         assert_eq!(spans[0].requires_spans[1].2, "requires { x ≤ 1000 }");
+    }
+
+    #[test]
+    fn option_scalar_generates_both_none_and_some_zero_mutants() {
+        let src = r#"
+#[total]
+pub fn decode_byte(x: u8) -> Option<u32>
+    ensures { elim result [ | Some N ↦ ⊤ | None ↦ ⊥ ] }
+{
+    Some(x as u32)
+}
+"#;
+        let spans = find_pub_fn_spans(src);
+        assert_eq!(spans.len(), 1);
+        let m = generate_mutants_for_fn(src, &spans[0]);
+        assert_eq!(m.len(), 2);
+        assert_eq!(m[0].1, "{ None }");
+        assert_eq!(m[1].1, "{ Some(0) }");
     }
 }
