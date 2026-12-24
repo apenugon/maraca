@@ -1,0 +1,8 @@
+-- Functional specification for `hello_verified::clamp_u32`.
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use cond, ltb
+
+abbrev pub clamp_spec : ℕ → ℕ → ℕ → ℕ
+clamp_spec x lo hi =
+  cond (ltb x lo) lo (cond (ltb hi x) hi x)

@@ -1,0 +1,9 @@
+-- Machine-checked AnTT proof for `hello_verified::clamp_u32`.
+
+from RattleGenerated.Prelude use ThisTarget
+from Rattle.hello_verified.crate.needs use clamp_u32-returns-goal
+
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+pub clamp_u32-returns {𝓁} : clamp_u32-returns-goal {𝓁}
+clamp_u32-returns known = grind_qf

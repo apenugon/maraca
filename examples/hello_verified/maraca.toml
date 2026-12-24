@@ -1,0 +1,14 @@
+[package]
+name = "hello_verified"
+version = "0.1.0"
+edition = "2024"
+kind = "lib"
+proved = true
+description = "Minimal full_spec + Couplet ONE-LINER + mutation-tested Rattle/AnTT example crate for maraca."
+license = "Apache-2.0"
+
+[policy]
+level = "full_spec"
+
+[toolchain]
+rattle = "0.1.0"

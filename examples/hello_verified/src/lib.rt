@@ -1,0 +1,23 @@
+//! Minimal `full_spec` example crate verified by AnTT, Couplet, and `maraca audit --mutate`.
+
+#![total]
+
+/// Clamp `x` into `[lo, hi]`.
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32
+ensures { result ≡ specs.clamp_spec x lo hi }
+{
+    if x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+#[test]
+fn test_clamp_u32() {
+    assert_eq!(clamp_u32(5, 10, 20), 10);
+    assert_eq!(clamp_u32(15, 10, 20), 15);
+    assert_eq!(clamp_u32(25, 10, 20), 20);
+}
