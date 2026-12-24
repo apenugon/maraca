@@ -328,7 +328,122 @@ pub fn generate_mutants_for_fn(src: &str, span: &PubFnSpan) -> Vec<(String, Stri
         }
     }
 
+    // Always include a `{ panic!() }` mutant (rattle-foundation/rattle#408 / #130):
+    // In Rattle, `ensures` alone only constrains return values (partial correctness),
+    // so a function missing `#[never_panics]` / `#![never_panics]` / `#![total]`
+    // can satisfy any postcondition vacuously by panicking.
+    if body_trimmed != "{ panic!() }" && body_trimmed != "{ panic!(); }" {
+        mutants.push((
+            "replace body with `{ panic!() }`".to_string(),
+            "{ panic!() }".to_string(),
+        ));
+    }
+
     mutants
+}
+
+/// Scrub stale `<fn_name>-*` goal imports and proof bindings from a `proofs/*.antt`
+/// file so body-replacement mutants (such as `{ panic!() }` or `{ 0 }`) are never
+/// falsely counted as "killed" merely because an old internal goal name (e.g.
+/// `<fn>-loop-i-preserved-goal` or `<fn>-returns-goal`) vanished from `crate.needs`.
+pub fn scrub_fn_proofs_in_antt(antt_src: &str, fn_name: &str) -> String {
+    let prefix = format!("{}-", fn_name);
+    let lines: Vec<&str> = antt_src.lines().collect();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut i = 0usize;
+
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+
+        // 1. Handle `from Rattle.<crate>.crate.needs use ...` (single-line or multi-line).
+        if trimmed.starts_with("from ") && trimmed.contains(".crate.needs use") {
+            let mut block_end = i;
+            let mut header_end_col = line.find(" use").map(|p| p + 4).unwrap_or(line.len());
+            let mut raw_items = line[header_end_col..].to_string();
+            // Continuation lines are indented or follow a trailing comma.
+            while block_end + 1 < lines.len() {
+                let next = lines[block_end + 1];
+                let next_trimmed = next.trim();
+                let prev_ends_comma = raw_items.trim_end().ends_with(',');
+                let empty_after_use = raw_items.trim().is_empty();
+                let next_indented = next.starts_with(' ') || next.starts_with('\t');
+                if !next_trimmed.is_empty()
+                    && !next_trimmed.starts_with("--")
+                    && (prev_ends_comma || (empty_after_use && next_indented))
+                {
+                    block_end += 1;
+                    raw_items.push('\n');
+                    raw_items.push_str(next);
+                } else {
+                    break;
+                }
+            }
+            let _ = &mut header_end_col;
+            let items: Vec<String> = raw_items
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .filter(|s| !s.starts_with(&prefix))
+                .collect();
+            if !items.is_empty() {
+                let header = line[..line.find(" use").map(|p| p + 4).unwrap_or(line.len())].trim_end();
+                if items.len() == 1 {
+                    out.push(format!("{} {}", header, items[0]));
+                } else {
+                    out.push(header.to_string());
+                    for (idx, item) in items.iter().enumerate() {
+                        let comma = if idx + 1 < items.len() { "," } else { "" };
+                        out.push(format!("    {}{}", item, comma));
+                    }
+                }
+            }
+            i = block_end + 1;
+            continue;
+        }
+
+        // 2. Skip proof signature/definition blocks starting with `<fn_name>-...`
+        //    (plus any more-indented continuation lines).
+        let indent = line.len() - line.trim_start().len();
+        if trimmed.starts_with(&prefix) {
+            let after_ident = trimmed
+                .split_whitespace()
+                .next()
+                .unwrap_or("");
+            let rest = trimmed[after_ident.len()..].trim_start();
+            if rest.starts_with(':') || rest.starts_with('=') || rest.is_empty() {
+                i += 1;
+                while i < lines.len() {
+                    let nl = lines[i];
+                    let nt = nl.trim();
+                    if nt.is_empty() {
+                        break;
+                    }
+                    let nindent = nl.len() - nl.trim_start().len();
+                    if nindent > indent {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        out.push(line.to_string());
+        i += 1;
+    }
+
+    let mut res = out.join("\n");
+    if antt_src.ends_with('\n') {
+        res.push('\n');
+    }
+    res
+}
+
+fn has_stale_goal_import_error(output: &str, fn_name: &str) -> bool {
+    let needle = format!("has no `{}-", fn_name);
+    output.contains(".crate.needs") && output.contains(&needle)
 }
 
 /// Find the byte offset of `needle` inside `body`, skipping comments and
@@ -531,6 +646,58 @@ pub fn run_proof_mutation(
                 rel_str, fn_name, desc
             )
         })?;
+
+        // If the mutant failed ONLY because `proofs/*.antt` imported an old goal name
+        // (e.g. `<fn>-returns-goal` or `<fn>-loop-*-goal`) that vanished when the body
+        // was replaced (especially `{ panic!() }` on a partial function), scrub `<fn>-*`
+        // proof entries in the temp sandbox and re-run once so we never report a false kill!
+        let run = if !run.ok && has_stale_goal_import_error(&run.output, &fn_name) {
+            let mut proof_backups: Vec<(PathBuf, String)> = Vec::new();
+            let proofs_dir = tmp_path.join("proofs");
+            if proofs_dir.is_dir() {
+                for entry in walkdir::WalkDir::new(&proofs_dir).into_iter().flatten() {
+                    let p = entry.path();
+                    if p.is_file() && p.extension().and_then(|e| e.to_str()) == Some("antt") {
+                        if let Ok(orig_p) = fs::read_to_string(p) {
+                            let scrubbed = scrub_fn_proofs_in_antt(&orig_p, &fn_name);
+                            if scrubbed != orig_p {
+                                proof_backups.push((p.to_path_buf(), orig_p));
+                                let _ = fs::write(p, scrubbed);
+                            }
+                        }
+                    }
+                }
+            }
+            let retry_res = if !proof_backups.is_empty() {
+                fs::write(&dst_file, &mutated_src)?;
+                let _ = fs::remove_dir_all(tmp_path.join("target/maraca/crate"));
+                let r = native::run_native(
+                    &tmp_path,
+                    manifest,
+                    resolution,
+                    rattle_dir,
+                    true,
+                    false,
+                    false,
+                );
+                fs::write(&dst_file, &orig_backup)?;
+                for (p, orig_p) in proof_backups {
+                    let _ = fs::write(p, orig_p);
+                }
+                r.with_context(|| {
+                    format!(
+                        "mutation runner retry infrastructure error on {}::{} ({})",
+                        rel_str, fn_name, desc
+                    )
+                })?
+            } else {
+                run
+            };
+            retry_res
+        } else {
+            run
+        };
+
         let killed = !run.ok;
         report.total_mutants += 1;
         if killed {
@@ -632,14 +799,17 @@ pub fn compress(cv: &[u32; 8]) -> [u32; 16]
         assert_eq!(spans[0].return_type, "bool");
         assert!(spans[0].has_ensures);
         let m0 = generate_mutants_for_fn(src, &spans[0]);
-        assert_eq!(m0.len(), 2);
+        assert_eq!(m0.len(), 3);
         assert_eq!(m0[0].1, "{ false }");
+        assert_eq!(m0[1].1, "{ true }");
+        assert_eq!(m0[2].1, "{ panic!() }");
 
         assert_eq!(spans[1].name, "compress");
         assert_eq!(spans[1].return_type, "[u32; 16]");
         let m1 = generate_mutants_for_fn(src, &spans[1]);
-        assert_eq!(m1.len(), 1);
+        assert_eq!(m1.len(), 2);
         assert_eq!(m1[0].1, "{ [0u32; 16] }");
+        assert_eq!(m1[1].1, "{ panic!() }");
     }
 
     #[test]
@@ -667,13 +837,15 @@ pub fn format_val(x: u64) -> String
 "#;
         let spans = find_pub_fn_spans(src);
         assert_eq!(spans.len(), 2);
-        // Should NOT mutate comment `==` or `with_capacity(payload.len() + 1)`
+        // Should NOT mutate comment `==` or `with_capacity(payload.len() + 1)` — only `{ panic!() }`!
         let m0 = generate_mutants_for_fn(src, &spans[0]);
-        assert!(m0.is_empty(), "expected no equivalent mutants, got {:?}", m0);
-        // String return type gets `{ String::new() }` mutant
+        assert_eq!(m0.len(), 1, "expected only panic!() mutant (no equivalent op mutants), got {:?}", m0);
+        assert_eq!(m0[0].1, "{ panic!() }");
+        // String return type gets `{ String::new() }` and `{ panic!() }`
         let m1 = generate_mutants_for_fn(src, &spans[1]);
-        assert_eq!(m1.len(), 1);
+        assert_eq!(m1.len(), 2);
         assert_eq!(m1[0].1, "{ String::new() }");
+        assert_eq!(m1[1].1, "{ panic!() }");
     }
 
     #[test]
@@ -763,8 +935,36 @@ pub fn decode_byte(x: u8) -> Option<u32>
         let spans = find_pub_fn_spans(src);
         assert_eq!(spans.len(), 1);
         let m = generate_mutants_for_fn(src, &spans[0]);
-        assert_eq!(m.len(), 2);
+        assert_eq!(m.len(), 3);
         assert_eq!(m[0].1, "{ None }");
         assert_eq!(m[1].1, "{ Some(0) }");
+        assert_eq!(m[2].1, "{ panic!() }");
+    }
+
+    #[test]
+    fn scrubs_stale_goal_imports_and_proof_blocks_for_mutated_fn() {
+        let antt = r#"from RattleGenerated.Prelude use ThisTarget
+mod proofs {𝓁} ⦃this_target : ThisTarget⦄ where
+
+pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
+from Rattle.demo.crate.needs use
+    safe_inc-returns-goal,
+    partial_inc-returns-goal,
+    partial_inc-overflow_add-result-goal
+
+safe_inc-returns : safe_inc-returns-goal
+safe_inc-returns = grind
+
+partial_inc-returns : partial_inc-returns-goal
+partial_inc-returns =
+    unfolding helper
+    grind
+"#;
+        let scrubbed = scrub_fn_proofs_in_antt(antt, "partial_inc");
+        assert!(scrubbed.contains("safe_inc-returns-goal"));
+        assert!(scrubbed.contains("safe_inc-returns = grind"));
+        assert!(!scrubbed.contains("partial_inc-returns-goal"));
+        assert!(!scrubbed.contains("partial_inc-overflow_add-result-goal"));
+        assert!(!scrubbed.contains("unfolding helper"));
     }
 }
