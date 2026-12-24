@@ -29,6 +29,16 @@ pub struct MutantResult {
     pub killed: bool,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RequiresAblationResult {
+    pub file: String,
+    pub fn_name: String,
+    pub clause: String,
+    /// `true` means AnTT rejected the proof when this `requires` clause was dropped (needed!).
+    /// `false` means the proof still passed without it (redundant precondition!).
+    pub needed: bool,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct MutationReport {
     pub baseline_verified: bool,
@@ -38,6 +48,14 @@ pub struct MutationReport {
     /// Percentage of mutants killed, or `None` (`null` / `N/A`) when `total_mutants == 0`.
     pub kill_rate_pct: Option<f64>,
     pub results: Vec<MutantResult>,
+    /// Number of `requires` clauses tested by ablation ("Is it needed?").
+    #[serde(default)]
+    pub requires_checked: usize,
+    /// Number of `requires` clauses whose removal still allowed the proof to pass.
+    #[serde(default)]
+    pub redundant_requires: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub requires_results: Vec<RequiresAblationResult>,
 }
 
 #[derive(Debug, Clone)]
@@ -47,6 +65,8 @@ pub struct PubFnSpan {
     pub has_ensures: bool,
     pub body_open: usize,
     pub body_close: usize,
+    /// Byte spans `(start, end_inclusive, clause_text)` of each `requires { ... }` clause.
+    pub requires_spans: Vec<(usize, usize, String)>,
 }
 
 /// Extract all `pub fn` byte spans (with return type and body `{ ... }` offsets).
@@ -91,6 +111,8 @@ pub fn find_pub_fn_spans(src: &str) -> Vec<PubFnSpan> {
             let mut paren_depth = 0usize;
             let mut arrow_start = None;
             let mut ret_end = None;
+            let mut requires_spans: Vec<(usize, usize, String)> = Vec::new();
+            let mut active_req_start: Option<usize> = None;
 
             while k < bytes.len() {
                 // Skip line comments
@@ -127,6 +149,7 @@ pub fn find_pub_fn_spans(src: &str) -> Vec<PubFnSpan> {
                             ret_end = Some(k);
                         }
                         expect_contract = true;
+                        active_req_start = Some(k);
                     } else if paren_depth == 0
                         && rem.starts_with("ensures")
                         && rem
@@ -139,6 +162,7 @@ pub fn find_pub_fn_spans(src: &str) -> Vec<PubFnSpan> {
                             ret_end = Some(k);
                         }
                         expect_contract = true;
+                        active_req_start = None;
                         has_ensures = true;
                     }
                 }
@@ -155,6 +179,15 @@ pub fn find_pub_fn_spans(src: &str) -> Vec<PubFnSpan> {
                     }
                 } else if bytes[k] == b'}' && in_contract > 0 {
                     in_contract -= 1;
+                    if in_contract == 0 {
+                        if let Some(rs) = active_req_start.take() {
+                            let text = src[rs..=k]
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ");
+                            requires_spans.push((rs, k, text));
+                        }
+                    }
                 }
                 k += 1;
             }
@@ -198,6 +231,7 @@ pub fn find_pub_fn_spans(src: &str) -> Vec<PubFnSpan> {
                         has_ensures,
                         body_open,
                         body_close: c,
+                        requires_spans,
                     });
                     pos = (c + 1).min(bytes.len());
                     continue;
@@ -356,8 +390,10 @@ pub fn run_proof_mutation(
         src_files.sort();
     }
 
-    // Collect candidate mutants across all `pub fn`s that carry `ensures`.
+    // Collect candidate body mutants across all `pub fn`s that carry `ensures`,
+    // plus `requires`-ablation probes ("Is it needed?", rattle-foundation/rattle#408).
     let mut plan: Vec<(PathBuf, String, String, String, String)> = Vec::new();
+    let mut req_plan: Vec<(PathBuf, String, String, String, String)> = Vec::new();
     for path in &src_files {
         let rel = path
             .strip_prefix(root)
@@ -367,25 +403,41 @@ pub fn run_proof_mutation(
         let orig = fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
         for span in find_pub_fn_spans(&orig) {
-            if !span.has_ensures {
-                continue;
-            }
-            for (desc, mutated_body) in generate_mutants_for_fn(&orig, &span) {
-                let mut mutated_src = String::with_capacity(orig.len());
-                mutated_src.push_str(&orig[..span.body_open]);
-                mutated_src.push_str(&mutated_body);
-                mutated_src.push_str(&orig[span.body_close + 1..]);
-                plan.push((PathBuf::from(&rel), rel.clone(), span.name.clone(), desc, mutated_src));
-                if plan.len() >= max_mutants {
-                    break;
+            if span.has_ensures && plan.len() < max_mutants {
+                for (desc, mutated_body) in generate_mutants_for_fn(&orig, &span) {
+                    let mut mutated_src = String::with_capacity(orig.len());
+                    mutated_src.push_str(&orig[..span.body_open]);
+                    mutated_src.push_str(&mutated_body);
+                    mutated_src.push_str(&orig[span.body_close + 1..]);
+                    plan.push((PathBuf::from(&rel), rel.clone(), span.name.clone(), desc, mutated_src));
+                    if plan.len() >= max_mutants {
+                        break;
+                    }
                 }
             }
-            if plan.len() >= max_mutants {
-                break;
+            for (rs, re, clause) in &span.requires_spans {
+                if req_plan.len() >= max_mutants {
+                    break;
+                }
+                // Blank out the single `requires { ... }` clause while preserving newlines.
+                let mut ablated = String::with_capacity(orig.len());
+                ablated.push_str(&orig[..*rs]);
+                for ch in orig[*rs..=*re].chars() {
+                    if ch == '\n' {
+                        ablated.push('\n');
+                    } else {
+                        ablated.push(' ');
+                    }
+                }
+                ablated.push_str(&orig[*re + 1..]);
+                req_plan.push((
+                    PathBuf::from(&rel),
+                    rel.clone(),
+                    span.name.clone(),
+                    clause.clone(),
+                    ablated,
+                ));
             }
-        }
-        if plan.len() >= max_mutants {
-            break;
         }
     }
 
@@ -491,6 +543,50 @@ pub fn run_proof_mutation(
     } else {
         Some((report.killed as f64) * 100.0 / (report.total_mutants as f64))
     };
+
+    // Run `requires`-clause ablation ("Is it needed?" check): drop one `requires` clause
+    // at a time inside the same warm sandbox; if the proof still passes, the precondition
+    // is redundant (either unused by the body/proof or implied by other clauses/types).
+    for (rel_path, rel_str, fn_name, clause, ablated_src) in req_plan {
+        let dst_file = tmp_path.join(&rel_path);
+        let orig_backup = fs::read_to_string(&dst_file)?;
+        fs::write(&dst_file, &ablated_src)?;
+        let _ = fs::remove_dir_all(tmp_path.join("target/maraca/crate"));
+
+        let res = native::run_native(
+            &tmp_path,
+            manifest,
+            resolution,
+            rattle_dir,
+            true,
+            false,
+            false,
+        );
+        fs::write(&dst_file, &orig_backup)?;
+
+        let run = res.with_context(|| {
+            format!(
+                "requires ablation runner error on {}::{} ({})",
+                rel_str, fn_name, clause
+            )
+        })?;
+        let needed = !run.ok;
+        report.requires_checked += 1;
+        if !needed {
+            report.redundant_requires += 1;
+        }
+        if !quiet {
+            let tag = if needed { "✓ NEEDED   " } else { "⚠ REDUNDANT" };
+            eprintln!("  [requires] {} {}::{} — {}", tag, rel_str, fn_name, clause);
+        }
+        report.requires_results.push(RequiresAblationResult {
+            file: rel_str,
+            fn_name,
+            clause,
+            needed,
+        });
+    }
+
     Ok(report)
 }
 
@@ -621,5 +717,24 @@ pub fn eval_policy(x: u64) -> bool
             res.is_err(),
             "empty rattle_dir must fail loudly, not score fake mutant kills"
         );
+    }
+
+    #[test]
+    fn extracts_multiple_requires_spans_for_ablation() {
+        let src = r#"
+#[total]
+pub fn bounded_sub(x: u32, y: u32) -> u32
+    requires { y ≤ x }
+    requires { x ≤ 1000 }
+    ensures { result ≡ x - y }
+{
+    x - y
+}
+"#;
+        let spans = find_pub_fn_spans(src);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].requires_spans.len(), 2);
+        assert_eq!(spans[0].requires_spans[0].2, "requires { y ≤ x }");
+        assert_eq!(spans[0].requires_spans[1].2, "requires { x ≤ 1000 }");
     }
 }
