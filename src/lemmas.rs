@@ -283,6 +283,17 @@ pub fn extract_goal_symbols(text: &str) -> BTreeSet<String> {
         if buf.is_empty() {
             return;
         }
+        // Drop local variable projections emitted by Rattle (`known.args.addr`, `known.loop.out`,
+        // `now.s1`, `args.len`) — those are local bindings, never reusable library symbols.
+        let low_full = buf.to_ascii_lowercase();
+        if low_full.starts_with("known.")
+            || low_full.starts_with("now.")
+            || low_full.starts_with("args.")
+            || low_full.starts_with("this-call.")
+        {
+            buf.clear();
+            return;
+        }
         // Take the last dotted segment if dotted (`Prim.Native.Nat.bit_and` -> `bit_and`).
         for part in buf.split('.') {
             let trimmed = part.trim_matches(|c: char| c == '◌' || c == '-' || c == '_');
@@ -379,11 +390,17 @@ pub fn rank_entries_for_goal(
             .filter(|gs| !gs.starts_with("op:") && name_syms.contains(*gs))
             .map(|gs| 0.35 * idf(gs))
             .sum();
-        // MePo relevance ratio with mild length smoothing + lemma-kind preference.
+        // MePo relevance ratio with mild length smoothing + theorem/proposition preference.
+        let looks_like_theorem = e.signature.contains('≡')
+            || e.signature.contains('<')
+            || e.signature.contains('≤')
+            || e.signature.contains('↔')
+            || e.signature.contains('→');
         let kind_mult = match e.kind.as_str() {
-            "lemma" => 1.25,
-            "abbrev" | "unfoldable" => 0.95,
-            _ => 0.65,
+            "lemma" if looks_like_theorem => 1.35,
+            "lemma" => 0.45,
+            "abbrev" | "unfoldable" => 0.85,
+            _ => 0.40,
         };
         let score = kind_mult * ((shared_weight + name_bonus) / (total_doc_weight + 4.0));
         e.relevance = Some((score * 1000.0).round() / 1000.0);
