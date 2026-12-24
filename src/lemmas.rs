@@ -144,8 +144,21 @@ fn collect_entries(cwd: &Path, scope: LemmaScope) -> Vec<LemmaEntry> {
 
     // 3. Active Rattle toolchain stdlib & native AnTT libraries
     if matches!(scope, LemmaScope::All | LemmaScope::Toolchain) {
+        let before = entries.len();
         if let Some(tc_dir) = toolchain::active_toolchain_dir() {
             index_toolchain_antt(&tc_dir, &mut seen_files, &mut entries);
+        }
+        // Fallback: if the active toolchain has no bundled `prove/source` (e.g. Preview 1),
+        // index the first installed toolchain that ships AnTT library sources (0.1.0 / Preview 2+).
+        if entries.len() == before {
+            if let Ok(installed) = toolchain::list_installed() {
+                for tc in installed {
+                    index_toolchain_antt(&tc.dir, &mut seen_files, &mut entries);
+                    if entries.len() > before {
+                        break;
+                    }
+                }
+            }
         }
     }
 
@@ -390,14 +403,43 @@ pub fn rank_entries_for_goal(
     (total_matched, results)
 }
 
+fn resolve_toolchain_source_root(tc_dir: &Path) -> Option<PathBuf> {
+    if tc_dir.join("antt/lib/src").is_dir() || tc_dir.join("library").is_dir() {
+        return Some(tc_dir.to_path_buf());
+    }
+    let direct_prove = tc_dir.join("prove/source");
+    if direct_prove.join("antt/lib/src").is_dir() || direct_prove.join("library").is_dir() {
+        return Some(direct_prove);
+    }
+    // Official Preview 2 / Preview 3 release layout: `<tc_dir>/rattle-<target>/prove/source`
+    if let Ok(rd) = fs::read_dir(tc_dir) {
+        let mut subdirs: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+        subdirs.sort();
+        for sub in subdirs {
+            let p = sub.join("prove/source");
+            if p.join("antt/lib/src").is_dir() || p.join("library").is_dir() {
+                return Some(p);
+            }
+            if sub.join("antt/lib/src").is_dir() || sub.join("library").is_dir() {
+                return Some(sub);
+            }
+        }
+    }
+    None
+}
+
 fn index_toolchain_antt(
     tc_dir: &Path,
     seen_files: &mut BTreeSet<PathBuf>,
     out: &mut Vec<LemmaEntry>,
 ) {
+    let root = match resolve_toolchain_source_root(tc_dir) {
+        Some(r) => r,
+        None => return,
+    };
     // 1. antt/lib/native/src -> native.*
     index_antt_tree(
-        &tc_dir.join("antt/lib/native/src"),
+        &root.join("antt/lib/native/src"),
         "native",
         "toolchain",
         seen_files,
@@ -405,14 +447,14 @@ fn index_toolchain_antt(
     );
     // 2. antt/lib/src -> std.*
     index_antt_tree(
-        &tc_dir.join("antt/lib/src"),
+        &root.join("antt/lib/src"),
         "std",
         "toolchain",
         seen_files,
         out,
     );
     // 3. library/<crate>/specs and library/<crate>/proofs
-    let lib_dir = tc_dir.join("library");
+    let lib_dir = root.join("library");
     if let Ok(rd) = fs::read_dir(&lib_dir) {
         let mut crate_dirs: Vec<PathBuf> = rd
             .flatten()
