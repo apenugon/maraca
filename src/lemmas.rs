@@ -10,7 +10,7 @@
 //! Returns exact copy-pasteable `from <Module> use <Name>` import lines and type
 //! signatures so humans and AI agents never waste cycles guessing stdlib lemma names.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -58,6 +58,8 @@ pub struct LemmaEntry {
     pub signature: String,
     pub file: String,
     pub line: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relevance: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -65,18 +67,14 @@ pub struct LemmaSearchReport {
     pub schema_version: u32,
     pub query: String,
     pub scope: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
     pub total_indexed: usize,
     pub total_matched: usize,
     pub results: Vec<LemmaEntry>,
 }
 
-/// Search exported AnTT lemmas/specs across the requested scopes.
-pub fn search_lemmas(
-    cwd: &Path,
-    query: &str,
-    scope: LemmaScope,
-    limit: usize,
-) -> LemmaSearchReport {
+fn collect_entries(cwd: &Path, scope: LemmaScope) -> Vec<LemmaEntry> {
     let mut entries = Vec::new();
     let mut seen_files: BTreeSet<PathBuf> = BTreeSet::new();
 
@@ -151,6 +149,17 @@ pub fn search_lemmas(
         }
     }
 
+    entries
+}
+
+/// Search exported AnTT lemmas/specs across the requested scopes by keyword tokens.
+pub fn search_lemmas(
+    cwd: &Path,
+    query: &str,
+    scope: LemmaScope,
+    limit: usize,
+) -> LemmaSearchReport {
+    let entries = collect_entries(cwd, scope);
     let total_indexed = entries.len();
     let tokens: Vec<String> = query
         .split_whitespace()
@@ -184,10 +193,201 @@ pub fn search_lemmas(
         schema_version: 1,
         query: query.to_string(),
         scope: scope.as_str().to_string(),
+        mode: None,
         total_indexed,
         total_matched,
         results,
     }
+}
+
+/// Rank exported AnTT lemmas for an open proof goal using Meng-Paulson (MePo)
+/// IDF-weighted shared-symbol relevance scoring.
+pub fn search_lemmas_for_goal(
+    cwd: &Path,
+    goal_expr: &str,
+    scope: LemmaScope,
+    limit: usize,
+) -> LemmaSearchReport {
+    let entries = collect_entries(cwd, scope);
+    let total_indexed = entries.len();
+    let (total_matched, results) = rank_entries_for_goal(entries, goal_expr, limit);
+
+    LemmaSearchReport {
+        schema_version: 1,
+        query: goal_expr.to_string(),
+        scope: scope.as_str().to_string(),
+        mode: Some("mepo_goal".to_string()),
+        total_indexed,
+        total_matched,
+        results,
+    }
+}
+
+/// Extract semantic AnTT symbols (function/predicate names and mathematical operators)
+/// from a goal expression or lemma signature, stripping noisy local binders.
+pub fn extract_goal_symbols(text: &str) -> BTreeSet<String> {
+    let mut syms = BTreeSet::new();
+
+    // Multi-character / Unicode mathematical operators relevant to AnTT proofs.
+    const OPS: &[(&str, &str)] = &[
+        ("++", "op:++"),
+        ("∷", "op:cons"),
+        ("≤", "op:le"),
+        ("<=", "op:le"),
+        ("≥", "op:ge"),
+        (">=", "op:ge"),
+        ("≡", "op:eq"),
+        ("↔", "op:iff"),
+        ("⊎", "op:sum"),
+        ("×", "op:prod"),
+        ("%", "op:mod"),
+        ("^", "op:pow"),
+        ("/", "op:div"),
+        ("*", "op:mul"),
+        ("+", "op:add"),
+        ("-", "op:sub"),
+        ("<", "op:lt"),
+    ];
+    for (pat, sym) in OPS {
+        if text.contains(pat) {
+            syms.insert((*sym).to_string());
+        }
+    }
+
+    // Extract identifier tokens; split dotted chains (`Prim.Native.Nat.bit_and`, `known.args.x`)
+    // and skip pure local/syntactic noise.
+    const STOP: &[&str] = &[
+        "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q",
+        "r", "s", "t", "u", "v", "w", "x", "y", "z", "xs", "ys", "zs", "bs", "ih", "ok",
+        "known", "args", "now", "result", "this", "call", "target", "this_target", "this-call",
+        "type", "prop", "unit", "let", "in", "where", "record", "elim", "prim", "native",
+        "rattle", "crate", "specs", "proofs", "needs", "given", "pub", "abbrev", "unfoldable",
+        "from", "use", "mod", "goal", "loop", "returns", "clause", "unnamed", "value",
+    ];
+
+    let mut cur = String::new();
+    let flush = |buf: &mut String, out: &mut BTreeSet<String>| {
+        if buf.is_empty() {
+            return;
+        }
+        // Take the last dotted segment if dotted (`Prim.Native.Nat.bit_and` -> `bit_and`).
+        for part in buf.split('.') {
+            let trimmed = part.trim_matches(|c: char| c == '◌' || c == '-' || c == '_');
+            if trimmed.is_empty() || trimmed.chars().all(|c| c.is_ascii_digit()) {
+                continue;
+            }
+            let low = trimmed.to_ascii_lowercase();
+            if low.len() <= 1 || STOP.contains(&low.as_str()) {
+                continue;
+            }
+            out.insert(low.clone());
+            // Also index hyphen-split sub-words (e.g. `bit_and-sub-one` -> `bit_and`, `sub`, `one`)
+            if low.contains('-') {
+                for sub in low.split('-') {
+                    if sub.len() >= 2 && !STOP.contains(&sub) && !sub.chars().all(|c| c.is_ascii_digit()) {
+                        out.insert(sub.to_string());
+                    }
+                }
+            }
+        }
+        buf.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_alphanumeric() || ch == '_' || ch == '-' || ch == '?' || ch == '.' || ch == '◌' {
+            cur.push(ch);
+        } else {
+            flush(&mut cur, &mut syms);
+        }
+    }
+    flush(&mut cur, &mut syms);
+    syms
+}
+
+/// Core Meng-Paulson (MePo) IDF-weighted symbol-overlap ranker.
+pub fn rank_entries_for_goal(
+    entries: Vec<LemmaEntry>,
+    goal_expr: &str,
+    limit: usize,
+) -> (usize, Vec<LemmaEntry>) {
+    let goal_syms = extract_goal_symbols(goal_expr);
+    if goal_syms.is_empty() || entries.is_empty() {
+        return (0, Vec::new());
+    }
+
+    let n_docs = entries.len() as f64;
+    let mut doc_syms: Vec<BTreeSet<String>> = Vec::with_capacity(entries.len());
+    let mut df: HashMap<String, usize> = HashMap::new();
+
+    for e in &entries {
+        let mut s = extract_goal_symbols(&e.signature);
+        s.extend(extract_goal_symbols(&e.name));
+        for tok in &s {
+            *df.entry(tok.clone()).or_insert(0) += 1;
+        }
+        doc_syms.push(s);
+    }
+
+    let idf = |sym: &str| -> f64 {
+        let d = *df.get(sym).unwrap_or(&0) as f64;
+        1.0 + ((n_docs + 1.0) / (d + 1.0)).ln()
+    };
+
+    // Goal symbols present in at least one non-operator token deserve higher priority than
+    // pure operator-only matches.
+    let goal_has_ident = goal_syms.iter().any(|s| !s.starts_with("op:"));
+
+    let mut scored: Vec<(f64, LemmaEntry)> = Vec::new();
+    for (mut e, syms) in entries.into_iter().zip(doc_syms.into_iter()) {
+        let mut shared_weight = 0.0f64;
+        let mut shared_ident_count = 0usize;
+        let mut shared_count = 0usize;
+        for gs in &goal_syms {
+            if syms.contains(gs) {
+                let w = idf(gs);
+                shared_weight += w;
+                shared_count += 1;
+                if !gs.starts_with("op:") {
+                    shared_ident_count += 1;
+                }
+            }
+        }
+        if shared_count == 0 {
+            continue;
+        }
+        if goal_has_ident && shared_ident_count == 0 {
+            // Skip purely operator-only coincidences when the goal names concrete functions/types.
+            continue;
+        }
+        let total_doc_weight: f64 = syms.iter().map(|s| idf(s)).sum();
+        let name_syms = extract_goal_symbols(&e.name);
+        let name_bonus: f64 = goal_syms
+            .iter()
+            .filter(|gs| !gs.starts_with("op:") && name_syms.contains(*gs))
+            .map(|gs| 0.35 * idf(gs))
+            .sum();
+        // MePo relevance ratio with mild length smoothing + lemma-kind preference.
+        let kind_mult = match e.kind.as_str() {
+            "lemma" => 1.25,
+            "abbrev" | "unfoldable" => 0.95,
+            _ => 0.65,
+        };
+        let score = kind_mult * ((shared_weight + name_bonus) / (total_doc_weight + 4.0));
+        e.relevance = Some((score * 1000.0).round() / 1000.0);
+        scored.push((score, e));
+    }
+
+    scored.sort_by(|(sa, ea), (sb, eb)| {
+        sb.partial_cmp(sa)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| scope_priority(&eb.scope, &eb.module).cmp(&scope_priority(&ea.scope, &ea.module)))
+            .then_with(|| ea.module.cmp(&eb.module))
+            .then_with(|| ea.name.cmp(&eb.name))
+    });
+
+    let total_matched = scored.len();
+    let results = scored.into_iter().take(limit).map(|(_, e)| e).collect();
+    (total_matched, results)
 }
 
 fn index_toolchain_antt(
@@ -386,6 +586,7 @@ pub fn parse_antt_exports(
                     signature: sig_clean,
                     file: file.to_string(),
                     line: i + 1,
+                    relevance: None,
                 });
             }
             i = j;
@@ -571,6 +772,7 @@ decode-returns known = grind_qf
             signature: "(k n : ℕ) → bit_and n (2 ^ k - 1) ≡ n % (2 ^ k)".into(),
             file: "Bits.antt".into(),
             line: 42,
+            relevance: None,
         };
         let e2 = LemmaEntry {
             name: "other_lemma".into(),
@@ -581,8 +783,63 @@ decode-returns known = grind_qf
             signature: "uses bit_and".into(),
             file: "Bits.antt".into(),
             line: 99,
+            relevance: None,
         };
         let q = vec!["bit_and".to_string()];
         assert!(score_entry(&e1, &q).unwrap() > score_entry(&e2, &q).unwrap());
+    }
+
+    #[test]
+    fn mepo_goal_ranking_selects_rare_symbol_lemma_first() {
+        let entries = vec![
+            LemmaEntry {
+                name: "add-comm".into(),
+                module: "native.Nat".into(),
+                import_stmt: "from native.Nat use add-comm".into(),
+                kind: "lemma".into(),
+                scope: "toolchain".into(),
+                signature: "(a b : ℕ) → a + b ≡ b + a".into(),
+                file: "Nat.antt".into(),
+                line: 10,
+                relevance: None,
+            },
+            LemmaEntry {
+                name: "bit_and-two-pow-sub-one".into(),
+                module: "native.Bits".into(),
+                import_stmt: "from native.Bits use bit_and-two-pow-sub-one".into(),
+                kind: "lemma".into(),
+                scope: "toolchain".into(),
+                signature: "(k n : ℕ) → bit_and n (2 ^ k - 1) ≡ n % (2 ^ k)".into(),
+                file: "Bits.antt".into(),
+                line: 42,
+                relevance: None,
+            },
+            LemmaEntry {
+                name: "length-append".into(),
+                module: "native.List".into(),
+                import_stmt: "from native.List use length-append".into(),
+                kind: "lemma".into(),
+                scope: "toolchain".into(),
+                signature: "(xs ys : List A) → length (xs ++ ys) ≡ length xs + length ys".into(),
+                file: "List.antt".into(),
+                line: 88,
+                relevance: None,
+            },
+        ];
+        let (matched, res) = rank_entries_for_goal(
+            entries.clone(),
+            "Prim.Native.Nat.bit_and known.args.x (2 ^ 8 - 1) ≡ known.args.x % (2 ^ 8)",
+            5,
+        );
+        assert_eq!(matched, 1);
+        assert_eq!(res[0].name, "bit_and-two-pow-sub-one");
+        assert!(res[0].relevance.unwrap() > 0.0);
+
+        let (_, res2) = rank_entries_for_goal(
+            entries,
+            "length (known.loop.out ++ known.tail) ≡ length known.loop.out + length known.tail",
+            5,
+        );
+        assert_eq!(res2[0].name, "length-append");
     }
 }

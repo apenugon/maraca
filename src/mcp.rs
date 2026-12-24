@@ -240,6 +240,7 @@ fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Space-separated search tokens (e.g. 'bit_and', 'AreClones', 'drop take')" },
+                    "for_goal": { "type": "string", "description": "Open AnTT proof goal expression to rank lemmas by MePo IDF symbol overlap (takes precedence over query)" },
                     "scope": { "type": "string", "description": "Search scope: all | toolchain | local | deps (default: all)" },
                     "limit": { "type": "integer", "description": "Maximum results to return (default: 20)" },
                     "dir": { "type": "string", "description": "Optional project directory for local/deps indexing" }
@@ -493,11 +494,16 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
         "maraca_lemmas" => {
             let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let for_goal = args.get("for_goal").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
             let scope_str = args.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
             let scope = lemmas::LemmaScope::parse(scope_str)
                 .ok_or_else(|| anyhow::anyhow!("invalid scope `{}`", scope_str))?;
             let limit = args.get("limit").and_then(|v| v.as_u64()).unwrap_or(20) as usize;
-            let report = lemmas::search_lemmas(&dir, query, scope, limit);
+            let report = if let Some(goal) = for_goal {
+                lemmas::search_lemmas_for_goal(&dir, goal, scope, limit)
+            } else {
+                lemmas::search_lemmas(&dir, query, scope, limit)
+            };
             Ok(serde_json::to_value(report)?)
         }
         "maraca_impact" => {

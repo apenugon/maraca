@@ -399,6 +399,9 @@ enum Command {
     Lemmas {
         /// Search query (space-separated tokens matched against name, module, and signature)
         query: Option<String>,
+        /// Rank lemmas for an open proof goal expression using MePo IDF symbol overlap
+        #[arg(long)]
+        for_goal: Option<String>,
         /// Search scope: all (default), toolchain, local, deps
         #[arg(long, default_value = "all")]
         scope: String,
@@ -926,8 +929,8 @@ fn run_cli() -> Result<()> {
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
         Command::Tree { depth, io, json } => cmd_tree(depth, io, json),
-        Command::Lemmas { query, scope, limit, json } => {
-            cmd_lemmas(query.as_deref().unwrap_or(""), &scope, limit, json)
+        Command::Lemmas { query, for_goal, scope, limit, json } => {
+            cmd_lemmas(query.as_deref().unwrap_or(""), for_goal.as_deref(), &scope, limit, json)
         }
         Command::Impact { members, json } => cmd_impact(&members, json),
         Command::Update { registry, dry_run, allow_weakening, json } => {
@@ -2963,7 +2966,13 @@ fn cmd_tree(max_depth: Option<usize>, show_io: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_lemmas(query: &str, scope_str: &str, limit: usize, json: bool) -> Result<()> {
+fn cmd_lemmas(
+    query: &str,
+    for_goal: Option<&str>,
+    scope_str: &str,
+    limit: usize,
+    json: bool,
+) -> Result<()> {
     let scope = lemmas::LemmaScope::parse(scope_str).ok_or_else(|| {
         anyhow::anyhow!(
             "invalid --scope `{}` (expected one of: all, toolchain, local, deps)",
@@ -2971,25 +2980,35 @@ fn cmd_lemmas(query: &str, scope_str: &str, limit: usize, json: bool) -> Result<
         )
     })?;
     let cwd = std::env::current_dir()?;
-    let report = lemmas::search_lemmas(&cwd, query, scope, limit);
+    let report = if let Some(goal) = for_goal {
+        lemmas::search_lemmas_for_goal(&cwd, goal, scope, limit)
+    } else {
+        lemmas::search_lemmas(&cwd, query, scope, limit)
+    };
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
+    let mode_tag = if for_goal.is_some() { " · MePo goal ranking" } else { "" };
     println!(
-        "maraca lemmas: {} match(es) across {} indexed declarations (scope: {})",
-        report.total_matched, report.total_indexed, report.scope
+        "maraca lemmas: {} match(es) across {} indexed declarations (scope: {}{})",
+        report.total_matched, report.total_indexed, report.scope, mode_tag
     );
     if report.results.is_empty() {
         println!("  (no matching exported AnTT declarations)");
         return Ok(());
     }
     for (idx, item) in report.results.iter().enumerate() {
+        let rel = item
+            .relevance
+            .map(|r| format!(" · score {:.3}", r))
+            .unwrap_or_default();
         println!(
-            "\n{}. [{} · {}] {}::{}",
+            "\n{}. [{} · {}{}] {}::{}",
             idx + 1,
             item.scope,
             item.kind,
+            rel,
             item.module,
             item.name
         );
