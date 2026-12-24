@@ -26,6 +26,7 @@ mod bazel_interop;
 mod cabi;
 mod contract_list;
 mod couplet;
+mod rattle_guard;
 mod diff;
 mod docgen;
 mod lemmas;
@@ -2336,6 +2337,9 @@ fn build_sarif_report(
                         { "id": "RG013", "shortDescription": { "text": "Vacuous panics_only_if clause (credit: Krshs90/rattle-guard)" } },
                         { "id": "RG014", "shortDescription": { "text": "Result-free postcondition on non-unit return (credit: Krshs90/rattle-guard + dhruvildarji/rattle-audit)" } },
                         { "id": "RG016", "shortDescription": { "text": "Type-redundant unsigned bound in ensures (credit: Krshs90/rattle-guard)" } },
+                        { "id": "RG021", "shortDescription": { "text": "Misleading constructor pattern in contract (credit: Krshs90/rattle-guard)" } },
+                        { "id": "RG024", "shortDescription": { "text": "Trojan Source / Bidi / homoglyph character detected (credit: Krshs90/rattle-guard)" } },
+                        { "id": "RG027", "shortDescription": { "text": "Equality on opaque interior-mutability type (credit: Krshs90/rattle-guard)" } },
                         { "id": "RA-NEW-IN-REQ", "shortDescription": { "text": "Post-state .new referenced in requires (credit: dhruvildarji/rattle-audit)" } },
                         { "id": "RA-OLD-FORGOTTEN", "shortDescription": { "text": "Mutable ensures mentions .new without .old (credit: dhruvildarji/rattle-audit)" } },
                         { "id": "RA-CHANGE-FREE", "shortDescription": { "text": "Mutable function ensures never mentions .new (credit: dhruvildarji/rattle-audit)" } }
@@ -2552,6 +2556,32 @@ fn cmd_audit(
             ));
         }
     }
+    let rg_rep = rattle_guard::run_rattle_guard(&root);
+    let rg_failed = if let Some(ref rg) = rg_rep {
+        if rg.has_trojan() {
+            report.passed = false;
+            for f in &rg.trojan_findings {
+                report.violations.push(format!(
+                    "rattle-guard Trojan Source [{}]: {}:{} — {}",
+                    f.rule_id, f.file, f.line, f.message
+                ));
+            }
+            true
+        } else if rg.has_blocking() && override_level.unwrap_or(m.policy.level) == manifest::TrustLevel::FullSpec {
+            report.passed = false;
+            for f in &rg.blocking_findings {
+                report.violations.push(format!(
+                    "rattle-guard blocks full_spec [{}]: {}:{} — {}",
+                    f.rule_id, f.file, f.line, f.message
+                ));
+            }
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
     if sarif {
         let sarif_doc = build_sarif_report(&report, &spec_rep, mutation_rep.as_ref());
         println!("{}", serde_json::to_string_pretty(&sarif_doc)?);
@@ -2565,8 +2595,9 @@ fn cmd_audit(
                 "spec_strength": spec_rep,
                 "mutation": mutation_rep,
                 "couplet": couplet_rep,
+                "rattle_guard": rg_rep,
                 "reproved": if reprove { Some(&reproved_results) } else { None },
-                "passed": report.passed && !mutation_failed && !couplet_failed,
+                "passed": report.passed && !mutation_failed && !couplet_failed && !rg_failed,
             }))?
         );
     } else {
@@ -2586,8 +2617,11 @@ fn cmd_audit(
         if let Some(ref cr) = couplet_rep {
             couplet::print_couplet_summary(cr);
         }
+        if let Some(ref rg) = rg_rep {
+            rattle_guard::print_rattle_guard_summary(rg);
+        }
     }
-    if !report.passed || mutation_failed || couplet_failed {
+    if !report.passed || mutation_failed || couplet_failed || rg_failed {
         std::process::exit(1);
     }
     Ok(())
@@ -3709,6 +3743,16 @@ fn cmd_verify(
         None
     };
 
+    let rg_rep = rattle_guard::run_rattle_guard(&root);
+    if let Some(ref rg) = rg_rep {
+        for f in &rg.trojan_findings {
+            failures.push(format!(
+                "rattle-guard Trojan Source [{}]: {}:{} — {}",
+                f.rule_id, f.file, f.line, f.message
+            ));
+        }
+    }
+
     let (cert_tier, cert_tier_label) = if !proved {
         ("unproved_bin".to_string(), "Compiled (Unproved)".to_string())
     } else if m.seed.kind == SeedKind::Root {
@@ -3724,6 +3768,11 @@ fn cmd_verify(
         (
             "partial_spec".to_string(),
             "Partial (Couplet: Non-Unique Spec)".to_string(),
+        )
+    } else if rg_rep.as_ref().map(|rg| rg.has_blocking()).unwrap_or(false) {
+        (
+            "partial_spec".to_string(),
+            "Partial (rattle-guard)".to_string(),
         )
     } else if mutation_rep.as_ref().map(|mr| mr.survived > 0).unwrap_or(false) {
         (
@@ -3764,6 +3813,9 @@ fn cmd_verify(
             if let Some(ref cr) = couplet_rep {
                 obj.insert("couplet".to_string(), serde_json::to_value(cr)?);
             }
+            if let Some(ref rg) = rg_rep {
+                obj.insert("rattle_guard".to_string(), serde_json::to_value(rg)?);
+            }
         }
         println!("{}", serde_json::to_string_pretty(&val)?);
     } else {
@@ -3776,6 +3828,9 @@ fn cmd_verify(
             couplet::print_couplet_summary(cr);
         } else if let Some(ref note) = couplet_skip_note {
             println!("  couplet          : {}", note);
+        }
+        if let Some(ref rg) = rg_rep {
+            rattle_guard::print_rattle_guard_summary(rg);
         }
     }
 
