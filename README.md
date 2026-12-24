@@ -17,7 +17,7 @@
 [![Runtime Deps](https://img.shields.io/badge/runtime%20deps-zero%20(no%20Bazel)-4ade80)](#architecture)
 
 <p>
-  <strong>The Cargo + rustup toolchain and package manager for Anthropic's formally verified <a href="https://github.com/anthropics/rattle">Rattle</a> language and AnTT proof assistant.</strong>
+  <strong>The Cargo + rustup toolchain and package manager for the formally verified <a href="https://github.com/rattle-foundation/rattle">Rattle</a> language and AnTT proof assistant.</strong>
 </p>
 
 <p>
@@ -53,7 +53,7 @@ Building with Rattle shouldn't require a 4-hour Bazel bootstrap or blind trust i
 | **Proof-Checked SemVer, live AnTT refinement proving & second-kernel recheck** | `maraca diff <pkg> <v1> <v2> --fail-on-weakening` blocks upgrades that drop `ensures`, add `requires`, introduce vacuous specs, or expand `unsafe`/`extern`. Add `--prove` to discharge contravariant precondition & covariant postcondition refinement obligations directly in the local AnTT kernel (`omega`, with concrete counterexamples on unsound weakenings). `maraca shake --recheck-core` re-verifies theorems with the independent elaborator-free `antt-core` kernel. |
 | **First-class workspaces, AI agents & swarms** | `[workspace]` monorepos, `maraca plan --json` parallel swarm waves, built-in 13-tool MCP stdio server (`maraca mcp`, including `maraca_verify_log`), `maraca doctor`, `maraca inspect`, `maraca shake --brief`, `/llms.txt`, `/skill.md`, and GitHub Actions (`apenugon/setup-maraca@v1`). |
 | **Signed transparency log & secretless OIDC** | Every publish, yank, mirror claim, and toolchain upload is appended to an Ed25519-signed RFC 6962 Merkle tree (`maraca verify-log` / [maraca.dev/#/log](https://maraca.dev/#/log)). Publish from CI with zero stored secrets via GitHub Actions OIDC (`maraca init --ci`, `maraca trust`, `maraca publish --oidc`) and guard installs with supply-chain cooldowns (`[policy] cooldown_hours`). |
-| **Largest verified Rattle registry + Live BCR + Preview 3 `cargo-rattle` Index** | 800+ verified Seeds (1,030+ versions), installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance, Couplet `0.7.0` contract-uniqueness checks, a live Bazel Central Registry (`https://maraca.dev/bcr`), a live RFC 0000 `cargo rattle` package index (`https://maraca.dev/rattle-index/`, supported directly by `cargo-rattle search` in Preview 3), live SVG badges (`/badge/<name>.svg`), and head-to-head benchmarks (`https://maraca.dev/benchmarks`) — plus day-zero Preview 3 `rattle contract-list` JSON v1 support, `Rattle.json` fallback reading, and `rattle-foundation/rattle` preview toolchain layout support (`.tar.xz`/`.tar.gz`/`.zip`), or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `anthropics/rattle` checkout. |
+| **Largest verified Rattle registry + Live BCR + Preview 3 `cargo-rattle` Index** | 865+ verified Seeds (1,100+ versions), installable Programs, and AnTT Roots with sandboxed server-side `Verified Together ✓` provenance, Couplet `0.7.0` contract-uniqueness checks, a live Bazel Central Registry (`https://maraca.dev/bcr`), a live RFC 0000 `cargo rattle` package index (`https://maraca.dev/rattle-index/`, supported directly by `cargo-rattle search` in Preview 3), live SVG badges (`/badge/<name>.svg`), and head-to-head benchmarks (`https://maraca.dev/benchmarks`) — plus day-zero Preview 3 `rattle contract-list` JSON v1 support, `Rattle.json` fallback reading, and `rattle-foundation/rattle` preview toolchain layout support (`.tar.xz`/`.tar.gz`/`.zip`), or point `MARACA_RATTLE_DIR` at your own locally bootstrapped `rattle-foundation/rattle` checkout. |
 
 ---
 
@@ -65,9 +65,9 @@ Install any of these standalone verified Rattle programs directly from [maraca.d
 |---|---|---:|---|---|---|
 | **[`markitdown-rattle`](https://github.com/apenugon/markitdown-rattle)** | Python `markitdown` + `markitdown-mcp` | **399 KB** | **~0.1 ms** (zero Python) | Pure-Rattle ZIP + DEFLATE, native `--mcp` stdio server, zip-bomb & XXE guards | `maraca install markitdown_rattle` |
 | **[`merm`](https://github.com/apenugon/merm)** | `mermaid-cli` (Node+Chromium) | **481 KB** | **7,200× faster** (`0.1 ms` vs `~900 ms`) | Native `--mcp` stdio server, layout bounds & XSS-free XML escaping | `maraca install merm` |
-| **[`vhs-rattle`](https://github.com/apenugon/vhs-rattle)** | Charm `vhs` (Chromium+FFmpeg) | **263 KB** | **315 ms** vs `15–45 s` GIF render | Frame buffer bounds & LZW GIF89a core | `maraca install vhs_rattle` |
-| **[`pbr-rattle`](https://github.com/apenugon/pbr-rattle)** | Blender / Substance / Pillow | **186 KB** | **22–76 ms** 5-map 512² PBR pack | Deterministic tileable PBR math & pixel bounds | `maraca install pbr_rattle` |
-| **[`moviepy-rattle`](https://github.com/apenugon/moviepy-rattle)** | Python MoviePy + FFmpeg | **231 KB** | **69 FPS** 720p PNG / GIF89a / Y4M | Timeline/SDF compositor bounds & memory safety | `maraca install moviepy_rattle` |
+| **[`vhs-rattle`](https://github.com/apenugon/vhs-rattle)** | Charm `vhs` (Chromium+FFmpeg) | **309 KB** | **315 ms** vs `15–45 s` GIF render | Native `--mcp` stdio server, frame buffer bounds & LZW GIF89a core | `maraca install vhs_rattle` |
+| **[`pbr-rattle`](https://github.com/apenugon/pbr-rattle)** | Blender / Substance / Pillow | **232 KB** | **22–76 ms** 5-map 512² PBR pack | Native `--mcp` stdio server, deterministic tileable PBR math & pixel bounds | `maraca install pbr_rattle` |
+| **[`moviepy-rattle`](https://github.com/apenugon/moviepy-rattle)** | Python MoviePy + FFmpeg | **281 KB** | **69 FPS** 720p PNG / GIF89a / Y4M | Native `--mcp` stdio server, timeline/SDF compositor bounds & memory safety | `maraca install moviepy_rattle` |
 
 ---
 
