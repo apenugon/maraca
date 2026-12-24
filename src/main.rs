@@ -1634,7 +1634,7 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
     if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
         if let Some(rattle_py) = bazel::rattle_arm_script(&rattle_dir) {
             let sub = if phase == Phase::Build { "build" } else { "verdict" };
-            let target = format!("//:{}", m.seed.name);
+            let target = format!("//:{}", m.seed.effective_crate_name());
             let status = ProcCommand::new("python3")
                 .arg(&rattle_py)
                 .arg(sub)
@@ -1714,7 +1714,7 @@ fn cmd_run(
         }
     }
     ensure_workspace_inner(&root, &m, no_gen, regen, verbose)?;
-    let target = format!("//:{}", m.seed.name);
+    let target = format!("//:{}", m.seed.effective_crate_name());
     let bazel_bin = bazel::find_bazel()?;
     let extra_env = bazel::bazel_extra_env();
 
@@ -1734,7 +1734,7 @@ fn cmd_run(
     }
 
     // Execute the built binary directly so stdout/stderr contain ONLY the program's output.
-    let bin_path = root.join("bazel-bin").join(&m.seed.name);
+    let bin_path = root.join("bazel-bin").join(m.seed.effective_crate_name());
     if bin_path.is_file() {
         let status = ProcCommand::new(&bin_path)
             .args(args)
@@ -1904,7 +1904,7 @@ fn cmd_install(
 
     let resolution = ensure_workspace_inner(&build_root, &m, true, false, verbose)?;
 
-    let target = format!("//:{}", m.seed.name);
+    let target = format!("//:{}", m.seed.effective_crate_name());
     let built_bin = if let Some(rattle_dir) = toolchain::active_toolchain_dir()
         .filter(|d| native::can_use_native(d, &build_root, &m))
     {
@@ -1942,7 +1942,7 @@ fn cmd_install(
         if !status.success() {
             bail!("rattle.py {} {} failed", sub, target);
         }
-        build_root.join(&m.seed.name)
+        build_root.join(m.seed.effective_crate_name())
     } else {
         ensure_workspace_inner(&build_root, &m, false, true, verbose)?;
         println!("  Building verified Rattle binary...");
@@ -1962,7 +1962,7 @@ fn cmd_install(
             }
             bail!("bazel build {} failed", target);
         }
-        build_root.join("bazel-bin").join(&m.seed.name)
+        build_root.join("bazel-bin").join(m.seed.effective_crate_name())
     };
 
     if !built_bin.is_file() {
@@ -2020,6 +2020,7 @@ fn ensure_workspace_inner(
             let ctx = bazel::GenContext {
                 root,
                 name: &m.seed.name,
+                crate_name: m.seed.effective_crate_name(),
                 version: &m.seed.version,
                 kind: m.seed.kind.as_str(),
                 rattle_dir: &rattle_dir,

@@ -2114,6 +2114,7 @@ pub fn run_native(
 
     // 1. Compile (and prove when `proved`) transitive user dependencies
     for (dep_name, dep_dir, dep_m) in &deps_order {
+        let dep_crate = dep_m.seed.effective_crate_name();
         let dep_out = out_root.join("deps").join(dep_name);
         if verbose {
             eprintln!(
@@ -2124,7 +2125,7 @@ pub fn run_native(
         }
         match compile_and_prove_crate(
             &cache,
-            dep_name,
+            dep_crate,
             dep_dir,
             dep_m,
             &dep_out,
@@ -2161,10 +2162,11 @@ pub fn run_native(
             m.seed.name
         );
     }
+    let root_crate = m.seed.effective_crate_name();
     let root_out_dir = out_root.join("crate");
     let root_co = match compile_and_prove_crate(
         &cache,
-        &m.seed.name,
+        root_crate,
         root,
         m,
         &root_out_dir,
@@ -2202,7 +2204,7 @@ pub fn run_native(
                     let mut v_args = vec![
                         "verdict".to_string(),
                         "--crate-name".into(),
-                        m.seed.name.clone(),
+                        root_crate.to_string(),
                         "--output".into(),
                         exe_path.to_string_lossy().into_owned(),
                         "--threads".into(),
@@ -2261,7 +2263,7 @@ pub fn run_native(
                         "link".to_string(),
                         "--unproved".into(),
                         "--crate-name".into(),
-                        m.seed.name.clone(),
+                        root_crate.to_string(),
                         "--library-crates".into(),
                         STDLIB_NAMES.join(","),
                         "--output".into(),
@@ -2280,11 +2282,11 @@ pub fn run_native(
                         }
                     }
                     if m.seed.o3 {
-                        let o3_obj = root_out_dir.join(format!("{}.o3.rts", m.seed.name));
+                        let o3_obj = root_out_dir.join(format!("{}.o3.rts", root_crate));
                         let mut o_args = vec![
                             "object".to_string(),
                             "--crate-name".into(),
-                            m.seed.name.clone(),
+                            root_crate.to_string(),
                             "--library-crates".into(),
                             STDLIB_NAMES.join(","),
                             "--output".into(),
@@ -2348,7 +2350,7 @@ pub fn run_native(
                 }
                 let (ok, out) = compile_mir_to_macos_exe(
                     &cache.layout,
-                    &m.seed.name,
+                    root_crate,
                     &mirs,
                     None,
                     &exe_path,
@@ -2415,12 +2417,13 @@ fn run_native_tests(
     fs::create_dir_all(&test_dir)?;
     let root_rt = find_crate_root(root, m.seed.kind == SeedKind::Bin);
 
+    let root_crate = m.seed.effective_crate_name();
     // 1. Extract test list
     let list_file = test_dir.join("tests.list");
     let mut tl_args = vec![
         "test-list".to_string(),
         "--crate-name".into(),
-        m.seed.name.clone(),
+        root_crate.to_string(),
         "--library-crates".into(),
         if m.seed.no_std {
             "core".into()
@@ -2458,7 +2461,7 @@ fn run_native_tests(
     // 2. Compile root crate with --tests (so harness can call test fns)
     let (test_co, compile_log) = compile_and_prove_crate(
         cache,
-        &m.seed.name,
+        root_crate,
         root,
         m,
         &test_dir,

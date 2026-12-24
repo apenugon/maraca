@@ -24,6 +24,8 @@ pub struct GenContext<'a> {
     pub root: &'a Path,
     /// Seed name (Bazel module name).
     pub name: &'a str,
+    /// Rattle crate / Bazel target name (defaults to `name` when `crate_name` is omitted).
+    pub crate_name: &'a str,
     /// Seed version.
     pub version: &'a str,
     /// `lib`, `bin`, or `root`.
@@ -108,10 +110,13 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         out.push_str("package(default_visibility = [\"//visibility:public\"])\n\n");
         out.push_str(&format!(
             "antt_library(\n    name = \"{}\",\n    folder = \"{}\",\n    deps = [\n",
-            ctx.name, ctx.name
+            ctx.crate_name, ctx.crate_name
         ));
-        for (dep, _) in &ctx.deps {
-            out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep));
+        for (dep, dep_path) in &ctx.deps {
+            let dep_crate = crate::manifest::Manifest::load(dep_path)
+                .map(|dm| dm.seed.effective_crate_name().to_string())
+                .unwrap_or_else(|_| dep.to_string());
+            out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep_crate));
         }
         out.push_str("    ],\n)\n");
         return out;
@@ -138,7 +143,7 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         ));
     }
     out.push_str("package(default_visibility = [\"//visibility:public\"])\n\n");
-    out.push_str(&format!("{}(\n    name = \"{}\",\n", rule, ctx.name));
+    out.push_str(&format!("{}(\n    name = \"{}\",\n", rule, ctx.crate_name));
     if ctx.const_eval {
         out.push_str("    const_eval = True,\n");
     }
@@ -155,18 +160,20 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     for (dep, dep_path) in &ctx.deps {
         // Pure AnTT proof roots (`kind = "root"`) are `antt_library` targets and do
         // not provide `CrateInfo`, so omit them from `rattle_library`/`rattle_binary` deps.
+        let mut dep_crate = dep.to_string();
         if let Ok(dm) = crate::manifest::Manifest::load(dep_path) {
             if dm.seed.kind == crate::manifest::SeedKind::Root {
                 continue;
             }
+            dep_crate = dm.seed.effective_crate_name().to_string();
         }
-        out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep));
+        out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep_crate));
     }
     out.push_str("    ],\n)\n");
     if include_tests {
         out.push_str(&format!(
             "\nrattle_test(\n    name = \"{}_test\",\n    size = \"small\",\n    crate = \":{}\",\n)\n",
-            ctx.name, ctx.name
+            ctx.crate_name, ctx.crate_name
         ));
     }
     out
@@ -589,6 +596,7 @@ pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
             let ctx = GenContext {
                 root: dep_dir,
                 name: dep_name,
+                crate_name: m.seed.effective_crate_name(),
                 version: &version,
                 kind: m.seed.kind.as_str(),
                 rattle_dir: Path::new("."),
@@ -638,9 +646,14 @@ pub fn write_publish_build_bazel(
     dep_names: &[String],
 ) -> Result<PathBuf> {
     let loaded = crate::manifest::Manifest::load(root).ok();
+    let crate_name = loaded
+        .as_ref()
+        .map(|m| m.seed.effective_crate_name())
+        .unwrap_or(name);
     let ctx = GenContext {
         root,
         name,
+        crate_name,
         version: "0.0.0",
         kind,
         rattle_dir: Path::new("."),
@@ -668,6 +681,7 @@ mod tests {
         GenContext {
             root: dir,
             name: "my_seed",
+            crate_name: "my_seed",
             version: "0.1.0",
             kind: "lib",
             rattle_dir: Path::new("/home/u/.maraca/toolchains/rattle-0.1.0-x86_64-linux"),
@@ -711,6 +725,17 @@ mod tests {
         let bin = render_build_bazel(&bin_ctx);
         assert!(bin.contains("rattle_binary"));
         assert!(!bin.contains("rattle_library"));
+
+        let aliased = GenContext {
+            name: "rattle_drape_grid",
+            crate_name: "grid",
+            ..ctx_in(Path::new("."))
+        };
+        let aliased_mod = render_module_bazel(&aliased);
+        let aliased_build = render_build_bazel(&aliased);
+        assert!(aliased_mod.contains("name = \"rattle_drape_grid\""));
+        assert!(aliased_build.contains("rattle_library(\n    name = \"grid\","));
+        assert!(aliased_build.contains("name = \"grid_test\""));
     }
 
     #[test]

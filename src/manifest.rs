@@ -108,6 +108,10 @@ impl fmt::Display for SeedKind {
 #[serde(deny_unknown_fields, default)]
 pub struct SeedMeta {
     pub name: String,
+    /// Optional Rattle crate / Bazel target name when distinct from registry package `name`
+    /// (so `myproj_grid` can compile with `--crate-name grid` and `Rattle.grid` AnTT namespace unmodified).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub crate_name: String,
     pub version: String,
     pub edition: String,
     pub kind: SeedKind,
@@ -275,10 +279,22 @@ pub struct ToolchainReq {
     pub require_proved: bool,
 }
 
+impl SeedMeta {
+    /// Effective Rattle crate & Bazel target name (`crate_name` if set, otherwise `name`).
+    pub fn effective_crate_name(&self) -> &str {
+        if self.crate_name.is_empty() {
+            &self.name
+        } else {
+            &self.crate_name
+        }
+    }
+}
+
 impl Default for SeedMeta {
     fn default() -> Self {
         SeedMeta {
             name: String::new(),
+            crate_name: String::new(),
             version: String::new(),
             edition: "2026".to_string(),
             kind: SeedKind::Lib,
@@ -619,6 +635,7 @@ impl Manifest {
         let m = Manifest {
             seed: SeedMeta {
                 name: norm_name,
+                crate_name: String::new(),
                 version: rj.version.trim().to_string(),
                 edition: if rj.edition.is_empty() {
                     "2026".to_string()
@@ -669,6 +686,7 @@ impl Manifest {
         Manifest {
             seed: SeedMeta {
                 name: name.to_string(),
+                crate_name: String::new(),
                 version: "0.1.0".to_string(),
                 edition: "2026".to_string(),
                 kind,
@@ -720,6 +738,24 @@ pub fn validate(m: &Manifest) -> Result<()> {
             "seed.name `{}` must contain only ASCII alphanumerics or `_` \
              (it becomes a Bazel module name)",
             m.seed.name
+        );
+    }
+    if !m.seed.crate_name.is_empty()
+        && (!m
+            .seed
+            .crate_name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            || m.seed
+                .crate_name
+                .chars()
+                .next()
+                .map(|c| !(c.is_ascii_alphabetic() || c == '_'))
+                .unwrap_or(true))
+    {
+        bail!(
+            "seed.crate_name `{}` must be a valid ASCII Rattle identifier (`[a-zA-Z_][a-zA-Z0-9_]*`)",
+            m.seed.crate_name
         );
     }
     if m.seed.version.is_empty() {

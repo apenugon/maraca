@@ -293,6 +293,8 @@ pub fn run_couplet(
 
     let stage_prefix = format!("//playground/couplet/work/{stage_name}");
     let dep_paths = resolution.dep_paths();
+    let mut dep_crate_map: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for (dep_name, dep_dir) in &dep_paths {
         let dest = stage_root.join("deps").join(dep_name);
         fs::create_dir_all(&dest)?;
@@ -302,10 +304,14 @@ pub fn run_couplet(
                 copy_dir_recursive(&s, &dest.join(sub))?;
             }
         }
+        let dep_crate = crate::manifest::Manifest::load(dep_dir)
+            .map(|dm| dm.seed.effective_crate_name().to_string())
+            .unwrap_or_else(|_| dep_name.clone());
+        dep_crate_map.insert(dep_name.clone(), dep_crate.clone());
         let dep_build = format!(
             "load(\"//bazel:rules.bzl\", \"rattle_library\")\n\
              package(default_visibility = [\"//visibility:public\"])\n\
-             rattle_library(\n    name = \"{dep_name}\",\n    deps = [\"//library/std\"],\n)\n"
+             rattle_library(\n    name = \"{dep_crate}\",\n    deps = [\"//library/std\"],\n)\n"
         );
         fs::write(dest.join("BUILD.bazel"), dep_build)?;
     }
@@ -319,7 +325,7 @@ pub fn run_couplet(
         "load(\"//bazel:rules.bzl\", \"{rule}\")\n\
          package(default_visibility = [\"//visibility:public\"])\n\
          {rule}(\n    name = \"{}\",\n",
-        manifest.seed.name
+        manifest.seed.effective_crate_name()
     );
     if manifest.seed.const_eval {
         build.push_str("    const_eval = True,\n");
@@ -329,7 +335,11 @@ pub fn run_couplet(
         build.push_str("        \"//library/std\",\n");
     }
     for (dep_name, _) in &dep_paths {
-        build.push_str(&format!("        \"{stage_prefix}/deps/{dep_name}:{dep_name}\",\n"));
+        let dep_crate = dep_crate_map
+            .get(dep_name)
+            .map(|s| s.as_str())
+            .unwrap_or(dep_name.as_str());
+        build.push_str(&format!("        \"{stage_prefix}/deps/{dep_name}:{dep_crate}\",\n"));
     }
     build.push_str("    ],\n)\n");
     fs::write(stage_root.join("BUILD.bazel"), build)?;
