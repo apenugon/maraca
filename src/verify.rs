@@ -978,6 +978,59 @@ pub fn extract_brief_diagnostics(output: &str) -> String {
     result
 }
 
+/// Extract `(goal_name, goal_expr)` pairs from Rattle compiler output lines of the form
+/// `goal <name>, line <N> : <expr>` or `goal <name> : <expr>`.
+pub fn extract_failed_goals(output: &str, max_goals: usize) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for line in output.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("goal ") else {
+            continue;
+        };
+        let Some((lhs, rhs)) = rest.split_once(" : ") else {
+            continue;
+        };
+        let name = lhs.split(',').next().unwrap_or(lhs).trim().to_string();
+        let expr = rhs.trim().to_string();
+        if name.is_empty() || expr.is_empty() {
+            continue;
+        }
+        if seen.insert((name.clone(), expr.clone())) {
+            out.push((name, expr));
+            if out.len() >= max_goals {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Format MePo top-k `from ... use ...` lemma suggestions for failed goals in compiler output.
+pub fn format_mepo_goal_hints(cwd: &Path, output: &str, max_goals: usize, per_goal: usize) -> String {
+    let goals = extract_failed_goals(output, max_goals);
+    if goals.is_empty() {
+        return String::new();
+    }
+    let ranked = crate::lemmas::suggest_lemmas_for_goals(
+        cwd,
+        &goals,
+        crate::lemmas::LemmaScope::All,
+        per_goal,
+    );
+    if ranked.is_empty() {
+        return String::new();
+    }
+    let mut s = String::from("\nmaraca suggested lemma imports (MePo):");
+    for (name, expr, hits) in ranked {
+        s.push_str(&format!("\n  goal {} : {}", name, expr));
+        for h in hits {
+            s.push_str(&format!("\n    • {}  -- {}", h.import_stmt, h.signature));
+        }
+    }
+    s
+}
+
 /// Pattern-match common AnTT / Rattle proof failure messages and emit concise,
 /// concrete 1-line remediation tips (including `rattle_proof_kit` + `maraca lemmas`).
 pub fn diagnose_antt_output(output: &str) -> Vec<String> {

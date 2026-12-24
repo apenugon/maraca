@@ -236,6 +236,31 @@ pub fn search_lemmas_for_goal(
     }
 }
 
+/// Rank top-`per_goal` MePo lemma candidates for multiple failing goal expressions while
+/// indexing the toolchain/deps/local `.antt` files only once.
+pub fn suggest_lemmas_for_goals(
+    cwd: &Path,
+    goals: &[(String, String)],
+    scope: LemmaScope,
+    per_goal: usize,
+) -> Vec<(String, String, Vec<LemmaEntry>)> {
+    if goals.is_empty() || per_goal == 0 {
+        return Vec::new();
+    }
+    let entries = collect_entries(cwd, scope);
+    if entries.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (goal_name, goal_expr) in goals {
+        let (_, hits) = rank_entries_for_goal(entries.clone(), goal_expr, per_goal);
+        if !hits.is_empty() {
+            out.push((goal_name.clone(), goal_expr.clone(), hits));
+        }
+    }
+    out
+}
+
 /// Extract semantic AnTT symbols (function/predicate names and mathematical operators)
 /// from a goal expression or lemma signature, stripping noisy local binders.
 pub fn extract_goal_symbols(text: &str) -> BTreeSet<String> {

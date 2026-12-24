@@ -3417,8 +3417,9 @@ fn cmd_verify(
             test_ok = false;
             if brief && !json {
                 let diag = verify::extract_brief_diagnostics(&res.output);
+                let lemma_hints = verify::format_mepo_goal_hints(&root, &res.output, 3, 5);
                 if !diag.is_empty() {
-                    eprintln!("{}", diag);
+                    eprintln!("{}{}", diag, lemma_hints);
                 } else {
                     eprint!("{}", res.output);
                 }
@@ -3470,8 +3471,9 @@ fn cmd_verify(
             test_ok = false;
             if brief && !json {
                 let diag = verify::extract_brief_diagnostics(&out);
+                let lemma_hints = verify::format_mepo_goal_hints(&root, &out, 3, 5);
                 if !diag.is_empty() {
-                    eprintln!("{diag}");
+                    eprintln!("{diag}{lemma_hints}");
                 }
             } else if !json {
                 if out.contains("stub-ld")
