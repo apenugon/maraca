@@ -24,6 +24,7 @@ mod audit;
 mod bazel;
 mod bazel_interop;
 mod cabi;
+mod contract_list;
 mod couplet;
 mod diff;
 mod docgen;

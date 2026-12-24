@@ -517,6 +517,12 @@ pub fn run_proof_mutation(
         src_files.sort();
     }
 
+    // Prefer compiler-authoritative `rattle contract-list` JSON (Preview 3+, #198/#417)
+    // when the active toolchain supports it; fall back seamlessly to source scanning on 0.1.0.
+    let compiler_spans =
+        crate::contract_list::try_run_contract_list(root, manifest, resolution, rattle_dir)
+            .map(|cl| cl.to_mutation_spans());
+
     // Collect candidate body mutants across all `pub fn`s that carry `ensures`,
     // plus `requires`-ablation probes ("Is it needed?", rattle-foundation/rattle#408).
     let mut plan: Vec<(PathBuf, String, String, String, String)> = Vec::new();
@@ -529,7 +535,11 @@ pub fn run_proof_mutation(
             .to_string();
         let orig = fs::read_to_string(path)
             .with_context(|| format!("reading {}", path.display()))?;
-        for span in find_pub_fn_spans(&orig) {
+        let spans = match &compiler_spans {
+            Some(map) => map.get(&rel).cloned().unwrap_or_default(),
+            None => find_pub_fn_spans(&orig),
+        };
+        for span in spans {
             if span.has_ensures && plan.len() < max_mutants {
                 for (desc, mutated_body) in generate_mutants_for_fn(&orig, &span) {
                     let mut mutated_src = String::with_capacity(orig.len());
