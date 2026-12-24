@@ -354,6 +354,9 @@ enum Command {
         /// Exit with status 1 if any contract was weakened, removed, or made vacuous
         #[arg(long)]
         fail_on_weakening: bool,
+        /// Prove upgrade refinement obligations (`old_requires -> new_requires` and `old_requires /\ new_ensures -> old_ensures`) in the AnTT kernel (credit: Zdgsd/rattle-pm, dhruvildarji/rattle-audit)
+        #[arg(long)]
+        prove: bool,
         /// Emit machine-readable JSON diff report
         #[arg(long)]
         json: bool,
@@ -905,7 +908,7 @@ fn run_cli() -> Result<()> {
                 cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json)
             }
         }
-        Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, json } => {
+        Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, prove, json } => {
             cmd_diff(
                 name.as_deref(),
                 old_version.as_deref(),
@@ -914,6 +917,7 @@ fn run_cli() -> Result<()> {
                 new_dir.as_deref(),
                 &registry,
                 fail_on_weakening,
+                prove,
                 json,
             )
         }
@@ -2471,6 +2475,7 @@ fn cmd_diff(
     new_dir: Option<&Path>,
     registry_flag: &Option<String>,
     fail_on_weakening: bool,
+    prove: bool,
     json: bool,
 ) -> Result<()> {
     let (pkg_name, old_label, new_label, old_snap, new_snap) =
@@ -2515,7 +2520,11 @@ fn cmd_diff(
             (pkg.to_string(), ov.to_string(), nv.to_string(), s1, s2)
         };
 
-    let report = diff::diff_snapshots(&pkg_name, &old_label, &new_label, &old_snap, &new_snap);
+    let mut report = diff::diff_snapshots(&pkg_name, &old_label, &new_label, &old_snap, &new_snap);
+    if prove {
+        let rattle_dir = toolchain::active_toolchain_dir();
+        diff::prove_refinements(&mut report, &old_snap, &new_snap, rattle_dir.as_deref())?;
+    }
     if json {
         println!("{}", serde_json::to_string_pretty(&report)?);
     } else {
