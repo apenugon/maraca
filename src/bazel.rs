@@ -126,8 +126,9 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     } else {
         "rattle_library"
     };
-    let effective_root = crate::manifest::Manifest::load(ctx.root)
-        .ok()
+    let loaded_manifest = crate::manifest::Manifest::load(ctx.root).ok();
+    let effective_root = loaded_manifest
+        .as_ref()
         .and_then(|m| m.seed.effective_root_file(ctx.root))
         .or_else(|| match ctx.kind {
             "lib" => {
@@ -176,6 +177,15 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         out.push_str(&format!("    root = \"{}\",\n", rf));
         if !rf.starts_with("src/") {
             out.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\", \"bazel-*/**\", \"deps/**\"], allow_empty = True),\n");
+        }
+    }
+    if let Some(ref m) = loaded_manifest {
+        if !m.seed.crate_features.is_empty() {
+            let quoted: Vec<String> = m.seed.crate_features.iter().map(|f| format!("\"{f}\"")).collect();
+            out.push_str(&format!("    crate_features = [{}],\n", quoted.join(", ")));
+        }
+        if !m.seed.crate_edition.is_empty() {
+            out.push_str(&format!("    crate_edition = \"{}\",\n", m.seed.crate_edition));
         }
     }
     if ctx.const_eval {

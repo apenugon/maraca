@@ -116,6 +116,12 @@ pub struct SeedMeta {
     /// Defaults to `src/lib.rt` / `src/main.rt`, or root-level `lib.rt` / `main.rt` if `src/` has none.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub root: String,
+    /// Optional Bazel `crate_features` for `.rs` crates using `#[cfg(feature = "...")]`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crate_features: Vec<String>,
+    /// Optional Rust edition (`"2015"`, `"2018"`, `"2021"`, `"2024"`) for `.rs` crates.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub crate_edition: String,
     pub version: String,
     pub edition: String,
     pub kind: SeedKind,
@@ -332,6 +338,8 @@ impl Default for SeedMeta {
             name: String::new(),
             crate_name: String::new(),
             root: String::new(),
+            crate_features: Vec::new(),
+            crate_edition: String::new(),
             version: String::new(),
             edition: "2026".to_string(),
             kind: SeedKind::Lib,
@@ -674,6 +682,8 @@ impl Manifest {
                 name: norm_name,
                 crate_name: String::new(),
                 root: String::new(),
+                crate_features: Vec::new(),
+                crate_edition: String::new(),
                 version: rj.version.trim().to_string(),
                 edition: if rj.edition.is_empty() {
                     "2026".to_string()
@@ -726,6 +736,8 @@ impl Manifest {
                 name: name.to_string(),
                 crate_name: String::new(),
                 root: String::new(),
+                crate_features: Vec::new(),
+                crate_edition: String::new(),
                 version: "0.1.0".to_string(),
                 edition: "2026".to_string(),
                 kind,

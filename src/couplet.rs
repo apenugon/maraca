@@ -351,6 +351,15 @@ pub fn run_couplet(
                 dep_build.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\"], allow_empty = True),\n");
             }
         }
+        if let Some(ref dm) = dep_manifest {
+            if !dm.seed.crate_features.is_empty() {
+                let quoted: Vec<String> = dm.seed.crate_features.iter().map(|f| format!("\"{f}\"")).collect();
+                dep_build.push_str(&format!("    crate_features = [{}],\n", quoted.join(", ")));
+            }
+            if !dm.seed.crate_edition.is_empty() {
+                dep_build.push_str(&format!("    crate_edition = \"{}\",\n", dm.seed.crate_edition));
+            }
+        }
         dep_build.push_str("    deps = [\"//library/std\"],\n)\n");
         fs::write(dest.join("BUILD.bazel"), dep_build)?;
     }
@@ -371,6 +380,13 @@ pub fn run_couplet(
         if !rf.starts_with("src/") {
             build.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\", \"deps/**\"], allow_empty = True),\n");
         }
+    }
+    if !manifest.seed.crate_features.is_empty() {
+        let quoted: Vec<String> = manifest.seed.crate_features.iter().map(|f| format!("\"{f}\"")).collect();
+        build.push_str(&format!("    crate_features = [{}],\n", quoted.join(", ")));
+    }
+    if !manifest.seed.crate_edition.is_empty() {
+        build.push_str(&format!("    crate_edition = \"{}\",\n", manifest.seed.crate_edition));
     }
     if manifest.seed.const_eval {
         build.push_str("    const_eval = True,\n");
