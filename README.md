@@ -15,6 +15,8 @@
 [![Discord](https://img.shields.io/badge/Discord-Join%20Community-5865F2?logo=discord&logoColor=white)](https://discord.gg/ZqFTvpWVJ)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20x86__64%20%7C%20macOS%20ARM64-334155)](#platform-support)
 [![Runtime Deps](https://img.shields.io/badge/runtime%20deps-zero%20(no%20Bazel)-4ade80)](#architecture)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-apenugon-maraca-80750ae5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-apenugon-maraca-80750ae5)
+
 
 <p>
   <strong>The Cargo + rustup toolchain and package manager for the formally verified <a href="https://github.com/rattle-foundation/rattle">Rattle</a> language and AnTT proof assistant.</strong>
