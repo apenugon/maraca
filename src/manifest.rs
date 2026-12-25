@@ -133,6 +133,16 @@ pub struct SeedMeta {
     pub license: String,
     #[serde(default)]
     pub repository: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authors: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub homepage: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub documentation: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub readme: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub categories: Vec<String>,
     #[serde(default)]
     pub keywords: Vec<String>,
     /// Optional installed binary name for `kind = "bin"` (defaults to `name`).
@@ -351,6 +361,11 @@ impl Default for SeedMeta {
             description: String::new(),
             license: String::new(),
             repository: String::new(),
+            authors: Vec::new(),
+            homepage: String::new(),
+            documentation: String::new(),
+            readme: String::new(),
+            categories: Vec::new(),
             keywords: Vec::new(),
             bin_name: String::new(),
             const_eval: false,
@@ -704,6 +719,11 @@ impl Manifest {
                     rj.license
                 },
                 repository: rj.repository,
+                authors: Vec::new(),
+                homepage: String::new(),
+                documentation: String::new(),
+                readme: String::new(),
+                categories: Vec::new(),
                 keywords: Vec::new(),
                 bin_name: String::new(),
                 const_eval: false,
@@ -751,6 +771,11 @@ impl Manifest {
                 description: format!("A verified Rattle {} seed: {}", kind, name),
                 license: "Apache-2.0".to_string(),
                 repository: String::new(),
+                authors: Vec::new(),
+                homepage: String::new(),
+                documentation: String::new(),
+                readme: String::new(),
+                categories: Vec::new(),
                 keywords: Vec::new(),
                 bin_name: String::new(),
                 const_eval: false,
