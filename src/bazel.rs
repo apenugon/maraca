@@ -187,6 +187,10 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         if !m.seed.crate_edition.is_empty() {
             out.push_str(&format!("    crate_edition = \"{}\",\n", m.seed.crate_edition));
         }
+        if !m.seed.unproved_tests.is_empty() {
+            let quoted: Vec<String> = m.seed.unproved_tests.iter().map(|u| format!("\"{u}\"")).collect();
+            out.push_str(&format!("    unproved_tests = [{}],\n", quoted.join(", ")));
+        }
     }
     if ctx.const_eval {
         out.push_str("    const_eval = True,\n");
@@ -215,10 +219,18 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     }
     out.push_str("    ],\n)\n");
     if include_tests {
+        let has_unproved_tests = loaded_manifest
+            .as_ref()
+            .map(|m| !m.seed.unproved_tests.is_empty())
+            .unwrap_or(false);
         out.push_str(&format!(
-            "\nrattle_test(\n    name = \"{}_test\",\n    size = \"small\",\n    crate = \":{}\",\n)\n",
+            "\nrattle_test(\n    name = \"{}_test\",\n    size = \"small\",\n    crate = \":{}\",\n",
             ctx.crate_name, ctx.crate_name
         ));
+        if has_unproved_tests || !ctx.proved {
+            out.push_str("    proved = False,\n");
+        }
+        out.push_str(")\n");
     }
     out
 }

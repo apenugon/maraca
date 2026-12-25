@@ -122,6 +122,10 @@ pub struct SeedMeta {
     /// Optional Rust edition (`"2015"`, `"2018"`, `"2021"`, `"2024"`) for `.rs` crates.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub crate_edition: String,
+    /// Optional Bazel `unproved_tests` module list (`rattle_library`/`rattle_binary`).
+    /// Only affects `name.tests` (`keeps_tests = True`); the library itself stays proved in full.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unproved_tests: Vec<String>,
     pub version: String,
     pub edition: String,
     pub kind: SeedKind,
@@ -340,6 +344,7 @@ impl Default for SeedMeta {
             root: String::new(),
             crate_features: Vec::new(),
             crate_edition: String::new(),
+            unproved_tests: Vec::new(),
             version: String::new(),
             edition: "2026".to_string(),
             kind: SeedKind::Lib,
@@ -684,6 +689,7 @@ impl Manifest {
                 root: String::new(),
                 crate_features: Vec::new(),
                 crate_edition: String::new(),
+                unproved_tests: Vec::new(),
                 version: rj.version.trim().to_string(),
                 edition: if rj.edition.is_empty() {
                     "2026".to_string()
@@ -738,6 +744,7 @@ impl Manifest {
                 root: String::new(),
                 crate_features: Vec::new(),
                 crate_edition: String::new(),
+                unproved_tests: Vec::new(),
                 version: "0.1.0".to_string(),
                 edition: "2026".to_string(),
                 kind,

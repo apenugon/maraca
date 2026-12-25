@@ -359,6 +359,10 @@ pub fn run_couplet(
             if !dm.seed.crate_edition.is_empty() {
                 dep_build.push_str(&format!("    crate_edition = \"{}\",\n", dm.seed.crate_edition));
             }
+            if !dm.seed.unproved_tests.is_empty() {
+                let quoted: Vec<String> = dm.seed.unproved_tests.iter().map(|u| format!("\"{u}\"")).collect();
+                dep_build.push_str(&format!("    unproved_tests = [{}],\n", quoted.join(", ")));
+            }
         }
         dep_build.push_str("    deps = [\"//library/std\"],\n)\n");
         fs::write(dest.join("BUILD.bazel"), dep_build)?;
@@ -387,6 +391,10 @@ pub fn run_couplet(
     }
     if !manifest.seed.crate_edition.is_empty() {
         build.push_str(&format!("    crate_edition = \"{}\",\n", manifest.seed.crate_edition));
+    }
+    if !manifest.seed.unproved_tests.is_empty() {
+        let quoted: Vec<String> = manifest.seed.unproved_tests.iter().map(|u| format!("\"{u}\"")).collect();
+        build.push_str(&format!("    unproved_tests = [{}],\n", quoted.join(", ")));
     }
     if manifest.seed.const_eval {
         build.push_str("    const_eval = True,\n");
