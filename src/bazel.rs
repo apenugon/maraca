@@ -126,7 +126,35 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     } else {
         "rattle_library"
     };
-    let (has_rt, has_tests) = scan_rattle_src(&ctx.root.join("src"));
+    let effective_root = crate::manifest::Manifest::load(ctx.root)
+        .ok()
+        .and_then(|m| m.seed.effective_root_file(ctx.root))
+        .or_else(|| match ctx.kind {
+            "lib" => {
+                if ctx.root.join("src/lib.rt").is_file() || ctx.root.join("src/lib.rs").is_file() {
+                    None
+                } else if ctx.root.join("lib.rt").is_file() {
+                    Some("lib.rt".to_string())
+                } else if ctx.root.join("lib.rs").is_file() {
+                    Some("lib.rs".to_string())
+                } else {
+                    None
+                }
+            }
+            "bin" => {
+                if ctx.root.join("src/main.rt").is_file() || ctx.root.join("src/main.rs").is_file() {
+                    None
+                } else if ctx.root.join("main.rt").is_file() {
+                    Some("main.rt".to_string())
+                } else if ctx.root.join("main.rs").is_file() {
+                    Some("main.rs".to_string())
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        });
+    let (has_rt, has_tests) = scan_rattle_src(ctx.root);
     let include_tests = !has_rt || has_tests;
     let mut out = String::new();
     out.push_str(GENERATION_MARKER);
@@ -144,6 +172,12 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
     }
     out.push_str("package(default_visibility = [\"//visibility:public\"])\n\n");
     out.push_str(&format!("{}(\n    name = \"{}\",\n", rule, ctx.crate_name));
+    if let Some(ref rf) = effective_root {
+        out.push_str(&format!("    root = \"{}\",\n", rf));
+        if !rf.starts_with("src/") {
+            out.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\", \"bazel-*/**\", \"deps/**\"], allow_empty = True),\n");
+        }
+    }
     if ctx.const_eval {
         out.push_str("    const_eval = True,\n");
     }
@@ -187,11 +221,20 @@ fn scan_rattle_src(dir: &Path) -> (bool, bool) {
     };
     for entry in entries.flatten() {
         let p = entry.path();
+        let fname = entry.file_name().to_string_lossy().to_string();
         if p.is_dir() {
+            if fname.starts_with("bazel-")
+                || matches!(
+                    fname.as_str(),
+                    ".git" | "target" | "benches" | "deps" | "specs" | "proofs" | "lemmas"
+                )
+            {
+                continue;
+            }
             let (r, t) = scan_rattle_src(&p);
             has_rt |= r;
             has_tests |= t;
-        } else if p.extension().and_then(|e| e.to_str()) == Some("rt") {
+        } else if matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
             has_rt = true;
             if !has_tests {
                 if let Ok(text) = fs::read_to_string(&p) {

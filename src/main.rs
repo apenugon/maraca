@@ -4392,6 +4392,27 @@ fn cmd_publish(
     }
 
     // 2. Build the tarball.
+    let mut extra_includes: Vec<PathBuf> = Vec::new();
+    if let Ok(entries) = fs::read_dir(&root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
+                if let Some(name) = entry.file_name().to_str() {
+                    extra_includes.push(PathBuf::from(name));
+                }
+            }
+        }
+    }
+    if !m.seed.root.is_empty() {
+        let rp = PathBuf::from(&m.seed.root);
+        if let Some(first) = rp.components().next() {
+            let top = PathBuf::from(first.as_os_str());
+            if root.join(&top).exists() {
+                extra_includes.push(top);
+            }
+        }
+        extra_includes.push(rp);
+    }
     let mut include: Vec<&Path> = vec![
         Path::new("maraca.toml"),
         Path::new("maraca.lock"),
@@ -4406,6 +4427,9 @@ fn cmd_publish(
         Path::new("README.md"),
         Path::new("LICENSE"),
     ];
+    for p in &extra_includes {
+        include.push(p.as_path());
+    }
     // Include a generated BUILD.bazel if the project doesn't ship one, so
     // downstream `local_path_override` can depend on @<name>//:<name>.
     let have_build = root.join("BUILD.bazel").is_file();

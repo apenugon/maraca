@@ -287,6 +287,25 @@ pub fn run_couplet(
             copy_dir_recursive(&s, &stage_root.join(sub))?;
         }
     }
+    if let Ok(entries) = fs::read_dir(project_root) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file() && matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
+                let _ = fs::copy(&p, stage_root.join(entry.file_name()));
+            }
+        }
+    }
+    let effective_root = manifest.seed.effective_root_file(project_root);
+    if let Some(ref rf) = effective_root {
+        let src_rf = project_root.join(rf);
+        let dst_rf = stage_root.join(rf);
+        if src_rf.is_file() && !dst_rf.is_file() {
+            if let Some(parent) = dst_rf.parent() {
+                let _ = fs::create_dir_all(parent);
+            }
+            let _ = fs::copy(&src_rf, &dst_rf);
+        }
+    }
     let ledger_src = project_root.join("couplet.ledger.json");
     let has_ledger = ledger_src.is_file()
         && fs::copy(&ledger_src, stage_root.join("couplet.ledger.json")).is_ok();
@@ -304,15 +323,35 @@ pub fn run_couplet(
                 copy_dir_recursive(&s, &dest.join(sub))?;
             }
         }
-        let dep_crate = crate::manifest::Manifest::load(dep_dir)
+        if let Ok(entries) = fs::read_dir(dep_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.is_file() && matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
+                    let _ = fs::copy(&p, dest.join(entry.file_name()));
+                }
+            }
+        }
+        let dep_manifest = crate::manifest::Manifest::load(dep_dir).ok();
+        let dep_crate = dep_manifest
+            .as_ref()
             .map(|dm| dm.seed.effective_crate_name().to_string())
-            .unwrap_or_else(|_| dep_name.clone());
+            .unwrap_or_else(|| dep_name.clone());
+        let dep_root = dep_manifest
+            .as_ref()
+            .and_then(|dm| dm.seed.effective_root_file(dep_dir));
         dep_crate_map.insert(dep_name.clone(), dep_crate.clone());
-        let dep_build = format!(
+        let mut dep_build = format!(
             "load(\"//bazel:rules.bzl\", \"rattle_library\")\n\
              package(default_visibility = [\"//visibility:public\"])\n\
-             rattle_library(\n    name = \"{dep_crate}\",\n    deps = [\"//library/std\"],\n)\n"
+             rattle_library(\n    name = \"{dep_crate}\",\n"
         );
+        if let Some(ref rf) = dep_root {
+            dep_build.push_str(&format!("    root = \"{rf}\",\n"));
+            if !rf.starts_with("src/") {
+                dep_build.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\"], allow_empty = True),\n");
+            }
+        }
+        dep_build.push_str("    deps = [\"//library/std\"],\n)\n");
         fs::write(dest.join("BUILD.bazel"), dep_build)?;
     }
 
@@ -327,6 +366,12 @@ pub fn run_couplet(
          {rule}(\n    name = \"{}\",\n",
         manifest.seed.effective_crate_name()
     );
+    if let Some(ref rf) = effective_root {
+        build.push_str(&format!("    root = \"{rf}\",\n"));
+        if !rf.starts_with("src/") {
+            build.push_str("    srcs = glob([\"**/*.rt\", \"**/*.rs\"], exclude = [\"benches/**\", \"target/**\", \"deps/**\"], allow_empty = True),\n");
+        }
+    }
     if manifest.seed.const_eval {
         build.push_str("    const_eval = True,\n");
     }

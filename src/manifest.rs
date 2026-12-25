@@ -112,6 +112,10 @@ pub struct SeedMeta {
     /// (so `myproj_grid` can compile with `--crate-name grid` and `Rattle.grid` AnTT namespace unmodified).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub crate_name: String,
+    /// Optional custom root source file path (e.g. `lib.rt` or `src/float.rt`).
+    /// Defaults to `src/lib.rt` / `src/main.rt`, or root-level `lib.rt` / `main.rt` if `src/` has none.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub root: String,
     pub version: String,
     pub edition: String,
     pub kind: SeedKind,
@@ -288,6 +292,38 @@ impl SeedMeta {
             &self.crate_name
         }
     }
+
+    /// Resolve a non-default root source file (explicit `[seed] root` or root-level `lib.rt`/`main.rt`).
+    pub fn effective_root_file(&self, dir: &Path) -> Option<String> {
+        if !self.root.is_empty() {
+            return Some(self.root.clone());
+        }
+        match self.kind {
+            SeedKind::Lib => {
+                if dir.join("src/lib.rt").is_file() || dir.join("src/lib.rs").is_file() {
+                    None
+                } else if dir.join("lib.rt").is_file() {
+                    Some("lib.rt".to_string())
+                } else if dir.join("lib.rs").is_file() {
+                    Some("lib.rs".to_string())
+                } else {
+                    None
+                }
+            }
+            SeedKind::Bin => {
+                if dir.join("src/main.rt").is_file() || dir.join("src/main.rs").is_file() {
+                    None
+                } else if dir.join("main.rt").is_file() {
+                    Some("main.rt".to_string())
+                } else if dir.join("main.rs").is_file() {
+                    Some("main.rs".to_string())
+                } else {
+                    None
+                }
+            }
+            SeedKind::Root => None,
+        }
+    }
 }
 
 impl Default for SeedMeta {
@@ -295,6 +331,7 @@ impl Default for SeedMeta {
         SeedMeta {
             name: String::new(),
             crate_name: String::new(),
+            root: String::new(),
             version: String::new(),
             edition: "2026".to_string(),
             kind: SeedKind::Lib,
@@ -636,6 +673,7 @@ impl Manifest {
             seed: SeedMeta {
                 name: norm_name,
                 crate_name: String::new(),
+                root: String::new(),
                 version: rj.version.trim().to_string(),
                 edition: if rj.edition.is_empty() {
                     "2026".to_string()
@@ -687,6 +725,7 @@ impl Manifest {
             seed: SeedMeta {
                 name: name.to_string(),
                 crate_name: String::new(),
+                root: String::new(),
                 version: "0.1.0".to_string(),
                 edition: "2026".to_string(),
                 kind,
