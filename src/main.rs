@@ -4392,14 +4392,49 @@ fn cmd_publish(
     }
 
     // 2. Build the tarball.
+    fn dir_contains_rattle_source(dir: &Path) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                if dir_contains_rattle_source(&p) {
+                    return true;
+                }
+            } else if matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
+                return true;
+            }
+        }
+        false
+    }
     let mut extra_includes: Vec<PathBuf> = Vec::new();
+    let effective_root = m.seed.effective_root_file(&root);
+    let non_src_root = effective_root
+        .as_deref()
+        .map(|r| !r.starts_with("src/"))
+        .unwrap_or(false);
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
             let p = entry.path();
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
             if p.is_file() && matches!(p.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
-                if let Some(name) = entry.file_name().to_str() {
-                    extra_includes.push(PathBuf::from(name));
-                }
+                extra_includes.push(PathBuf::from(name));
+            } else if non_src_root
+                && p.is_dir()
+                && !name.starts_with('.')
+                && !name.starts_with("bazel-")
+                && !matches!(
+                    name.as_str(),
+                    "src" | "specs" | "lemmas" | "proofs" | "benches" | "tests" | "target" | "deps" | "docs" | "node_modules"
+                )
+                && !p.join("maraca.toml").is_file()
+                && !p.join("BUILD.bazel").is_file()
+                && dir_contains_rattle_source(&p)
+            {
+                extra_includes.push(PathBuf::from(name));
             }
         }
     }
