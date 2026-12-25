@@ -4723,21 +4723,58 @@ fn cmd_toolchain_publish(
     Ok(())
 }
 
+fn resolve_toolchain_target_arg(raw: Option<&str>) -> String {
+    match raw {
+        None => toolchain::default_target(),
+        Some(t) => match t.trim().to_ascii_lowercase().as_str() {
+            "linux" => "x86_64-linux".to_string(),
+            "mac" | "macos" | "darwin" => "aarch64-darwin".to_string(),
+            "windows" | "win" | "win64" => "x86_64-windows".to_string(),
+            "wasm" | "wasm32" => "wasm32-ygg".to_string(),
+            "by77er" => "wasm32-proved".to_string(),
+            _ => t.trim().to_string(),
+        },
+    }
+}
+
 fn cmd_toolchain_install(version: Option<&str>, target: Option<&str>, registry_flag: &Option<String>) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
     let reg = registry::Registry::new(&url, config.token);
-    let target = target.map(|t| t.to_string()).unwrap_or_else(toolchain::default_target);
+    let target = resolve_toolchain_target_arg(target);
 
-    // Resolve the version: flag > Seed.toml of cwd > already-active > 0.1.0.
+    let resolve_latest_for_target = |reg: &registry::Registry, tgt: &str| -> Option<String> {
+        reg.toolchains().ok().and_then(|resp| {
+            resp.toolchains
+                .into_iter()
+                .find(|t| t.target == tgt)
+                .map(|t| t.version)
+        })
+    };
+
+    // Resolve the version:
+    // - explicit `"latest"` -> newest toolchain for `target` from registry
+    // - explicit `<ver>` -> exact `<ver>`
+    // - omitted inside a project with `maraca.toml` (for host target) -> `toolchain.rattle`
+    // - omitted outside a project or for a non-host `--target` -> newest for `target` from registry (fallback `"0.1.0"`)
     let version = match version {
+        Some(v) if v.eq_ignore_ascii_case("latest") => resolve_latest_for_target(&reg, &target)
+            .ok_or_else(|| anyhow::anyhow!("no published toolchain found for target `{target}` at {url}"))?,
         Some(v) => v.to_string(),
-        None => match manifest::find_manifest_dir(&std::env::current_dir()?) {
-            Some(dir) => Manifest::load(&dir)
-                .map(|m| m.toolchain.rattle.clone())
-                .unwrap_or_else(|_| "0.1.0".to_string()),
-            None => "0.1.0".to_string(),
-        },
+        None => {
+            let from_manifest = if target == toolchain::default_target() {
+                manifest::find_manifest_dir(&std::env::current_dir()?)
+                    .and_then(|dir| Manifest::load(&dir).ok())
+                    .map(|m| m.toolchain.rattle)
+            } else {
+                None
+            };
+            match from_manifest {
+                Some(v) => v,
+                None => resolve_latest_for_target(&reg, &target)
+                    .unwrap_or_else(|| "0.1.0".to_string()),
+            }
+        }
     };
 
     let report = toolchain::install(&reg, &version, &target)?;
