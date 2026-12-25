@@ -105,6 +105,8 @@ pub fn format_proof_tier_compact(proved: bool, tier: &str, label: &str) -> Strin
 pub struct SeedSearchResponse {
     pub seeds: Vec<SeedSummary>,
     pub total: usize,
+    #[serde(default)]
+    pub suggestions: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]

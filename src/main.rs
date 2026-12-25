@@ -3856,6 +3856,9 @@ fn cmd_search(query: &str, verified_only: bool, registry_flag: &Option<String>, 
     }
     if resp.seeds.is_empty() {
         println!("no seeds found{}", if query.is_empty() { "" } else { " for this query" });
+        if !resp.suggestions.is_empty() {
+            println!("did you mean: {}?", resp.suggestions.join(", "));
+        }
         return Ok(());
     }
     println!("{:<24} {:<10} {:<18} {:>9}  {}", "NAME", "VERSION", "PROOF TIER", "DOWNLOADS", "DESCRIPTION");
