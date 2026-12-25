@@ -82,12 +82,14 @@ impl BuildTarget {
     /// Suggested `maraca toolchain install` command for this target.
     pub fn install_hint(&self) -> String {
         match self {
-            Self::LinuxX86_64 => "maraca toolchain install 0.1.0 --target x86_64-linux".to_string(),
+            Self::LinuxX86_64 => {
+                "maraca toolchain install 0.1.0-preview.3 --target x86_64-linux".to_string()
+            }
             Self::MacosAarch64 => {
                 "maraca toolchain install 0.1.0 --target aarch64-darwin".to_string()
             }
             Self::WindowsX86_64 => {
-                "maraca toolchain install 0.1.0-preview.2 --target x86_64-windows".to_string()
+                "maraca toolchain install 0.1.0-preview.3 --target x86_64-windows".to_string()
             }
             Self::Wasm(None) => {
                 "maraca toolchain install 0.1.0-ygg-4e50ba7 --target wasm32-ygg".to_string()
