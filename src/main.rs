@@ -778,7 +778,7 @@ fn print_structured_error(err: &anyhow::Error) {
     }) {
         (
             "E3002",
-            "Specs/proofs reference a `Rattle.<name>` namespace that does not match `name` in maraca.toml or a declared dependency. Align `[seed].name` with `Rattle.<name>` or add the missing dependency in [dependencies].",
+            "Specs/proofs reference a `Rattle.<name>` namespace that does not match `name`/`crate_name` in maraca.toml or a declared dependency. Set `crate_name = \"<name>\"` in [package] (to keep a prefixed registry seed name with unmodified specs/proofs) or add the missing dependency in [dependencies].",
         )
     } else if lower.contains("verification failed") || lower.contains("theorem") || lower.contains("proof") {
         (
