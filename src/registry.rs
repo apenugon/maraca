@@ -455,8 +455,11 @@ impl Registry {
             urlencode(name),
             urlencode(version)
         );
-        let resp = self
-            .request("GET", &path)
+        let mut req = self.request("GET", &path);
+        if is_internal_download_env() {
+            req = req.set("X-Maraca-Internal", "1");
+        }
+        let resp = req
             .call()
             .with_context(|| format!("GET {}/{}", self.base, path))?;
         let expected = resp
@@ -608,9 +611,11 @@ impl Registry {
         );
         // Public download endpoint: omit Authorization so 302 redirects to external
         // hosts (e.g. GitHub Releases) never fail or forward registry tokens.
-        let resp = self
-            .agent
-            .get(&url)
+        let mut req = self.agent.get(&url);
+        if is_internal_download_env() {
+            req = req.set("X-Maraca-Internal", "1");
+        }
+        let resp = req
             .call()
             .with_context(|| format!("GET {}", url))?;
         let total = resp
@@ -913,6 +918,18 @@ pub fn seeds_cache_dir() -> PathBuf {
 /// Directory of an installed toolchain.
 pub fn toolchain_dir(version: &str, target: &str) -> PathBuf {
     toolchains_dir().join(format!("rattle-{}-{}", version, target))
+}
+
+/// Returns true when the caller explicitly opted into internal download tagging
+/// (`MARACA_INTERNAL=1` or `true`), so our own workstation/swarm automation
+/// does not inflate external download counters. Never sent for normal users.
+pub fn is_internal_download_env() -> bool {
+    std::env::var("MARACA_INTERNAL")
+        .map(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("true")
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
