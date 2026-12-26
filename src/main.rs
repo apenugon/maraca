@@ -33,6 +33,7 @@ mod lemmas;
 mod lockfile;
 mod manifest;
 mod mcp;
+mod mcp_install;
 mod mutate;
 mod native;
 mod planner;
@@ -107,6 +108,9 @@ enum Command {
         /// Also write `.github/workflows/maraca-publish.yml` for secretless GitHub OIDC publishing
         #[arg(long)]
         ci: bool,
+        /// Also write `AGENTS.md` with Rattle + maraca agent instructions (never overwrites an existing AGENTS.md)
+        #[arg(long)]
+        agents: bool,
     },
     /// Add a dependency to maraca.toml
     Add {
@@ -477,8 +481,11 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server for AI agents
-    Mcp,
+    /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server, or install/remove maraca MCP in coding agents
+    Mcp {
+        #[command(subcommand)]
+        action: Option<McpCommand>,
+    },
     /// Search the seed registry
     Search {
         /// Query string
@@ -676,6 +683,37 @@ enum TrustCommand {
 }
 
 #[derive(Subcommand)]
+enum McpCommand {
+    /// Install maraca MCP server into detected coding agents (Claude Code, Cursor, Windsurf, Gemini CLI, Codex, Copilot CLI)
+    Install {
+        /// Target agent(s): claude, cursor, windsurf, gemini, codex, copilot, or all (auto-detects installed agents when omitted)
+        #[arg(long)]
+        agent: Vec<String>,
+        /// Configure hosted remote HTTP MCP (https://maraca.dev/mcp) instead of local stdio (`maraca mcp`)
+        #[arg(long)]
+        remote: bool,
+        /// Show what would be configured without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remove maraca MCP server entries from coding agent configurations
+    Remove {
+        /// Target agent(s): claude, cursor, windsurf, gemini, codex, copilot, or all (checks all when omitted)
+        #[arg(long)]
+        agent: Vec<String>,
+        /// Show what would be removed without modifying any files
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Subcommand)]
 enum ToolchainCommand {
     /// Bundle a Rattle checkout into a .tar.zst release archive
     Package {
@@ -826,7 +864,7 @@ fn run_cli() -> Result<()> {
     let should_check_updates = !cli.frozen && command_allows_update_notice(&cli.command);
     let result = match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
-        Command::Init { bin, lib, root, name, ci } => cmd_init(bin, lib, root, name.as_deref(), ci),
+        Command::Init { bin, lib, root, name, ci, agents } => cmd_init(bin, lib, root, name.as_deref(), ci, agents),
         Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, cooldown, ignore_cooldown, json } => {
             cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
@@ -952,7 +990,15 @@ fn run_cli() -> Result<()> {
         Command::ExportBazel { out, registry, json } => {
             cmd_export_bazel(out.as_deref(), &registry, json)
         }
-        Command::Mcp => mcp::run_stdio(),
+        Command::Mcp { action } => match action {
+            None => mcp::run_stdio(),
+            Some(McpCommand::Install { agent, remote, dry_run, json }) => {
+                mcp_install::cmd_mcp_install(&agent, remote, dry_run, json)
+            }
+            Some(McpCommand::Remove { agent, dry_run, json }) => {
+                mcp_install::cmd_mcp_remove(&agent, dry_run, json)
+            }
+        },
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
@@ -1018,7 +1064,9 @@ fn run_cli() -> Result<()> {
 
 fn command_allows_update_notice(cmd: &Command) -> bool {
     match cmd {
-        Command::Mcp => false,
+        Command::Mcp { action: None } => false,
+        Command::Mcp { action: Some(McpCommand::Install { json, .. }) }
+        | Command::Mcp { action: Some(McpCommand::Remove { json, .. }) } => !json,
         Command::Audit { json, sarif, .. } => !json && !sarif,
         Command::Add { json, .. }
         | Command::Bench { json, .. }
@@ -1204,16 +1252,20 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     let m = Manifest::new(name, kind);
     m.save(&dir)?;
     let created = scaffold(&dir, name, kind)?;
+    let wrote_agents = mcp_install::write_agents_md(&dir, name)?;
     println!("created {} project `{}` ({})", if kind == SeedKind::Root { "root" } else { "seed" }, name, kind);
     for p in created {
         println!("  {}", p.display());
+    }
+    if wrote_agents {
+        println!("  AGENTS.md");
     }
     println!("  maraca.toml");
     println!("\nnext: cd {} && maraca shake", name);
     Ok(())
 }
 
-fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool) -> Result<()> {
+fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool, agents: bool) -> Result<()> {
     let kind = project_kind(bin, lib, root);
     let cwd = std::env::current_dir().context("reading cwd")?;
     let default_name = cwd
@@ -1232,8 +1284,17 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool) -> R
         );
     }
     if manifest::manifest_path(&cwd).is_some() {
-        if ci {
-            write_oidc_ci_workflow(&cwd, seed_name)?;
+        if ci || agents {
+            if ci {
+                write_oidc_ci_workflow(&cwd, seed_name)?;
+            }
+            if agents {
+                if mcp_install::write_agents_md(&cwd, seed_name)? {
+                    println!("  AGENTS.md (Rattle + maraca coding-agent guide)");
+                } else {
+                    println!("  AGENTS.md already exists (left unchanged)");
+                }
+            }
             return Ok(());
         }
         bail!("maraca.toml (or Seed.toml) already exists in {}", cwd.display());
@@ -1248,6 +1309,13 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool) -> R
     println!("  maraca.toml");
     if ci {
         write_oidc_ci_workflow(&cwd, seed_name)?;
+    }
+    if agents {
+        if mcp_install::write_agents_md(&cwd, seed_name)? {
+            println!("  AGENTS.md (Rattle + maraca coding-agent guide)");
+        } else {
+            println!("  AGENTS.md already exists (left unchanged)");
+        }
     }
     Ok(())
 }
@@ -4537,6 +4605,11 @@ fn cmd_publish(
     if let Some(p) = generated_build {
         let _ = fs::remove_file(p);
     }
+    let reg_base = url.trim_end_matches('/');
+    let badge_md = format!(
+        "[![maraca]({}/badge/{}.svg)]({}/#/seeds/{})",
+        reg_base, resp.name, reg_base, resp.name
+    );
     if json {
         println!(
             "{}",
@@ -4546,6 +4619,8 @@ fn cmd_publish(
                 "bytes": tarball.len(),
                 "sha256": resp.sha256,
                 "registry": url,
+                "seed_url": format!("{}/#/seeds/{}", reg_base, resp.name),
+                "badge_markdown": badge_md,
                 "server_verified": resp.server_verified,
                 "verification_report": resp.verification_report,
             }))?
@@ -4611,6 +4686,7 @@ fn cmd_publish(
                 println!("  Live package & proof certificate: {}", rep.seed_url);
             }
         }
+        println!("\nREADME badge:\n  {}", badge_md);
     }
     Ok(())
 }

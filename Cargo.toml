@@ -1,6 +1,6 @@
 [package]
 name = "maraca"
-version = "0.1.12"
+version = "0.1.13"
 edition = "2021"
 description = "Cargo + rustup package and toolchain manager for the Rattle language"
 license = "Apache-2.0"
