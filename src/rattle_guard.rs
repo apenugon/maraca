@@ -6,8 +6,12 @@
 //! - `RG024` (Trojan Source: Bidi overrides, zero-width chars, mixed-script homoglyphs):
 //!   hard failure.
 //! - `RG001`, `RG002`, non-test `RG013` (`panics_only_if { true }` / `{ ⊤ }`),
-//!   `RG021` (misleading constructor patterns), `RG027` (opaque-type equality):
-//!   blocks `full_spec` tier.
+//!   `RG021` (misleading constructor patterns), `RG027` (opaque-type equality),
+//!   `RG030` (`x.new` in `requires`), `RG032` (unconditional OOM bypass),
+//!   `RG036` (underspecified `safe` foreign function / raw-pointer FFI),
+//!   `RG037` (false `cfg` / external `#[path]`), `RG038` (`NOT_PARSED` fail-closed gate),
+//!   `RG039` (`specs/Allows.antt` naming `main`):
+//!   blocks `full_spec` tier (respecting `rattle-guard v0.8.3` severity downgrades).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -16,9 +20,15 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardFinding {
+    #[serde(default)]
     pub rule_id: String,
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
     pub file: String,
+    #[serde(default)]
     pub line: u64,
+    #[serde(default)]
     pub message: String,
 }
 
@@ -48,6 +58,10 @@ impl RattleGuardReport {
 struct RawGuardOutput {
     #[serde(default)]
     version: String,
+    #[serde(default)]
+    tcb_status: String,
+    #[serde(default)]
+    not_parsed: Vec<String>,
     #[serde(default)]
     findings: Vec<GuardFinding>,
 }
@@ -102,17 +116,47 @@ pub fn parse_rattle_guard_json(json_str: &str) -> Option<RattleGuardReport> {
         trojan_findings: Vec::new(),
         blocking_findings: Vec::new(),
     };
+    let mut has_rg038 = false;
     for f in parsed.findings {
+        let is_low_or_info = matches!(
+            f.severity.to_ascii_lowercase().as_str(),
+            "info" | "low"
+        );
         match f.rule_id.as_str() {
             "RG024" => rep.trojan_findings.push(f),
-            "RG001" | "RG002" | "RG021" | "RG027" => rep.blocking_findings.push(f),
+            "RG001" | "RG032" | "RG036" => {
+                if !is_low_or_info {
+                    rep.blocking_findings.push(f);
+                }
+            }
+            "RG002" | "RG021" | "RG027" | "RG030" | "RG037" | "RG039" => {
+                rep.blocking_findings.push(f);
+            }
+            "RG038" => {
+                has_rg038 = true;
+                rep.blocking_findings.push(f);
+            }
             "RG013" => {
-                if !is_test_source_path(&f.file) {
+                if !is_test_source_path(&f.file) && !is_low_or_info {
                     rep.blocking_findings.push(f);
                 }
             }
             _ => {}
         }
+    }
+    if !has_rg038 && (parsed.tcb_status == "NOT_PARSED" || !parsed.not_parsed.is_empty()) {
+        let files = if parsed.not_parsed.is_empty() {
+            "<unknown>".to_string()
+        } else {
+            parsed.not_parsed.join(", ")
+        };
+        rep.blocking_findings.push(GuardFinding {
+            rule_id: "RG038".to_string(),
+            severity: "high".to_string(),
+            file: files,
+            line: 0,
+            message: "NOT_PARSED (file could not be read to its end)".to_string(),
+        });
     }
     Some(rep)
 }
@@ -167,18 +211,25 @@ mod tests {
     fn parses_trojan_and_blocking_rules() {
         let sample = r#"{
             "tool": "rattle-guard",
-            "version": "0.4.0",
+            "version": "0.8.3",
+            "tcb_status": "NOT_PARSED",
+            "not_parsed": ["src/broken.rt"],
             "findings": [
                 {"rule_id": "RG024", "file": "src/lib.rt", "line": 4, "message": "bidi override"},
                 {"rule_id": "RG021", "file": "src/lib.rt", "line": 12, "message": "misleading constructor pattern"},
                 {"rule_id": "RG013", "file": "src/tests.rt", "line": 30, "message": "panics_only_if true in test"},
+                {"rule_id": "RG032", "severity": "low", "file": "src/lib.rt", "line": 35, "message": "checked counter OOM"},
+                {"rule_id": "RG039", "file": "specs/Allows.antt", "line": 2, "message": "Allows.antt names main"},
                 {"rule_id": "RG027", "file": "src/lib.rt", "line": 42, "message": "opaque type equality"}
             ]
         }"#;
         let rep = parse_rattle_guard_json(sample).expect("valid json");
-        assert_eq!(rep.version, "0.4.0");
+        assert_eq!(rep.version, "0.8.3");
         assert_eq!(rep.trojan_findings.len(), 1);
-        assert_eq!(rep.blocking_findings.len(), 2);
+        // RG021 + RG039 + RG027 + synthesized RG038 (NOT_PARSED) = 4 blocking; test RG013 & low RG032 ignored.
+        assert_eq!(rep.blocking_findings.len(), 4);
+        assert!(rep.blocking_findings.iter().any(|f| f.rule_id == "RG038"));
+        assert!(rep.blocking_findings.iter().any(|f| f.rule_id == "RG039"));
         assert!(!rep.is_clean());
     }
 }

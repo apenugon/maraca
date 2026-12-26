@@ -32,9 +32,14 @@ pub struct GenContext<'a> {
     pub kind: &'a str,
     /// Active Rattle toolchain directory (absolute).
     pub rattle_dir: &'a Path,
-    /// `(dep_name, local_path_absolute)` for every *transitive* seed
-    /// dependency except `rattle` itself.
+    /// `(dep_name, local_path_absolute)` for every runtime seed dependency
+    /// except `rattle` itself.
     pub deps: Vec<(&'a str, PathBuf)>,
+    /// Direct `[dev-dependencies]` mapped to Bazel `test_deps = [...]`.
+    pub test_deps: Vec<(&'a str, PathBuf)>,
+    /// Transitive-only dependencies of `[dev-dependencies]` (needed in
+    /// `MODULE.bazel` overrides, but not in root `BUILD.bazel` `deps`/`test_deps`).
+    pub extra_module_deps: Vec<(&'a str, PathBuf)>,
     /// Enable `const_eval = True` in generated Bazel rule.
     pub const_eval: bool,
     /// Enable `o3 = True` in generated `rattle_binary` rule.
@@ -89,7 +94,16 @@ pub fn render_module_bazel(ctx: &GenContext<'_>) -> String {
         "local_path_override(\n    module_name = \"rattle\",\n    path = \"{}\",\n)\n",
         display_path(ctx.rattle_dir)
     ));
-    for (dep, path) in &ctx.deps {
+    let mut seen_mods = std::collections::BTreeSet::new();
+    for (dep, path) in ctx
+        .deps
+        .iter()
+        .chain(ctx.test_deps.iter())
+        .chain(ctx.extra_module_deps.iter())
+    {
+        if !seen_mods.insert(*dep) {
+            continue;
+        }
         out.push_str(&format!("\nbazel_dep(name = \"{}\")\n", dep));
         out.push_str(&format!(
             "local_path_override(\n    module_name = \"{}\",\n    path = \"{}\",\n)\n",
@@ -217,7 +231,28 @@ pub fn render_build_bazel(ctx: &GenContext<'_>) -> String {
         }
         out.push_str(&format!("        \"@{}//:{}\",\n", dep, dep_crate));
     }
-    out.push_str("    ],\n)\n");
+    out.push_str("    ],\n");
+    if !ctx.test_deps.is_empty() {
+        let mut rendered_test_deps = Vec::new();
+        for (dep, dep_path) in &ctx.test_deps {
+            let mut dep_crate = dep.to_string();
+            if let Ok(dm) = crate::manifest::Manifest::load(dep_path) {
+                if dm.seed.kind == crate::manifest::SeedKind::Root {
+                    continue;
+                }
+                dep_crate = dm.seed.effective_crate_name().to_string();
+            }
+            rendered_test_deps.push(format!("        \"@{}//:{}\",\n", dep, dep_crate));
+        }
+        if !rendered_test_deps.is_empty() {
+            out.push_str("    test_deps = [\n");
+            for line in rendered_test_deps {
+                out.push_str(&line);
+            }
+            out.push_str("    ],\n");
+        }
+    }
+    out.push_str(")\n");
     if include_tests {
         let has_unproved_tests = loaded_manifest
             .as_ref()
@@ -666,6 +701,8 @@ pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
                 kind: m.seed.kind.as_str(),
                 rattle_dir: Path::new("."),
                 deps: dep_refs,
+                test_deps: Vec::new(),
+                extra_module_deps: Vec::new(),
                 const_eval: m.seed.const_eval,
                 o3: m.seed.o3,
                 no_std: m.seed.no_std,
@@ -680,7 +717,12 @@ pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
 
 /// Write all generated files (only called when [`may_generate`] says yes).
 pub fn generate(ctx: &GenContext<'_>) -> Result<Vec<PathBuf>> {
-    for (dep_name, dep_path) in &ctx.deps {
+    for (dep_name, dep_path) in ctx
+        .deps
+        .iter()
+        .chain(ctx.test_deps.iter())
+        .chain(ctx.extra_module_deps.iter())
+    {
         if dep_path.is_dir() {
             let _ = ensure_dep_module_bazel(dep_path, dep_name);
         }
@@ -723,6 +765,16 @@ pub fn write_publish_build_bazel(
         kind,
         rattle_dir: Path::new("."),
         deps: dep_names.iter().map(|d| (d.as_str(), PathBuf::from("."))).collect(),
+        test_deps: loaded
+            .as_ref()
+            .map(|m| {
+                m.dev_dependencies
+                    .keys()
+                    .map(|d| (d.as_str(), PathBuf::from(".")))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        extra_module_deps: Vec::new(),
         const_eval: loaded.as_ref().map(|m| m.seed.const_eval).unwrap_or(false),
         o3: loaded.as_ref().map(|m| m.seed.o3).unwrap_or(false),
         no_std: loaded.as_ref().map(|m| m.seed.no_std).unwrap_or(false),
@@ -753,6 +805,8 @@ mod tests {
             deps: vec![
                 ("fin_money", PathBuf::from("/home/u/.maraca/cache/seeds/fin_money-0.1.0")),
             ],
+            test_deps: Vec::new(),
+            extra_module_deps: Vec::new(),
             const_eval: false,
             o3: false,
             no_std: false,
@@ -801,6 +855,18 @@ mod tests {
         assert!(aliased_mod.contains("name = \"rattle_drape_grid\""));
         assert!(aliased_build.contains("rattle_library(\n    name = \"grid\","));
         assert!(aliased_build.contains("name = \"grid_test\""));
+
+        let with_dev = GenContext {
+            test_deps: vec![("pki_types", PathBuf::from("/tmp/nonexistent-pki_types"))],
+            extra_module_deps: vec![("dev_leaf", PathBuf::from("/tmp/nonexistent-dev_leaf"))],
+            ..ctx_in(Path::new("."))
+        };
+        let dev_mod = render_module_bazel(&with_dev);
+        let dev_build = render_build_bazel(&with_dev);
+        assert!(dev_mod.contains("bazel_dep(name = \"pki_types\")"));
+        assert!(dev_mod.contains("bazel_dep(name = \"dev_leaf\")"));
+        assert!(dev_build.contains("test_deps = [\n        \"@pki_types//:pki_types\",\n    ],"));
+        assert!(!dev_build.contains("dev_leaf"));
     }
 
     #[test]

@@ -38,10 +38,12 @@ use crate::registry::Registry;
 /// A fully resolved dependency graph.
 #[derive(Debug, Default)]
 pub struct Resolution {
-    /// Locked entries keyed by seed name.
+    /// Locked entries keyed by seed name (runtime + dev transitive deps).
     pub entries: BTreeMap<String, LockEntry>,
     /// Local directory each seed's sources live in (for Bazel overrides).
     paths: BTreeMap<String, PathBuf>,
+    /// Seed names reachable from `[dependencies]` (excludes dev-only deps).
+    pub runtime_names: BTreeSet<String>,
 }
 
 /// Controls how dependency resolution interacts with `maraca.lock` and network access.
@@ -153,7 +155,8 @@ impl LockStore {
         opts: ResolveOptions,
     ) -> Result<Resolution> {
         let had_lockfile = crate::manifest::lock_path(root).is_some();
-        if opts.is_locked() && !had_lockfile && !manifest.dependencies.is_empty() {
+        let has_any_deps = !manifest.dependencies.is_empty() || !manifest.dev_dependencies.is_empty();
+        if opts.is_locked() && !had_lockfile && has_any_deps {
             bail!(
                 "lockfile `maraca.lock` is missing (required by `--{}`); run `maraca lock` first",
                 if opts.frozen { "frozen" } else { "locked" }
@@ -180,6 +183,21 @@ impl LockStore {
             )
             .with_context(|| format!("resolving dependency `{}`", name))?;
         }
+        res.runtime_names = res.entries.keys().cloned().collect();
+
+        for (name, dep) in &manifest.dev_dependencies {
+            self.resolve_one(
+                root,
+                name,
+                dep,
+                &default_registry,
+                &config.token,
+                opts,
+                &mut visiting,
+                &mut res,
+            )
+            .with_context(|| format!("resolving dev-dependency `{}`", name))?;
+        }
 
         // Prune unreachable entries and record toolchain provenance.
         let reachable: BTreeSet<String> = res.entries.keys().cloned().collect();
@@ -199,7 +217,7 @@ impl LockStore {
                 opts.frozen,
                 opts.locked,
                 !diffs.is_empty(),
-                !had_lockfile && !manifest.dependencies.is_empty(),
+                !had_lockfile && has_any_deps,
             )
             .unwrap_or(!diffs.is_empty());
             if should_block && !diffs.is_empty() {

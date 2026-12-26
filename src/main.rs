@@ -2015,6 +2015,21 @@ fn ensure_workspace_inner(
             let dep_paths = resolution.dep_paths();
             let deps: Vec<(&str, PathBuf)> = dep_paths
                 .iter()
+                .filter(|(n, _)| resolution.runtime_names.contains(n))
+                .map(|(n, p)| (n.as_str(), p.clone()))
+                .collect();
+            let test_deps: Vec<(&str, PathBuf)> = dep_paths
+                .iter()
+                .filter(|(n, _)| {
+                    m.dev_dependencies.contains_key(n) && !resolution.runtime_names.contains(n)
+                })
+                .map(|(n, p)| (n.as_str(), p.clone()))
+                .collect();
+            let extra_module_deps: Vec<(&str, PathBuf)> = dep_paths
+                .iter()
+                .filter(|(n, _)| {
+                    !resolution.runtime_names.contains(n) && !m.dev_dependencies.contains_key(n)
+                })
                 .map(|(n, p)| (n.as_str(), p.clone()))
                 .collect();
             let ctx = bazel::GenContext {
@@ -2025,6 +2040,8 @@ fn ensure_workspace_inner(
                 kind: m.seed.kind.as_str(),
                 rattle_dir: &rattle_dir,
                 deps,
+                test_deps,
+                extra_module_deps,
                 const_eval: m.seed.const_eval,
                 o3: m.seed.o3,
                 no_std: m.seed.no_std,
