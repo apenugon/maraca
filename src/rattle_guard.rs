@@ -10,8 +10,9 @@
 //!   `RG030` (`x.new` in `requires`), `RG032` (unconditional OOM bypass),
 //!   `RG036` (underspecified `safe` foreign function / raw-pointer FFI),
 //!   `RG037` (false `cfg` / external `#[path]`), `RG038` (`NOT_PARSED` fail-closed gate),
-//!   `RG039` (`specs/Allows.antt` naming `main`):
-//!   blocks `full_spec` tier (respecting `rattle-guard v0.8.3` severity downgrades).
+//!   `RG039` (`specs/Allows.antt` naming `main`),
+//!   `RG040` (unsatisfiable postcondition — no return value satisfies contract):
+//!   blocks `full_spec` tier (respecting `rattle-guard v0.9.0` severity downgrades).
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -129,7 +130,7 @@ pub fn parse_rattle_guard_json(json_str: &str) -> Option<RattleGuardReport> {
                     rep.blocking_findings.push(f);
                 }
             }
-            "RG002" | "RG021" | "RG027" | "RG030" | "RG037" | "RG039" => {
+            "RG002" | "RG021" | "RG027" | "RG030" | "RG037" | "RG039" | "RG040" => {
                 rep.blocking_findings.push(f);
             }
             "RG038" => {
