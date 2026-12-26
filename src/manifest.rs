@@ -382,6 +382,7 @@ impl Default for Manifest {
             seed: SeedMeta::default(),
             toolchain: ToolchainReq::default(),
             dependencies: BTreeMap::new(),
+            dev_dependencies: BTreeMap::new(),
             policy: AuditPolicy::default(),
             workspace: WorkspaceSpec::default(),
         }
@@ -564,6 +565,14 @@ pub struct Manifest {
     pub toolchain: ToolchainReq,
     #[serde(default)]
     pub dependencies: BTreeMap<String, Dependency>,
+    /// Test-only dependencies (`[dev-dependencies]` → Bazel `test_deps = [...]`).
+    #[serde(
+        default,
+        rename = "dev-dependencies",
+        alias = "dev_dependencies",
+        skip_serializing_if = "BTreeMap::is_empty"
+    )]
+    pub dev_dependencies: BTreeMap<String, Dependency>,
     /// Zero-trust dependency audit policy (`[policy]` or alias `[audit]`).
     #[serde(default, alias = "audit", skip_serializing_if = "AuditPolicy::is_default")]
     pub policy: AuditPolicy,
@@ -736,6 +745,7 @@ impl Manifest {
                 require_proved: true,
             },
             dependencies,
+            dev_dependencies: BTreeMap::new(),
             policy: AuditPolicy::default(),
             workspace: WorkspaceSpec::default(),
         };
@@ -788,6 +798,7 @@ impl Manifest {
                 require_proved: true,
             },
             dependencies: BTreeMap::new(),
+            dev_dependencies: BTreeMap::new(),
             policy: AuditPolicy::default(),
             workspace: WorkspaceSpec::default(),
         }
