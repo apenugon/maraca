@@ -280,7 +280,7 @@ pub fn init_witness_key(path: &Path) -> Result<(String, String)> {
     #[cfg(not(unix))]
     {
         let mut h = Sha256::new();
-        h.update(chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0).to_le_bytes());
+        h.update(jiff::Timestamp::now().as_nanosecond().to_le_bytes());
         h.update(std::process::id().to_le_bytes());
         seed.copy_from_slice(&h.finalize());
     }

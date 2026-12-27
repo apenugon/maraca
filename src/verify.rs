@@ -1170,7 +1170,7 @@ pub fn render_certificate(cert: &Certificate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+    use jiff::Timestamp;
 
     #[test]
     fn detects_proof_holes() {
@@ -1251,7 +1251,7 @@ mod tests {
             tests_passed: 3,
             rattle_version: "0.1.0".into(),
             compiler_sha256: "ab".into(),
-            verified_at: Utc::now().to_rfc3339(),
+            verified_at: Timestamp::now().to_string(),
             build_ok: true,
             test_ok: true,
             proof_tier: "full_spec".into(),

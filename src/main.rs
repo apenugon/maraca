@@ -16,7 +16,7 @@ use std::process::Command as ProcCommand;
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
-use chrono::Utc;
+use jiff::Timestamp;
 use clap::{Parser, Subcommand};
 
 mod archive;
@@ -1503,7 +1503,7 @@ fn cmd_add(
             Some(pinned) => pinned,
             None => {
                 if effective_cooldown > 0 {
-                    let now = Utc::now();
+                    let now = Timestamp::now();
                     let mut sorted = detail.versions.clone();
                     sorted.sort_by(|a, b| {
                         match (semver::Version::parse(&a.version), semver::Version::parse(&b.version)) {
@@ -4026,7 +4026,7 @@ fn cmd_verify(
         tests_passed,
         rattle_version,
         compiler_sha256: compiler_sha,
-        verified_at: Utc::now().to_rfc3339(),
+        verified_at: Timestamp::now().to_string(),
         build_ok,
         test_ok,
         proof_tier: cert_tier,
@@ -4999,7 +4999,7 @@ fn default_verification(m: &Manifest) -> Result<registry::Verification> {
             Some(d) => verify::compiler_sha256(d).unwrap_or_default(),
             None => String::new(),
         },
-        verified_at: Utc::now().to_rfc3339(),
+        verified_at: Timestamp::now().to_string(),
         proof_tier: String::new(),
         proof_tier_label: String::new(),
     })
@@ -5027,7 +5027,7 @@ fn certificate_from_project(
             Some(d) => verify::compiler_sha256(d)?,
             None => String::new(),
         },
-        verified_at: Utc::now().to_rfc3339(),
+        verified_at: Timestamp::now().to_string(),
         proof_tier: String::new(),
         proof_tier_label: String::new(),
     })
@@ -5260,8 +5260,8 @@ fn cmd_witness(
     let cp = reg
         .log_checkpoint()
         .with_context(|| format!("fetching signed checkpoint from {url}"))?;
-    let now = Utc::now();
-    let next = tlog::verify_checkpoint_transition(&cp, prev.as_ref(), &now.to_rfc3339())?;
+    let now = Timestamp::now();
+    let next = tlog::verify_checkpoint_transition(&cp, prev.as_ref(), &now.to_string())?;
 
     if let Some(parent) = state_path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -5272,7 +5272,7 @@ fn cmd_witness(
         .with_context(|| format!("writing witness state {}", state_path.display()))?;
 
     let cosig = match cosign_key {
-        Some(kp) => Some(tlog::cosign_checkpoint(&cp, kp, now.timestamp())?),
+        Some(kp) => Some(tlog::cosign_checkpoint(&cp, kp, now.as_second())?),
         None => None,
     };
 

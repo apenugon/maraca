@@ -854,15 +854,15 @@ pub fn request_github_actions_oidc_jwt(audience: &str) -> Result<String> {
 pub fn cooldown_age_if_blocked(
     published_at: &str,
     cooldown_hours: u64,
-    now: chrono::DateTime<chrono::Utc>,
+    now: jiff::Timestamp,
 ) -> Option<f64> {
     if cooldown_hours == 0 || published_at.trim().is_empty() {
         return None;
     }
-    let Ok(pub_dt) = chrono::DateTime::parse_from_rfc3339(published_at.trim()) else {
+    let Ok(pub_dt) = published_at.trim().parse::<jiff::Timestamp>() else {
         return None;
     };
-    let age_secs = (now - pub_dt.with_timezone(&chrono::Utc)).num_seconds();
+    let age_secs = now.as_second().saturating_sub(pub_dt.as_second());
     let min_secs = (cooldown_hours as i64).saturating_mul(3600);
     if age_secs < min_secs {
         Some((age_secs.max(0) as f64) / 3600.0)
@@ -1058,9 +1058,7 @@ pub(crate) mod tests {
 
     #[test]
     fn cooldown_blocks_recent_and_allows_mature_releases() {
-        let now = chrono::DateTime::parse_from_rfc3339("2026-12-21T12:00:00Z")
-            .unwrap()
-            .with_timezone(&chrono::Utc);
+        let now: jiff::Timestamp = "2026-12-21T12:00:00Z".parse().unwrap();
         // Published 6 hours ago -> blocked by 72h cooldown
         let blocked = cooldown_age_if_blocked("2026-12-21T06:00:00Z", 72, now);
         assert!(blocked.is_some());

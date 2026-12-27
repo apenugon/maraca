@@ -257,7 +257,7 @@ pub fn create_tar_zst(root: &Path, entries: &[&Path]) -> Result<Vec<u8>> {
 /// pure-Rust `ruzstd` + `tar` (zero external `zstd` or `tar` binaries needed).
 pub fn extract_tar_zst(bytes: &[u8], dest: &Path) -> Result<()> {
     fs::create_dir_all(dest).context("creating extraction dir")?;
-    let decoder = ruzstd::StreamingDecoder::new(std::io::Cursor::new(bytes))
+    let decoder = ruzstd::decoding::StreamingDecoder::new(std::io::Cursor::new(bytes))
         .context("initializing pure-Rust zstd decoder")?;
     let mut archive = tar::Archive::new(decoder);
     archive
