@@ -583,19 +583,30 @@ pub fn prove_refinements(
     let mut trivial = 0usize;
     let mut skipped = 0usize;
     let mut proved_fns: BTreeSet<String> = BTreeSet::new();
+    let specs_changed = report.changes.iter().any(|c| c.severity == "changed");
 
     for (fn_name, old_fn) in &old.functions {
         let Some(new_fn) = new.functions.get(fn_name) else {
             continue;
         };
         if old_fn.requires == new_fn.requires && old_fn.ensures == new_fn.ensures {
-            trivial += 1;
-            records.push(RefinementVerdictRecord {
-                fn_name: fn_name.clone(),
-                verdict: RefinementVerdict::TrivialUnchanged,
-                reason: "contract clauses identical".to_string(),
-                obligations: Vec::new(),
-            });
+            if specs_changed {
+                skipped += 1;
+                records.push(RefinementVerdictRecord {
+                    fn_name: fn_name.clone(),
+                    verdict: RefinementVerdict::SkippedExternalSymbols,
+                    reason: "contract clauses textually identical, but package specs/*.antt changed (spec edit not kernel-proved)".to_string(),
+                    obligations: Vec::new(),
+                });
+            } else {
+                trivial += 1;
+                records.push(RefinementVerdictRecord {
+                    fn_name: fn_name.clone(),
+                    verdict: RefinementVerdict::TrivialUnchanged,
+                    reason: "contract clauses identical".to_string(),
+                    obligations: Vec::new(),
+                });
+            }
             continue;
         }
 
@@ -747,7 +758,7 @@ pub fn prove_refinements(
     let mut still_has_weakening = !report.new_vacuous.is_empty() || disproved > 0;
     if !still_has_weakening {
         for c in &mut report.changes {
-            if c.severity == "breaking" {
+            if c.severity == "breaking" || c.severity == "changed" {
                 still_has_weakening = true;
             } else if c.severity == "weakened" {
                 if proved_fns.contains(&c.target) {
@@ -1557,5 +1568,62 @@ pub fn bounded(x: u64) -> u64
             assert_eq!(ref_rep.disproved, 0);
             assert!(!rep.has_weakening, "kernel-proved refinement should clear weakening flag");
         }
+    }
+
+    #[test]
+    fn prove_refinements_blocks_weakened_spec_file_with_identical_ensures() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let old_dir = std::env::temp_dir().join(format!("maraca-diff-spec-old-{}", ts));
+        let new_dir = std::env::temp_dir().join(format!("maraca-diff-spec-new-{}", ts));
+        fs::create_dir_all(old_dir.join("src")).unwrap();
+        fs::create_dir_all(old_dir.join("specs")).unwrap();
+        fs::create_dir_all(new_dir.join("src")).unwrap();
+        fs::create_dir_all(new_dir.join("specs")).unwrap();
+
+        let src = r#"
+#[total]
+pub fn clamp_u32(x: u32, lo: u32, hi: u32) -> u32
+    requires { lo <= hi }
+    ensures { result == clamp_spec x lo hi }
+{
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+"#;
+        fs::write(old_dir.join("src/lib.rt"), src).unwrap();
+        fs::write(new_dir.join("src/lib.rt"), src).unwrap();
+        fs::write(
+            old_dir.join("specs/Lib.antt"),
+            "abbrev pub clamp_spec x lo hi = cond (ltb x lo) lo (cond (ltb hi x) hi x)\n",
+        )
+        .unwrap();
+        fs::write(
+            new_dir.join("specs/Lib.antt"),
+            "abbrev pub clamp_spec x lo hi = cond (ltb hi x) hi x\n",
+        )
+        .unwrap();
+
+        let old_snap = snapshot_package_dir(&old_dir).unwrap();
+        let new_snap = snapshot_package_dir(&new_dir).unwrap();
+        let mut report = diff_snapshots("clamp", "0.1.0", "0.2.0", &old_snap, &new_snap);
+        assert!(report.has_weakening, "plain diff must flag modified spec file");
+
+        prove_refinements(&mut report, &old_snap, &new_snap, None).unwrap();
+        assert!(
+            report.has_weakening,
+            "prove_refinements must keep has_weakening=true when specs/*.antt changed"
+        );
+        let ref_rep = report.refinement.as_ref().unwrap();
+        assert_eq!(ref_rep.trivial, 0, "must not stamp functions as trivial_unchanged when specs changed");
+        assert!(
+            ref_rep.functions.iter().any(|f| f.fn_name == "clamp_u32" && f.verdict == RefinementVerdict::SkippedExternalSymbols),
+            "expected clamp_u32 to be marked SkippedExternalSymbols, got {:?}",
+            ref_rep.functions
+        );
+
+        let _ = fs::remove_dir_all(&old_dir);
+        let _ = fs::remove_dir_all(&new_dir);
     }
 }

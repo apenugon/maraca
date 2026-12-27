@@ -1889,6 +1889,9 @@ fn compile_and_prove_crate(
         "--threads".into(),
         threads.to_string(),
     ];
+    if is_shared && cache.layout.rf_prove_dir.is_some() {
+        t_args.push("--then-typing".into());
+    }
     if with_tests {
         t_args.push("--tests".into());
     }

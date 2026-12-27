@@ -292,6 +292,14 @@ pub fn recheck_with_antt_core(
 
     // `Prim.Axiom.lem` and `Prim.Axiom.ac` are declared in AnTT's built-in stdlib logic
     // (matching upstream `rattle/bootstrap/recheck/recheck.sh`); any other axiom is rejected.
+    // Default `--step-limit` matches upstream `recheck.sh` (`400000000000`) because the
+    // built-in 50M default trips on `Rattle-heap` stdlib proofs; override via
+    // `MARACA_ANTT_STEP_LIMIT` (and optionally `MARACA_ANTT_MEMORY_LIMIT`).
+    let step_limit = std::env::var("MARACA_ANTT_STEP_LIMIT")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "400000000000".to_string());
     let mut cmd = Command::new(&core_bin);
     cmd.args([
         "--kernel",
@@ -300,7 +308,15 @@ pub fn recheck_with_antt_core(
         "nat,char,string",
         "--allow-axioms",
         "Prim.Axiom.lem,Prim.Axiom.ac",
+        "--step-limit",
+        &step_limit,
     ]);
+    if let Ok(mem_limit) = std::env::var("MARACA_ANTT_MEMORY_LIMIT") {
+        let trimmed = mem_limit.trim();
+        if !trimmed.is_empty() {
+            cmd.args(["--memory-limit", trimmed]);
+        }
+    }
     for dir in &inputs {
         cmd.arg(dir);
     }
