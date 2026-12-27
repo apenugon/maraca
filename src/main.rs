@@ -1569,18 +1569,38 @@ fn cmd_add(
 
     let manifest_file = manifest::manifest_save_path(&root);
     let orig_manifest = fs::read_to_string(&manifest_file).ok();
-    m.save(&root)?;
-    // Re-resolve everything so transitive deps land in the lock too.
-    let mut lock = lockfile::LockStore::load(&root)?;
-    let resolution = lock.resolve_all(&root, &mut m)?;
-    // Enforce zero-trust [policy] / [audit] if configured (or default proved gate).
-    if let Err(err) = enforce_workspace_policy(&root, &m, &resolution) {
-        if let Some(prev) = orig_manifest {
+    let restore_manifest = |orig: &Option<String>| {
+        if let Some(prev) = orig {
             let _ = fs::write(&manifest_file, prev);
         }
+    };
+    m.save(&root)?;
+    // Re-resolve everything so transitive deps land in the lock too.
+    // Restore the pre-command manifest on ANY failure (e.g. self-dependency cycle,
+    // missing dep, or policy rejection) so failed `maraca add` never mutates maraca.toml.
+    let mut lock = match lockfile::LockStore::load(&root) {
+        Ok(l) => l,
+        Err(err) => {
+            restore_manifest(&orig_manifest);
+            return Err(err);
+        }
+    };
+    let resolution = match lock.resolve_all(&root, &mut m) {
+        Ok(r) => r,
+        Err(err) => {
+            restore_manifest(&orig_manifest);
+            return Err(err);
+        }
+    };
+    // Enforce zero-trust [policy] / [audit] if configured (or default proved gate).
+    if let Err(err) = enforce_workspace_policy(&root, &m, &resolution) {
+        restore_manifest(&orig_manifest);
         return Err(err);
     }
-    lock.save(&root)?;
+    if let Err(err) = lock.save(&root) {
+        restore_manifest(&orig_manifest);
+        return Err(err);
+    }
     let cached_path = resolution
         .dep_paths()
         .into_iter()
@@ -1753,25 +1773,46 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
             }
         }
     }
-    ensure_workspace(&root, &m, no_gen, regen)?;
-    if let Some(rattle_dir) = toolchain::active_toolchain_dir() {
-        if let Some(rattle_py) = bazel::rattle_arm_script(&rattle_dir) {
-            let sub = if phase == Phase::Build { "build" } else { "verdict" };
-            let target = format!("//:{}", m.seed.effective_crate_name());
-            let status = ProcCommand::new("python3")
-                .arg(&rattle_py)
-                .arg(sub)
-                .arg(&target)
-                .current_dir(&root)
-                .status()
-                .context("running rattle-arm rattle.py")?;
-            if !status.success() {
-                bail!("rattle.py {} {} failed", sub, target);
-            }
-            return Ok(());
+    // Validate lockfile & policy with zero filesystem side effects first.
+    let _ = ensure_workspace_inner(&root, &m, true, false, false)?;
+    let rattle_arm_py = toolchain::active_toolchain_dir()
+        .and_then(|d| bazel::rattle_arm_script(&d));
+    // Preflight Bazel before generating any build files when not using rattle-arm.
+    let bazel_bin = if rattle_arm_py.is_none() {
+        Some(bazel::find_bazel()?)
+    } else {
+        None
+    };
+    let (_res, newly_created) = ensure_workspace_tracking(&root, &m, no_gen, regen, true)?;
+    let cleanup_created = |paths: &[PathBuf]| {
+        for p in paths.iter().rev() {
+            let _ = fs::remove_file(p);
         }
+    };
+    if let Some(rattle_py) = rattle_arm_py {
+        let sub = if phase == Phase::Build { "build" } else { "verdict" };
+        let target = format!("//:{}", m.seed.effective_crate_name());
+        let status = match ProcCommand::new("python3")
+            .arg(&rattle_py)
+            .arg(sub)
+            .arg(&target)
+            .current_dir(&root)
+            .status()
+            .context("running rattle-arm rattle.py")
+        {
+            Ok(s) => s,
+            Err(err) => {
+                cleanup_created(&newly_created);
+                return Err(err);
+            }
+        };
+        if !status.success() {
+            cleanup_created(&newly_created);
+            bail!("rattle.py {} {} failed", sub, target);
+        }
+        return Ok(());
     }
-    let bazel_bin = bazel::find_bazel()?;
+    let bazel_bin = bazel_bin.expect("preflighted bazel_bin");
     let extra_env = bazel::bazel_extra_env();
     let mut cmd = ProcCommand::new(&bazel_bin);
     match phase {
@@ -1789,8 +1830,15 @@ fn cmd_bazel_run(no_gen: bool, regen: bool, recheck_std: bool, phase: Phase) -> 
     for (k, v) in &extra_env {
         cmd.env(k, v);
     }
-    let status = cmd.status().context("running bazel")?;
+    let status = match cmd.status().context("running bazel") {
+        Ok(s) => s,
+        Err(err) => {
+            cleanup_created(&newly_created);
+            return Err(err);
+        }
+    };
     if !status.success() {
+        cleanup_created(&newly_created);
         bail!(
             "bazel {} failed",
             if phase == Phase::Build { "build" } else { "test" }
@@ -1836,9 +1884,15 @@ fn cmd_run(
             }
         }
     }
-    ensure_workspace_inner(&root, &m, no_gen, regen, verbose)?;
+    let _ = ensure_workspace_inner(&root, &m, true, false, false)?;
     let target = format!("//:{}", m.seed.effective_crate_name());
     let bazel_bin = bazel::find_bazel()?;
+    let (_res, newly_created) = ensure_workspace_tracking(&root, &m, no_gen, regen, verbose)?;
+    let cleanup_created = |paths: &[PathBuf]| {
+        for p in paths.iter().rev() {
+            let _ = fs::remove_file(p);
+        }
+    };
     let extra_env = bazel::bazel_extra_env();
 
     // Build the binary target first (silently unless --verbose or build fails).
@@ -1847,9 +1901,15 @@ fn cmd_run(
         build_args.push("--define=checked=off");
     }
     let bazel_str = bazel_bin.to_string_lossy().to_string();
-    let (ok, build_out) =
-        verify::run_stream_capture_env(&root, &bazel_str, &build_args, &extra_env, verbose)?;
+    let (ok, build_out) = match verify::run_stream_capture_env(&root, &bazel_str, &build_args, &extra_env, verbose) {
+        Ok(res) => res,
+        Err(err) => {
+            cleanup_created(&newly_created);
+            return Err(err);
+        }
+    };
     if !ok {
+        cleanup_created(&newly_created);
         if !verbose {
             eprint!("{}", build_out);
         }
@@ -1897,6 +1957,7 @@ fn cmd_run(
 
 /// Resolve dependencies, generate Bazel files, and make sure the lock is fresh.
 /// Shared by build/test/run/verify/publish.
+#[allow(dead_code)]
 fn ensure_workspace(
     root: &Path,
     m: &Manifest,
@@ -2120,6 +2181,17 @@ fn ensure_workspace_inner(
     regen: bool,
     verbose: bool,
 ) -> Result<lockfile::Resolution> {
+    let (res, _created) = ensure_workspace_tracking(root, m, no_gen, regen, verbose)?;
+    Ok(res)
+}
+
+fn ensure_workspace_tracking(
+    root: &Path,
+    m: &Manifest,
+    no_gen: bool,
+    regen: bool,
+    verbose: bool,
+) -> Result<(lockfile::Resolution, Vec<PathBuf>)> {
     let config = registry::Config::load();
     let _registry_url = registry::resolve_registry(None, Some(&config));
     let opts = lockfile::global_resolve_options();
@@ -2132,6 +2204,7 @@ fn ensure_workspace_inner(
     }
     enforce_workspace_policy(root, m, &resolution)?;
 
+    let mut newly_created = Vec::new();
     if !no_gen {
         let rattle_dir = toolchain::active_toolchain_dir().unwrap_or_else(|| PathBuf::from("."));
         if bazel::may_generate(root, regen) {
@@ -2170,7 +2243,8 @@ fn ensure_workspace_inner(
                 no_std: m.seed.no_std,
                 proved: m.seed.proved.unwrap_or(true),
             };
-            let written = bazel::generate(&ctx)?;
+            let (written, created) = bazel::generate_tracking_created(&ctx)?;
+            newly_created = created;
             if verbose {
                 for w in &written {
                     println!("generated {}", w.display());
@@ -2185,7 +2259,7 @@ fn ensure_workspace_inner(
     if !opts.is_locked() {
         lock.save(root)?;
     }
-    Ok(resolution)
+    Ok((resolution, newly_created))
 }
 
 // ---------------------------------------------------------------------------
@@ -2861,6 +2935,22 @@ fn cmd_doc(out_flag: Option<&Path>, html: bool) -> Result<()> {
 fn cmd_plan(json: bool) -> Result<()> {
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
+    let opts = lockfile::global_resolve_options();
+    if opts.is_locked() {
+        // Validate lockfile syntax and checksums identically to `maraca tree --locked`
+        // without mutating `maraca.lock`.
+        if let Ok(m) = Manifest::load(&root) {
+            let mut lock = lockfile::LockStore::load(&root)?;
+            let _ = lock.resolve_all_with_options(&root, &m, opts)?;
+        } else {
+            // Virtual workspace root: still validate any root lockfile and member lockfiles.
+            let _ = lockfile::LockStore::load(&root)?;
+            for member in workspace::load_workspace_ordered(&root)? {
+                let mut lock = lockfile::LockStore::load(&member.dir)?;
+                let _ = lock.resolve_all_with_options(&member.dir, &member.manifest, opts)?;
+            }
+        }
+    }
     let plan = workspace::compute_parallel_plan(&root)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&plan)?);

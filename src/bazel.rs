@@ -572,7 +572,7 @@ pub fn find_bazel() -> Result<PathBuf> {
             }
         }
     }
-    if stub_ld {
+    if stub_ld && !crate::lockfile::global_resolve_options().frozen {
         if skipped_bazelisk {
             eprintln!(
                 "note: skipping Bazelisk on NixOS (generic Bazel binaries cannot run under stub-ld)."
@@ -665,7 +665,9 @@ pub fn render_bazelversion() -> String {
 
 /// Ensure a dependency seed directory has a minimal `MODULE.bazel` (and
 /// `BUILD.bazel` if missing) so Bazel's `local_path_override` can load it as a Bzlmod module.
-pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
+/// Returns the paths that were newly created (never pre-existing user files).
+pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<Vec<PathBuf>> {
+    let mut created = Vec::new();
     let mod_path = dep_dir.join("MODULE.bazel");
     let loaded = crate::manifest::Manifest::load(dep_dir).ok();
     let (version, deps) = match &loaded {
@@ -687,6 +689,7 @@ pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
             out.push_str(&format!("bazel_dep(name = \"{}\")\n", d));
         }
         fs::write(&mod_path, out).with_context(|| format!("writing {}", mod_path.display()))?;
+        created.push(mod_path);
     }
     let build_path = dep_dir.join("BUILD.bazel");
     if !build_path.exists() {
@@ -710,13 +713,16 @@ pub fn ensure_dep_module_bazel(dep_dir: &Path, dep_name: &str) -> Result<()> {
             };
             fs::write(&build_path, render_build_bazel(&ctx))
                 .with_context(|| format!("writing {}", build_path.display()))?;
+            created.push(build_path);
         }
     }
-    Ok(())
+    Ok(created)
 }
 
-/// Write all generated files (only called when [`may_generate`] says yes).
-pub fn generate(ctx: &GenContext<'_>) -> Result<Vec<PathBuf>> {
+/// Write all generated files (only called when [`may_generate`] says yes),
+/// returning `(all_written_root_files, newly_created_files_including_deps)`.
+pub fn generate_tracking_created(ctx: &GenContext<'_>) -> Result<(Vec<PathBuf>, Vec<PathBuf>)> {
+    let mut newly_created = Vec::new();
     for (dep_name, dep_path) in ctx
         .deps
         .iter()
@@ -724,7 +730,9 @@ pub fn generate(ctx: &GenContext<'_>) -> Result<Vec<PathBuf>> {
         .chain(ctx.extra_module_deps.iter())
     {
         if dep_path.is_dir() {
-            let _ = ensure_dep_module_bazel(dep_path, dep_name);
+            if let Ok(dep_created) = ensure_dep_module_bazel(dep_path, dep_name) {
+                newly_created.extend(dep_created);
+            }
         }
     }
     let mut written = Vec::new();
@@ -736,10 +744,27 @@ pub fn generate(ctx: &GenContext<'_>) -> Result<Vec<PathBuf>> {
     ];
     for (name, content) in files {
         let path = ctx.root.join(name);
-        fs::write(&path, content)
-            .with_context(|| format!("writing {}", path.display()))?;
+        let existed = path.exists();
+        if let Err(err) = fs::write(&path, content)
+            .with_context(|| format!("writing {}", path.display()))
+        {
+            for p in newly_created.iter().rev() {
+                let _ = fs::remove_file(p);
+            }
+            return Err(err);
+        }
+        if !existed {
+            newly_created.push(path.clone());
+        }
         written.push(path);
     }
+    Ok((written, newly_created))
+}
+
+/// Write all generated files (only called when [`may_generate`] says yes).
+#[allow(dead_code)]
+pub fn generate(ctx: &GenContext<'_>) -> Result<Vec<PathBuf>> {
+    let (written, _created) = generate_tracking_created(ctx)?;
     Ok(written)
 }
 

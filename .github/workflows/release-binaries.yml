@@ -17,9 +17,18 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust + musl target
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           targets: x86_64-unknown-linux-musl
+
+      - name: Record reproducible build environment
+        run: |
+          uname -a
+          cat /etc/os-release || true
+          rustc --version --verbose
+          cargo --version
+          gcc --version | head -n 2
+          musl-gcc --version | head -n 2 || true
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -30,7 +39,7 @@ jobs:
           CC_x86_64_unknown_linux_musl=musl-gcc cargo build --release --locked --target x86_64-unknown-linux-musl
           cp target/x86_64-unknown-linux-musl/release/maraca maraca-x86_64-linux
           file maraca-x86_64-linux
-          sha256sum maraca-x86_64-linux
+          sha256sum maraca-x86_64-linux | tee maraca-x86_64-linux.sha256
           ./maraca-x86_64-linux --version
           ./maraca-x86_64-linux audit --help >/dev/null
           ./maraca-x86_64-linux mcp --help >/dev/null
@@ -42,7 +51,7 @@ jobs:
           VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           TAG="v${VER}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
-          gh release upload "$TAG" maraca-x86_64-linux --clobber
+          gh release upload "$TAG" maraca-x86_64-linux maraca-x86_64-linux.sha256 --clobber
 
   macos-aarch64:
     name: Build Native maraca-aarch64-darwin
@@ -51,7 +60,15 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Record reproducible build environment
+        run: |
+          uname -a
+          sw_vers || true
+          rustc --version --verbose
+          cargo --version
+          clang --version | head -n 2
 
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
@@ -62,7 +79,7 @@ jobs:
           cargo build --release --locked
           cp target/release/maraca maraca-aarch64-darwin
           file maraca-aarch64-darwin
-          shasum -a 256 maraca-aarch64-darwin
+          shasum -a 256 maraca-aarch64-darwin | tee maraca-aarch64-darwin.sha256
           ./maraca-aarch64-darwin --version
           ./maraca-aarch64-darwin audit --help >/dev/null
           ./maraca-aarch64-darwin mcp --help >/dev/null
@@ -74,4 +91,4 @@ jobs:
           VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
           TAG="v${VER}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
-          gh release upload "$TAG" maraca-aarch64-darwin --clobber
+          gh release upload "$TAG" maraca-aarch64-darwin maraca-aarch64-darwin.sha256 --clobber
