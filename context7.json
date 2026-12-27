@@ -1,0 +1,19 @@
+{
+  "$schema": "https://context7.com/schema/context7.json",
+  "projectTitle": "maraca — Package Manager, Zero-Bazel Native Driver & Verified Registry for Rattle",
+  "description": "Cargo-like package manager, zero-Bazel native compiler/prover driver, verified toolchain manager, and maraca.dev registry (3,370+ formally verified Rattle Seeds, Bazel BCR, cargo-rattle sparse index, MCP server) for Anthropic's Rattle language and AnTT proof assistant.",
+  "folders": [
+    "docs",
+    "skills",
+    "examples"
+  ],
+  "excludeFolders": [
+    "target",
+    ".github"
+  ],
+  "rules": [
+    "Prefer `maraca shake --brief` for fast zero-Bazel incremental builds, AnTT proof checking, Couplet contract audits, and unit tests.",
+    "Pin dependencies reproducibly in `maraca.toml` and `maraca.lock`, and enforce `--locked` or `--frozen` in CI.",
+    "Use `maraca audit --level full_spec` and `maraca diff --prove --fail-on-weakening` to enforce zero axioms, zero proof holes, and non-weakening contracts."
+  ]
+}
