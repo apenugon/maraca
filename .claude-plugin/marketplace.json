@@ -1,0 +1,32 @@
+{
+  "name": "maraca-marketplace",
+  "owner": {
+    "name": "Akul Penugonda",
+    "url": "https://github.com/apenugon"
+  },
+  "metadata": {
+    "description": "Official Claude Code plugin marketplace for maraca and maraca.dev — formally verified Rattle packages, zero-Bazel builds, proof auditing, and AnTT lemma search.",
+    "version": "0.1.16"
+  },
+  "plugins": [
+    {
+      "name": "maraca",
+      "source": "./",
+      "description": "Package manager, zero-Bazel native driver, proof auditor, and maraca.dev MCP registry tools for the Rattle language and AnTT prover.",
+      "version": "0.1.16",
+      "author": {
+        "name": "Akul Penugonda"
+      },
+      "homepage": "https://maraca.dev",
+      "repository": "https://github.com/apenugon/maraca",
+      "license": "Apache-2.0",
+      "keywords": [
+        "rattle",
+        "antt",
+        "formal-verification",
+        "package-manager",
+        "mcp"
+      ]
+    }
+  ]
+}

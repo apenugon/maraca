@@ -1,0 +1,22 @@
+{
+  "name": "maraca",
+  "version": "0.1.16",
+  "description": "Formally verified package manager, zero-Bazel native build driver, proof auditor, and maraca.dev MCP registry integration for Anthropic's Rattle language and AnTT prover.",
+  "author": {
+    "name": "Akul Penugonda",
+    "url": "https://github.com/apenugon"
+  },
+  "homepage": "https://maraca.dev",
+  "repository": "https://github.com/apenugon/maraca",
+  "license": "Apache-2.0",
+  "keywords": [
+    "rattle",
+    "rattle-lang",
+    "antt",
+    "formal-verification",
+    "package-manager",
+    "mcp"
+  ],
+  "mcpServers": "./.mcp.json",
+  "skills": "./skills/"
+}
