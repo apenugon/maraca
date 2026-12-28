@@ -8,6 +8,7 @@
 //!   executables to `<project>/target/maraca/`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -2408,6 +2409,41 @@ pub fn run_native(
     })
 }
 
+/// Bazel-compatible `TEST_TMPDIR` resolution for the native test runner.
+///
+/// Bazel sets `TEST_TMPDIR` for every `bazel test` action and Rattle tests such as
+/// `jtrefry/rattle-framework-api`'s `a_setting_comes_from_the_environment` read it, so
+/// `maraca test` / `maraca publish` must provide it too. When the caller already exported
+/// a non-empty `TEST_TMPDIR` we honour it verbatim (`should_cleanup == false`); when it is
+/// absent or empty we hand back a fresh, uniquely named, writable directory under
+/// `fallback_parent` (`should_cleanup == true`) so the runner owns its removal.
+///
+/// This is intentionally side-effect free apart from creating the directory it returns,
+/// which makes it trivially unit-testable.
+fn resolve_test_tmpdir(
+    existing: Option<&OsStr>,
+    fallback_parent: &Path,
+) -> Result<(PathBuf, bool)> {
+    use std::sync::atomic::AtomicU64;
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    if let Some(value) = existing {
+        if !value.is_empty() {
+            return Ok((PathBuf::from(value), false));
+        }
+    }
+    fs::create_dir_all(fallback_parent)
+        .with_context(|| format!("creating TEST_TMPDIR parent {}", fallback_parent.display()))?;
+    // A unique per-run subdirectory so concurrent/parallel runs never share one dir.
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = fallback_parent.join(format!("test-tmpdir-{}-{}", std::process::id(), seq));
+    fs::create_dir(&dir).with_context(|| format!("creating TEST_TMPDIR {}", dir.display()))?;
+    if !dir.is_dir() {
+        bail!("TEST_TMPDIR {} is not a directory", dir.display());
+    }
+    Ok((dir, true))
+}
+
 fn run_native_tests(
     cache: &NativeCache,
     root: &Path,
@@ -2671,6 +2707,15 @@ fn run_native_tests(
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(30);
 
+    // Bazel-compatible `TEST_TMPDIR`: every Rattle test binary runs with one exported in
+    // its environment. A caller-provided value wins and is never touched; otherwise we
+    // create a dedicated directory per `maraca test` / `maraca publish` run and remove it
+    // (best effort) once the loop is done.
+    let (test_tmpdir, test_tmpdir_owned) = resolve_test_tmpdir(
+        std::env::var_os("TEST_TMPDIR").as_deref(),
+        &out_root.join("tmp"),
+    )?;
+
     let mut passed = 0u32;
     let mut failed = 0u32;
     let mut report = String::new();
@@ -2689,6 +2734,7 @@ fn run_native_tests(
         }
         let mut cmd = Command::new(&harness_bin);
         cmd.arg(id)
+            .env("TEST_TMPDIR", &test_tmpdir)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         #[cfg(target_os = "linux")]
@@ -2774,6 +2820,9 @@ fn run_native_tests(
                 tname, status_code, stderr_txt
             ));
         }
+    }
+    if test_tmpdir_owned {
+        let _ = fs::remove_dir_all(&test_tmpdir);
     }
     let summary = format!("{} passed, {} failed\n", passed, failed);
     let _ = write!(std::io::stdout(), "{}", summary);
@@ -2908,5 +2957,59 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_test_tmpdir_respects_caller_provided_value() {
+        let parent = std::env::temp_dir().join(format!("maraca-tmpdir-respect-{}", std::process::id()));
+        let caller = parent.join("caller-provided");
+        let (path, should_cleanup) =
+            resolve_test_tmpdir(Some(OsStr::new(&caller)), &parent).unwrap();
+        assert_eq!(path, caller);
+        assert!(!should_cleanup, "caller-owned TEST_TMPDIR must never be removed");
+        // Resolving must not create anything: the caller owns the directory.
+        assert!(!parent.exists());
+    }
+
+    #[test]
+    fn resolve_test_tmpdir_creates_writable_dir_when_omitted() {
+        let parent = std::env::temp_dir().join(format!(
+            "maraca-tmpdir-created-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        let (path, should_cleanup) = resolve_test_tmpdir(None, &parent).unwrap();
+        assert!(should_cleanup, "run-owned TEST_TMPDIR must be cleaned up");
+        assert!(path.is_dir(), "{} should exist", path.display());
+        assert!(
+            path.starts_with(&parent),
+            "{} should live under {:?}",
+            path.display(),
+            parent
+        );
+        assert_ne!(path, parent, "the fallback parent itself must not be the tmpdir");
+        let probe = path.join("write-probe");
+        fs::write(&probe, b"rattle").unwrap();
+        assert!(probe.is_file());
+
+        // A second run gets its own directory.
+        let (second, second_cleanup) = resolve_test_tmpdir(None, &parent).unwrap();
+        assert!(second_cleanup);
+        assert_ne!(second, path);
+        let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn resolve_test_tmpdir_treats_empty_value_as_omitted() {
+        let parent = std::env::temp_dir().join(format!(
+            "maraca-tmpdir-empty-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&parent);
+        let (path, should_cleanup) = resolve_test_tmpdir(Some(OsStr::new("")), &parent).unwrap();
+        assert!(should_cleanup);
+        assert!(path.is_dir());
+        assert_ne!(path, PathBuf::from(""));
+        let _ = fs::remove_dir_all(&parent);
     }
 }
