@@ -94,7 +94,16 @@ fn collect_dir_license_files(dir: &Path) -> Vec<(String, PathBuf)> {
 ///    license/notice files from the nearest ancestor that has a license file. Stops without
 ///    picking up external files when `root` is not inside a git repository.
 fn discover_license_files(root: &Path) -> Vec<(String, PathBuf)> {
-    let local = collect_dir_license_files(root);
+    let abs_root = fs::canonicalize(root).unwrap_or_else(|_| {
+        if root.is_absolute() {
+            root.to_path_buf()
+        } else {
+            std::env::current_dir()
+                .map(|cwd| cwd.join(root))
+                .unwrap_or_else(|_| root.to_path_buf())
+        }
+    });
+    let local = collect_dir_license_files(&abs_root);
     if local.iter().any(|(name, _)| is_license_file_name(name)) {
         return local;
     }
@@ -102,7 +111,7 @@ fn discover_license_files(root: &Path) -> Vec<(String, PathBuf)> {
     // Collect ancestors up to the enclosing `.git` directory (inclusive).
     let mut ancestors = Vec::new();
     let mut found_git = false;
-    let mut cur = root.parent();
+    let mut cur = abs_root.parent();
     while let Some(dir) = cur {
         ancestors.push(dir.to_path_buf());
         if dir.join(".git").exists() {
@@ -717,6 +726,32 @@ mod tests {
 
         let _ = fs::remove_dir_all(&repo);
         let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn relative_subcrate_path_bundles_enclosing_git_license() {
+        // Regression test: `maraca publish` passes `Path::new(".")` or a relative path,
+        // where `root.parent()` would otherwise stop at `""` before reaching `.git`.
+        let cwd = std::env::current_dir().unwrap();
+        let rel_dir = PathBuf::from("target")
+            .join(format!("maraca-rel-lic-test-{}", std::process::id()));
+        let abs_repo = cwd.join(&rel_dir);
+        let _ = fs::remove_dir_all(&abs_repo);
+        fs::create_dir_all(abs_repo.join(".git")).unwrap();
+        fs::write(abs_repo.join("LICENSE"), "Apache-2.0 root\n").unwrap();
+
+        let rel_sub = rel_dir.join("sub");
+        fs::create_dir_all(cwd.join(&rel_sub)).unwrap();
+        fs::write(cwd.join(&rel_sub).join("maraca.toml"), "[seed]\nname = \"sub\"\n").unwrap();
+
+        let tarball = create_seed_tarball(&rel_sub, &[Path::new("maraca.toml")]).unwrap();
+        let dest = tmpdir("rel-lic-out");
+        extract_tar_gz(&tarball, &dest).unwrap();
+
+        assert_eq!(fs::read_to_string(dest.join("LICENSE")).unwrap(), "Apache-2.0 root\n");
+
+        let _ = fs::remove_dir_all(&abs_repo);
         let _ = fs::remove_dir_all(&dest);
     }
 }
