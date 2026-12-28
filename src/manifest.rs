@@ -816,6 +816,28 @@ impl Manifest {
 }
 
 /// Validate a parsed manifest for internal consistency.
+/// Pre-flight RFC 0000 (#972 / #978) publish name validation: enforces `1..=64` ASCII
+/// `[a-z0-9_-]`, no leading/trailing `_` or `-`, and no consecutive underscores (with `-`
+/// counted as `_`, reserving `__` for owners and `___` for internal crates).
+pub fn validate_publish_name(name: &str) -> Result<()> {
+    let norm = name.replace('-', "_");
+    if name.is_empty()
+        || name.len() > 64
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+        || norm.starts_with('_')
+        || norm.ends_with('_')
+        || norm.contains("__")
+    {
+        bail!(
+            "invalid publish seed name `{name}`: must match `[a-z0-9_-]+` (1..=64 chars), \
+             with no leading/trailing `_`/`-` or consecutive underscores (RFC 0000)"
+        );
+    }
+    Ok(())
+}
+
 pub fn validate(m: &Manifest) -> Result<()> {
     // Allow a virtual workspace manifest (only `[workspace]`, no `[package]`/`[seed]`).
     if m.seed.name.is_empty() && !m.workspace.members.is_empty() {
@@ -1154,6 +1176,13 @@ edition = "2026"
         assert!(Manifest::from_str(&bad).is_err());
         let badv = GOOD.replace("version = \"0.1.0\"", "version = \"one\"");
         assert!(Manifest::from_str(&badv).is_err());
+        assert!(validate_publish_name("fin_money").is_ok());
+        assert!(validate_publish_name("rattle-tls").is_ok());
+        assert!(validate_publish_name("acme__http").is_err());
+        assert!(validate_publish_name("http___codec").is_err());
+        assert!(validate_publish_name("trailing_").is_err());
+        assert!(validate_publish_name("_leading").is_err());
+        assert!(validate_publish_name("UpperCase").is_err());
     }
 
     #[test]

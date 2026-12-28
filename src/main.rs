@@ -4668,6 +4668,7 @@ fn cmd_publish(
             .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?,
     };
     let m = Manifest::load(&root)?;
+    manifest::validate_publish_name(&m.seed.name)?;
     let desc = m.seed.description.trim();
     let default_placeholder = format!("A verified Rattle {} seed: {}", m.seed.kind.as_str(), m.seed.name);
     if desc.len() < 10 || desc.eq_ignore_ascii_case(&default_placeholder) {
