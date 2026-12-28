@@ -2444,6 +2444,233 @@ fn resolve_test_tmpdir(
     Ok((dir, true))
 }
 
+/// Render the IO test harness source (for tests with `io` clauses).
+/// This mirrors the plain harness but uses `builtin # with_io_tests` and
+/// `fn main() -> u8\n    always io { ⊤ }\n{ ... }`.
+fn render_io_test_harness_source() -> String {
+    String::from(r#"#![dialect(Rust)]
+
+#[macro_use]
+mod protocol;
+
+macro_rules! with_io_tests {
+    ($callback:ident) => { builtin # with_io_tests };
+}
+
+fn main() -> u8
+    always io { ⊤ }
+{
+    with_io_tests!(run_requested)
+}
+"#)
+}
+
+/// Check whether a test harness status code indicates a retry in the IO harness is needed.
+/// This is true when:
+/// - status_code == 52 (NO_SUCH_TEST in plain harness)
+/// - and the test did not time out
+fn needs_io_harness_retry(status_code: u32, timed_out: bool) -> bool {
+    status_code == 52 && !timed_out
+}
+
+/// Build a test harness binary (plain or IO) using platform-specific compile/link logic.
+/// This extracts the common compilation logic for both test harnesses.
+///
+/// # Arguments
+/// * `cache` - Native cache with layout info
+/// * `test_dir` - Directory for intermediate artifacts
+/// * `harness_name` - Crate name for the harness (e.g., "test_harness" or "test_io_harness")
+/// * `harness_rt` - Path to the harness runtime source (plain.rt or io.rt)
+/// * `test_co` - Compiled test crate outputs
+/// * `built` - Built dependencies
+/// * `deps_order` - Dependency ordering
+/// * `compile_log` - Compilation log prefix for error messages
+///
+/// # Returns
+/// `Result<PathBuf, String>` - Path to the built binary on success, error message on failure
+fn build_test_harness_bin(
+    cache: &NativeCache,
+    test_dir: &Path,
+    harness_name: &str,
+    harness_rt: &Path,
+    test_co: &CrateOutputs,
+    built: &BTreeMap<String, CrateOutputs>,
+    deps_order: &[(String, PathBuf, Manifest)],
+    compile_log: &str,
+) -> Result<PathBuf, String> {
+    let harness_rtb = test_dir.join(format!("{}.rtb", harness_name));
+    let harness_rtg = test_dir.join(format!("{}.rtg", harness_name));
+    let harness_bin = test_dir.join(format!("harness_{}", harness_name));
+
+    let hb_args = vec![
+        "bodies".to_string(),
+        "--crate-name".into(),
+        harness_name.to_string(),
+        "--library-crates".into(),
+        STDLIB_NAMES.join(","),
+        "--interface".into(),
+        built["core"].rti.to_string_lossy().into_owned(),
+        "--codegen-interface".into(),
+        built["core"].rtc.to_string_lossy().into_owned(),
+        "--interface".into(),
+        built["std"].rti.to_string_lossy().into_owned(),
+        "--codegen-interface".into(),
+        built["std"].rtc.to_string_lossy().into_owned(),
+        "--interface".into(),
+        test_co.rti.to_string_lossy().into_owned(),
+        "--codegen-interface".into(),
+        test_co.rtc.to_string_lossy().into_owned(),
+        "--output".into(),
+        harness_rtb.to_string_lossy().into_owned(),
+        "--export-output".into(),
+        harness_rtg.to_string_lossy().into_owned(),
+        harness_rt.to_string_lossy().into_owned(),
+    ];
+    let (ok, hb_out) = run_rattle(&cache.layout.rattle_bin, &hb_args)
+        .map_err(|e| format!("{}: test harness bodies spawn failed: {}", compile_log, e))?;
+    if !ok {
+        return Err(format!(
+            "{}\ntest harness bodies failed:\n{}",
+            compile_log, hb_out
+        ));
+    }
+
+    match cache.layout.platform {
+        PlatformKind::LinuxX86_64 => {
+            let harness_rts = test_dir.join(format!("{}.rts", harness_name));
+            let mut ho_args = vec![
+                "object".to_string(),
+                "--crate-name".into(),
+                harness_name.to_string(),
+                "--library-crates".into(),
+                STDLIB_NAMES.join(","),
+                "--output".into(),
+                harness_rts.to_string_lossy().into_owned(),
+                harness_rtb.to_string_lossy().into_owned(),
+            ];
+            for &sn in STDLIB_NAMES {
+                ho_args.push(built[sn].rtg.to_string_lossy().into_owned());
+            }
+            for (dn, _, _) in deps_order {
+                ho_args.push(built[dn].rtg.to_string_lossy().into_owned());
+            }
+            ho_args.push(test_co.rtg.to_string_lossy().into_owned());
+            let (ok, ho_out) = run_rattle(&cache.layout.rattle_bin, &ho_args)
+                .map_err(|e| format!("{}: test harness object spawn failed: {}", compile_log, e))?;
+            if !ok {
+                return Err(format!(
+                    "{}\ntest harness object failed:\n{}",
+                    compile_log, ho_out
+                ));
+            }
+
+            let mut hl_args = vec![
+                "link".to_string(),
+                "--unproved".into(),
+                "--crate-name".into(),
+                harness_name.to_string(),
+                "--library-crates".into(),
+                STDLIB_NAMES.join(","),
+                "--output".into(),
+                harness_bin.to_string_lossy().into_owned(),
+            ];
+            for &sn in STDLIB_NAMES {
+                if let Some(ref rts) = built[sn].rts {
+                    hl_args.push(rts.to_string_lossy().into_owned());
+                }
+            }
+            for (dn, _, _) in deps_order {
+                if let Some(ref rts) = built[dn].rts {
+                    hl_args.push(rts.to_string_lossy().into_owned());
+                }
+            }
+            if let Some(ref rts) = test_co.rts {
+                hl_args.push(rts.to_string_lossy().into_owned());
+            }
+            hl_args.push(harness_rts.to_string_lossy().into_owned());
+            let (ok, h_out) = run_rattle(&cache.layout.rattle_bin, &hl_args)
+                .map_err(|e| format!("{}: test harness link spawn failed: {}", compile_log, e))?;
+            if !ok {
+                return Err(format!(
+                    "{}\ntest harness link failed:\n{}",
+                    compile_log, h_out
+                ));
+            }
+        }
+        PlatformKind::MacosArm64 => {
+            let harness_mir = test_dir.join(format!("{}.mir", harness_name));
+            let hm_args = vec![
+                "mir".to_string(),
+                "--crate-name".into(),
+                harness_name.to_string(),
+                "--library-crates".into(),
+                STDLIB_NAMES.join(","),
+                "--interface".into(),
+                built["core"].rti.to_string_lossy().into_owned(),
+                "--codegen-interface".into(),
+                built["core"].rtc.to_string_lossy().into_owned(),
+                "--interface".into(),
+                built["std"].rti.to_string_lossy().into_owned(),
+                "--codegen-interface".into(),
+                built["std"].rtc.to_string_lossy().into_owned(),
+                "--interface".into(),
+                test_co.rti.to_string_lossy().into_owned(),
+                "--codegen-interface".into(),
+                test_co.rtc.to_string_lossy().into_owned(),
+                "--output".into(),
+                harness_mir.to_string_lossy().into_owned(),
+                harness_rt.to_string_lossy().into_owned(),
+            ];
+            let (ok, hm_out) = run_rattle(&cache.layout.rattle_bin, &hm_args)
+                .map_err(|e| format!("{}: test harness mir spawn failed: {}", compile_log, e))?;
+            if !ok {
+                return Err(format!(
+                    "{}\ntest harness mir failed:\n{}",
+                    compile_log, hm_out
+                ));
+            }
+            let mut mirs: Vec<PathBuf> = Vec::new();
+            for &sn in STDLIB_NAMES {
+                if let Some(ref mir) = built[sn].mir {
+                    mirs.push(mir.clone());
+                }
+            }
+            for (dn, _, _) in deps_order {
+                if let Some(ref mir) = built[dn].mir {
+                    mirs.push(mir.clone());
+                }
+            }
+            if let Some(ref mir) = test_co.mir {
+                mirs.push(mir.clone());
+            }
+            mirs.push(harness_mir);
+            let (ok, h_out) = compile_mir_to_macos_exe(
+                &cache.layout,
+                harness_name,
+                &mirs,
+                None,
+                &harness_bin,
+                false,
+            )
+            .map_err(|e| format!("{}: test harness mirc/clang failed: {}", compile_log, e))?;
+            if !ok {
+                return Err(format!(
+                    "{}\ntest harness mirc/clang failed:\n{}",
+                    compile_log, h_out
+                ));
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&harness_bin, fs::Permissions::from_mode(0o755));
+    }
+
+    Ok(harness_bin)
+}
+
 fn run_native_tests(
     cache: &NativeCache,
     root: &Path,
@@ -2524,175 +2751,17 @@ fn run_native_tests(
         fs::write(&proto, EMBEDDED_HARNESS_PROTOCOL_RT)?;
         plain
     };
-    let harness_rtb = test_dir.join("test_harness.rtb");
-    let harness_rtg = test_dir.join("test_harness.rtg");
-    let harness_bin = test_dir.join("harness");
-
-    let hb_args = vec![
-        "bodies".to_string(),
-        "--crate-name".into(),
-        "test_harness".into(),
-        "--library-crates".into(),
-        STDLIB_NAMES.join(","),
-        "--interface".into(),
-        built["core"].rti.to_string_lossy().into_owned(),
-        "--codegen-interface".into(),
-        built["core"].rtc.to_string_lossy().into_owned(),
-        "--interface".into(),
-        built["std"].rti.to_string_lossy().into_owned(),
-        "--codegen-interface".into(),
-        built["std"].rtc.to_string_lossy().into_owned(),
-        "--interface".into(),
-        test_co.rti.to_string_lossy().into_owned(),
-        "--codegen-interface".into(),
-        test_co.rtc.to_string_lossy().into_owned(),
-        "--output".into(),
-        harness_rtb.to_string_lossy().into_owned(),
-        "--export-output".into(),
-        harness_rtg.to_string_lossy().into_owned(),
-        harness_rt.to_string_lossy().into_owned(),
-    ];
-    let (ok, hb_out) = run_rattle(&cache.layout.rattle_bin, &hb_args)?;
-    if !ok {
-        return Ok((
-            0,
-            1,
-            format!("{}\ntest harness bodies failed:\n{}", compile_log, hb_out),
-        ));
-    }
-
-    match cache.layout.platform {
-        PlatformKind::LinuxX86_64 => {
-            let harness_rts = test_dir.join("test_harness.rts");
-            let mut ho_args = vec![
-                "object".to_string(),
-                "--crate-name".into(),
-                "test_harness".into(),
-                "--library-crates".into(),
-                STDLIB_NAMES.join(","),
-                "--output".into(),
-                harness_rts.to_string_lossy().into_owned(),
-                harness_rtb.to_string_lossy().into_owned(),
-            ];
-            for &sn in STDLIB_NAMES {
-                ho_args.push(built[sn].rtg.to_string_lossy().into_owned());
-            }
-            for (dn, _, _) in deps_order {
-                ho_args.push(built[dn].rtg.to_string_lossy().into_owned());
-            }
-            ho_args.push(test_co.rtg.to_string_lossy().into_owned());
-            let (ok, ho_out) = run_rattle(&cache.layout.rattle_bin, &ho_args)?;
-            if !ok {
-                return Ok((
-                    0,
-                    1,
-                    format!("{}\ntest harness object failed:\n{}", compile_log, ho_out),
-                ));
-            }
-
-            let mut hl_args = vec![
-                "link".to_string(),
-                "--unproved".into(),
-                "--crate-name".into(),
-                "test_harness".into(),
-                "--library-crates".into(),
-                STDLIB_NAMES.join(","),
-                "--output".into(),
-                harness_bin.to_string_lossy().into_owned(),
-            ];
-            for &sn in STDLIB_NAMES {
-                if let Some(ref rts) = built[sn].rts {
-                    hl_args.push(rts.to_string_lossy().into_owned());
-                }
-            }
-            for (dn, _, _) in deps_order {
-                if let Some(ref rts) = built[dn].rts {
-                    hl_args.push(rts.to_string_lossy().into_owned());
-                }
-            }
-            if let Some(ref rts) = test_co.rts {
-                hl_args.push(rts.to_string_lossy().into_owned());
-            }
-            hl_args.push(harness_rts.to_string_lossy().into_owned());
-            let (ok, h_out) = run_rattle(&cache.layout.rattle_bin, &hl_args)?;
-            if !ok {
-                return Ok((
-                    0,
-                    1,
-                    format!("{}\ntest harness link failed:\n{}", compile_log, h_out),
-                ));
-            }
-        }
-        PlatformKind::MacosArm64 => {
-            let harness_mir = test_dir.join("test_harness.mir");
-            let hm_args = vec![
-                "mir".to_string(),
-                "--crate-name".into(),
-                "test_harness".into(),
-                "--library-crates".into(),
-                STDLIB_NAMES.join(","),
-                "--interface".into(),
-                built["core"].rti.to_string_lossy().into_owned(),
-                "--codegen-interface".into(),
-                built["core"].rtc.to_string_lossy().into_owned(),
-                "--interface".into(),
-                built["std"].rti.to_string_lossy().into_owned(),
-                "--codegen-interface".into(),
-                built["std"].rtc.to_string_lossy().into_owned(),
-                "--interface".into(),
-                test_co.rti.to_string_lossy().into_owned(),
-                "--codegen-interface".into(),
-                test_co.rtc.to_string_lossy().into_owned(),
-                "--output".into(),
-                harness_mir.to_string_lossy().into_owned(),
-                harness_rt.to_string_lossy().into_owned(),
-            ];
-            let (ok, hm_out) = run_rattle(&cache.layout.rattle_bin, &hm_args)?;
-            if !ok {
-                return Ok((
-                    0,
-                    1,
-                    format!("{}\ntest harness mir failed:\n{}", compile_log, hm_out),
-                ));
-            }
-            let mut mirs: Vec<PathBuf> = Vec::new();
-            for &sn in STDLIB_NAMES {
-                if let Some(ref mir) = built[sn].mir {
-                    mirs.push(mir.clone());
-                }
-            }
-            for (dn, _, _) in deps_order {
-                if let Some(ref mir) = built[dn].mir {
-                    mirs.push(mir.clone());
-                }
-            }
-            if let Some(ref mir) = test_co.mir {
-                mirs.push(mir.clone());
-            }
-            mirs.push(harness_mir);
-            let (ok, h_out) = compile_mir_to_macos_exe(
-                &cache.layout,
-                "test_harness",
-                &mirs,
-                None,
-                &harness_bin,
-                false,
-            )?;
-            if !ok {
-                return Ok((
-                    0,
-                    1,
-                    format!("{}\ntest harness mirc/clang failed:\n{}", compile_log, h_out),
-                ));
-            }
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&harness_bin, fs::Permissions::from_mode(0o755));
-    }
+    // Error from build_test_harness_bin is already a string, convert to anyhow error
+    let harness_bin = build_test_harness_bin(
+        cache,
+        &test_dir,
+        "test_harness",
+        &harness_rt,
+        &test_co,
+        built,
+        deps_order,
+        &compile_log,
+    ).map_err(anyhow::Error::msg)?;
 
     // 4. Execute each test ID directly in Rust (exact bazel/run_tests.sh protocol)
     //    with a hard per-test memory cap (default 4 GiB RLIMIT_AS on Linux) and
@@ -2715,6 +2784,9 @@ fn run_native_tests(
         std::env::var_os("TEST_TMPDIR").as_deref(),
         &out_root.join("tmp"),
     )?;
+
+    // IO harness will be lazily built on first status 52 retry (zero overhead if no IO tests).
+    let mut io_harness_bin: Option<Result<PathBuf, String>> = None;
 
     let mut passed = 0u32;
     let mut failed = 0u32;
@@ -2791,13 +2863,136 @@ fn run_native_tests(
         #[cfg(not(unix))]
         let status_code = status.code().unwrap_or(1);
 
-        let stderr_txt = if timed_out {
+        let mut stderr_txt = if timed_out {
             format!("timed out after {}s (killed)", timeout_secs)
         } else {
             String::from_utf8_lossy(&stderr_buf).into_owned()
         };
+
+        // Lazy fallback: if plain harness returned 52 (NO_SUCH_TEST), retry in IO harness.
+        let mut final_status_code = status_code;
+        if needs_io_harness_retry(status_code as u32, timed_out) {
+            // Lazily build IO harness on first status 52.
+            if io_harness_bin.is_none() {
+                let bundled_io_harness = cache.layout.rattle_root.join("bazel/harness/with_io.rt");
+                let io_harness_rt = if bundled_io_harness.is_file() {
+                    bundled_io_harness
+                } else {
+                    let hdir = test_dir.join("harness_src");
+                    fs::create_dir_all(&hdir)?;
+                    let io_rt = hdir.join("io.rt");
+                    let proto = hdir.join("protocol.rt");
+                    fs::write(&io_rt, render_io_test_harness_source())?;
+                    // Protocol module is already on disk from plain harness build.
+                    if !proto.is_file() {
+                        fs::write(&proto, EMBEDDED_HARNESS_PROTOCOL_RT)?;
+                    }
+                    io_rt
+                };
+                io_harness_bin = Some(build_test_harness_bin(
+                    cache,
+                    &test_dir,
+                    "test_io_harness",
+                    &io_harness_rt,
+                    &test_co,
+                    built,
+                    deps_order,
+                    &compile_log,
+                ));
+            }
+
+            // Retry with IO harness if we have one.
+            if let Some(Ok(ref io_bin)) = io_harness_bin {
+                let mut io_cmd = Command::new(io_bin);
+                io_cmd.arg(id)
+                    .env("TEST_TMPDIR", &test_tmpdir)
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped());
+                #[cfg(target_os = "linux")]
+                if mem_limit_mb > 0 {
+                    use std::os::unix::process::CommandExt;
+                    let bytes = mem_limit_mb.saturating_mul(1024 * 1024);
+                    // SAFETY: setrlimit is async-signal-safe and only mutates the child's
+                    // address-space limit between fork and exec.
+                    unsafe {
+                        io_cmd.pre_exec(move || {
+                            #[repr(C)]
+                            struct RLimit {
+                                rlim_cur: u64,
+                                rlim_max: u64,
+                            }
+                            extern "C" {
+                                fn setrlimit(resource: i32, rlim: *const RLimit) -> i32;
+                            }
+                            const RLIMIT_AS: i32 = 9;
+                            let lim = RLimit {
+                                rlim_cur: bytes,
+                                rlim_max: bytes,
+                            };
+                            let _ = setrlimit(RLIMIT_AS, &lim);
+                            Ok(())
+                        });
+                    }
+                }
+                let mut io_child = io_cmd.spawn()?;
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+                let mut io_timed_out = false;
+                let io_status = loop {
+                    if let Some(st) = io_child.try_wait()? {
+                        break st;
+                    }
+                    if timeout_secs > 0 && std::time::Instant::now() >= deadline {
+                        io_timed_out = true;
+                        let _ = io_child.kill();
+                        break io_child.wait()?;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                };
+                let mut io_stderr_buf = Vec::new();
+                if let Some(mut se) = io_child.stderr.take() {
+                    let _ = std::io::Read::read_to_end(&mut se, &mut io_stderr_buf);
+                }
+                #[cfg(unix)]
+                let io_status_code = {
+                    use std::os::unix::process::ExitStatusExt;
+                    io_status
+                        .code()
+                        .unwrap_or_else(|| 128 + io_status.signal().unwrap_or(0))
+                };
+                #[cfg(not(unix))]
+                let io_status_code = io_status.code().unwrap_or(1);
+
+                if io_timed_out {
+                    stderr_txt = format!("timed out after {}s (killed)", timeout_secs);
+                } else {
+                    let mut combined = stderr_txt;
+                    let io_stderr = String::from_utf8_lossy(&io_stderr_buf).into_owned();
+                    if !io_stderr.trim().is_empty() {
+                        if !combined.trim().is_empty() {
+                            combined.push_str("\n");
+                        }
+                        combined.push_str(&io_stderr);
+                    }
+                    stderr_txt = combined;
+                }
+                final_status_code = io_status_code;
+                timed_out = io_timed_out;
+            } else {
+                // IO harness compilation failed; append diagnostic.
+                if let Some(Err(ref err)) = io_harness_bin {
+                    if !stderr_txt.trim().is_empty() {
+                        stderr_txt.push_str("\n");
+                    }
+                    stderr_txt.push_str(&format!(
+                        "IO harness build failed: {}\n(Try building IO harness manually: build_test_harness_bin with test_io_harness)",
+                        err
+                    ));
+                }
+            }
+        }
+
         let ok_test = !timed_out
-            && match (expected, status_code) {
+            && match (expected, final_status_code) {
                 ("", 50) => true,
                 ("panics", 132) => true,
                 _ => false,
@@ -2812,12 +3007,12 @@ fn run_native_tests(
                 std::io::stderr(),
                 "FAILED  {} (status {}): {}",
                 tname,
-                status_code,
+                final_status_code,
                 stderr_txt.trim()
             );
             report.push_str(&format!(
                 "FAILED  {} (status {})\n{}\n",
-                tname, status_code, stderr_txt
+                tname, final_status_code, stderr_txt
             ));
         }
     }
@@ -3011,5 +3206,54 @@ mod tests {
         assert!(path.is_dir());
         assert_ne!(path, PathBuf::from(""));
         let _ = fs::remove_dir_all(&parent);
+    }
+
+    #[test]
+    fn render_io_test_harness_source_contains_required_patterns() {
+        let src = render_io_test_harness_source();
+        assert!(
+            src.contains("builtin # with_io_tests"),
+            "IO harness must use builtin # with_io_tests"
+        );
+        assert!(
+            src.contains("always io"),
+            "IO harness main must have `always io` annotation"
+        );
+        assert!(
+            src.contains("⊤"),
+            "IO harness main must use ⊤ (top effect)"
+        );
+        // Verify the protocol macro is imported.
+        assert!(
+            src.contains("mod protocol"),
+            "IO harness must import protocol module"
+        );
+        // Verify exit code constants exist (via protocol import).
+        assert!(
+            src.contains("run_requested"),
+            "IO harness must call run_requested"
+        );
+    }
+
+    #[test]
+    fn needs_io_harness_retry_condition_logic() {
+        // Status 52 (NO_SUCH_TEST) without timeout should trigger retry.
+        assert!(needs_io_harness_retry(52, false));
+        
+        // Status 50 (PASSED) should not trigger retry.
+        assert!(!needs_io_harness_retry(50, false));
+        
+        // Status 51 (RETURNED_AN_ERROR) should not trigger retry.
+        assert!(!needs_io_harness_retry(51, false));
+        
+        // Status 132 (SIGILL) should not trigger retry.
+        assert!(!needs_io_harness_retry(132, false));
+        
+        // Status 52 WITH timeout should not trigger retry.
+        assert!(!needs_io_harness_retry(52, true));
+        
+        // Other statuses should not trigger retry.
+        assert!(!needs_io_harness_retry(0, false));
+        assert!(!needs_io_harness_retry(1, false));
     }
 }
