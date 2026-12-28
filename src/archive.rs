@@ -49,28 +49,116 @@ fn excluded(rel: &Path) -> bool {
     }
 }
 
+/// Returns `true` if `file_name` is a standard license file (`LICENSE*`, `LICENCE*`, `COPYING*`).
+fn is_license_file_name(file_name: &str) -> bool {
+    let lower = file_name.to_ascii_lowercase();
+    lower.starts_with("license") || lower.starts_with("licence") || lower.starts_with("copying")
+}
+
+/// Returns `true` if `file_name` is a license or legal notice file (`LICENSE*`, `LICENCE*`,
+/// `COPYING*`, or `NOTICE*`).
+fn is_license_or_notice_file_name(file_name: &str) -> bool {
+    is_license_file_name(file_name) || file_name.to_ascii_lowercase().starts_with("notice")
+}
+
+/// Collect regular (non-symlink) top-level license/notice files in `dir`, sorted by file name.
+fn collect_dir_license_files(dir: &Path) -> Vec<(String, PathBuf)> {
+    let entries = match fs::read_dir(dir) {
+        Ok(rd) => rd,
+        Err(_) => return Vec::new(),
+    };
+    let mut found = Vec::new();
+    for entry in entries.flatten() {
+        let name = match entry.file_name().into_string() {
+            Ok(s) => s,
+            Err(_) => continue,
+        };
+        if !is_license_or_notice_file_name(&name) {
+            continue;
+        }
+        let path = entry.path();
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.is_file() {
+                found.push((name, path));
+            }
+        }
+    }
+    found.sort_by(|a, b| a.0.cmp(&b.0));
+    found
+}
+
+/// Discover license/notice files to bundle at the archive root:
+/// 1. Include any regular `LICENSE*`/`LICENCE*`/`COPYING*`/`NOTICE*` files in `root` itself.
+/// 2. If `root` contains no local license file (`LICENSE*`/`LICENCE*`/`COPYING*`), walk up
+///    ancestor directories up to and including the enclosing `.git` root (if any) and return
+///    license/notice files from the nearest ancestor that has a license file. Stops without
+///    picking up external files when `root` is not inside a git repository.
+fn discover_license_files(root: &Path) -> Vec<(String, PathBuf)> {
+    let local = collect_dir_license_files(root);
+    if local.iter().any(|(name, _)| is_license_file_name(name)) {
+        return local;
+    }
+
+    // Collect ancestors up to the enclosing `.git` directory (inclusive).
+    let mut ancestors = Vec::new();
+    let mut found_git = false;
+    let mut cur = root.parent();
+    while let Some(dir) = cur {
+        ancestors.push(dir.to_path_buf());
+        if dir.join(".git").exists() {
+            found_git = true;
+            break;
+        }
+        cur = dir.parent();
+    }
+    if !found_git {
+        return local;
+    }
+
+    let mut merged: std::collections::BTreeMap<String, PathBuf> = local.into_iter().collect();
+    for anc in ancestors {
+        let files = collect_dir_license_files(&anc);
+        if files.iter().any(|(name, _)| is_license_file_name(name)) {
+            for (name, path) in files {
+                merged.entry(name).or_insert(path);
+            }
+            break;
+        }
+    }
+    merged.into_iter().collect()
+}
+
 /// `files`: repository-relative paths to include (files or directories).
-/// Directories are walked recursively with [`excluded`] applied. The archive
-/// stores entries relative to `root` (i.e. top-level names like `maraca.toml`)
-/// in canonical sorted order with zeroed `mtime`/`uid`/`gid`/owner metadata
-/// and a zeroed gzip header timestamp so identical source trees produce
-/// bit-for-bit identical `.tar.gz` archives across machines and runs.
+/// Directories are walked recursively with [`excluded`] applied. Top-level
+/// `LICENSE*`/`LICENCE*`/`COPYING*`/`NOTICE*` files in `root` (or, for
+/// sub-crates inside a git monorepo, from the nearest ancestor up to the
+/// `.git` root when `root` has no local license file) are bundled at the
+/// archive root automatically. The archive stores entries relative to `root`
+/// (i.e. top-level names like `maraca.toml`) in canonical sorted order with
+/// zeroed `mtime`/`uid`/`gid`/owner metadata and a zeroed gzip header timestamp
+/// so identical source trees produce bit-for-bit identical `.tar.gz` archives
+/// across machines and runs.
 pub fn create_seed_tarball(root: &Path, files: &[&Path]) -> Result<Vec<u8>> {
     let encoder = GzBuilder::new()
         .mtime(0)
         .write(Vec::new(), Compression::default());
     let mut tar = tar::Builder::new(encoder);
-    let mut included: Vec<_> = files.to_vec();
-    // De-duplicate & sort for deterministic archives.
-    included.sort();
-    included.dedup();
-    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
-    for rel in included {
+
+    let mut entries: std::collections::BTreeMap<PathBuf, PathBuf> =
+        std::collections::BTreeMap::new();
+    for &rel in files {
         let abs = root.join(rel);
-        if !abs.exists() {
-            continue; // optional file
+        if abs.exists() {
+            entries.insert(rel.to_path_buf(), abs);
         }
-        add_path(&mut tar, root, &abs, rel, &mut seen)?;
+    }
+    for (name, abs) in discover_license_files(root) {
+        entries.entry(PathBuf::from(name)).or_insert(abs);
+    }
+
+    let mut seen: std::collections::BTreeSet<PathBuf> = std::collections::BTreeSet::new();
+    for (rel, abs) in entries {
+        add_path(&mut tar, root, &abs, &rel, &mut seen)?;
     }
     let encoder = tar
         .into_inner()
@@ -526,5 +614,109 @@ mod tests {
             b"MZ-rattle"
         );
         let _ = fs::remove_dir_all(&dest_zip);
+    }
+
+    #[test]
+    fn subcrate_bundles_parent_git_repo_license_and_notice_files() {
+        let repo = tmpdir("monorepo-lic");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("LICENSE-MIT"), "MIT text\n").unwrap();
+        fs::write(repo.join("LICENSE-APACHE"), "Apache text\n").unwrap();
+        fs::write(repo.join("NOTICE"), "Notice text\n").unwrap();
+
+        let sub = repo.join("crates/cascabel_core");
+        fs::create_dir_all(sub.join("src")).unwrap();
+        fs::write(sub.join("maraca.toml"), "[seed]\nname = \"cascabel_core\"\n").unwrap();
+        fs::write(sub.join("src/lib.rt"), "pub fn id(x: i32) -> i32 { x }\n").unwrap();
+
+        let tarball = create_seed_tarball(
+            &sub,
+            &[Path::new("maraca.toml"), Path::new("src"), Path::new("LICENSE")],
+        )
+        .unwrap();
+        let dest = tmpdir("monorepo-lic-out");
+        extract_tar_gz(&tarball, &dest).unwrap();
+
+        assert_eq!(fs::read_to_string(dest.join("LICENSE-MIT")).unwrap(), "MIT text\n");
+        assert_eq!(fs::read_to_string(dest.join("LICENSE-APACHE")).unwrap(), "Apache text\n");
+        assert_eq!(fs::read_to_string(dest.join("NOTICE")).unwrap(), "Notice text\n");
+        assert!(dest.join("src/lib.rt").is_file());
+
+        // Deterministic bit-for-bit check.
+        let tarball2 = create_seed_tarball(
+            &sub,
+            &[Path::new("maraca.toml"), Path::new("src"), Path::new("LICENSE")],
+        )
+        .unwrap();
+        assert_eq!(tarball, tarball2);
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn crate_local_license_prevents_parent_override() {
+        let repo = tmpdir("local-lic");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        fs::write(repo.join("LICENSE-APACHE"), "Parent Apache\n").unwrap();
+
+        let sub = repo.join("crates/sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("maraca.toml"), "[seed]\nname = \"sub\"\n").unwrap();
+        fs::write(sub.join("LICENSE-MIT"), "Local MIT\n").unwrap();
+
+        let tarball = create_seed_tarball(&sub, &[Path::new("maraca.toml")]).unwrap();
+        let dest = tmpdir("local-lic-out");
+        extract_tar_gz(&tarball, &dest).unwrap();
+
+        assert_eq!(fs::read_to_string(dest.join("LICENSE-MIT")).unwrap(), "Local MIT\n");
+        assert!(!dest.join("LICENSE-APACHE").exists());
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[test]
+    fn non_git_ancestor_license_is_not_bundled() {
+        let parent = tmpdir("non-git-lic");
+        fs::write(parent.join("LICENSE"), "Unrelated parent license\n").unwrap();
+
+        let sub = parent.join("standalone");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("maraca.toml"), "[seed]\nname = \"standalone\"\n").unwrap();
+
+        let tarball = create_seed_tarball(&sub, &[Path::new("maraca.toml")]).unwrap();
+        let dest = tmpdir("non-git-lic-out");
+        extract_tar_gz(&tarball, &dest).unwrap();
+
+        assert!(!dest.join("LICENSE").exists());
+
+        let _ = fs::remove_dir_all(&parent);
+        let _ = fs::remove_dir_all(&dest);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_parent_license_is_skipped() {
+        use std::os::unix::fs::symlink;
+        let repo = tmpdir("symlink-lic");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+        let outside = tmpdir("outside-secret");
+        fs::write(outside.join("secret.txt"), "do not include\n").unwrap();
+        symlink(outside.join("secret.txt"), repo.join("LICENSE")).unwrap();
+
+        let sub = repo.join("sub");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("maraca.toml"), "[seed]\nname = \"sub\"\n").unwrap();
+
+        let tarball = create_seed_tarball(&sub, &[Path::new("maraca.toml")]).unwrap();
+        let dest = tmpdir("symlink-lic-out");
+        extract_tar_gz(&tarball, &dest).unwrap();
+
+        assert!(!dest.join("LICENSE").exists());
+
+        let _ = fs::remove_dir_all(&repo);
+        let _ = fs::remove_dir_all(&outside);
+        let _ = fs::remove_dir_all(&dest);
     }
 }
