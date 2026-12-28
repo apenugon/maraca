@@ -13,7 +13,16 @@ use serde_json::{json, Value};
 
 use crate::{diff, docgen, lemmas, lockfile, manifest, registry, workspace};
 
-const PROTOCOL_VERSION: &str = "2024-11-05";
+// Ordered newest-first; index 0 is the default negotiated version.
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
+
+/// Negotiate the MCP protocol version: echo back any supported client version,
+/// otherwise return the newest supported version (`2025-03-26`).
+pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static str {
+    client_requested
+        .and_then(|req| SUPPORTED_PROTOCOL_VERSIONS.iter().copied().find(|&v| v == req))
+        .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
+}
 
 /// Run the stdio MCP server loop until EOF.
 pub fn run_stdio() -> Result<()> {
@@ -70,14 +79,21 @@ pub fn handle_request(req: &Value) -> Option<Value> {
     let id = id.unwrap();
 
     let result = match method {
-        "initialize" => Ok(json!({
-            "protocolVersion": PROTOCOL_VERSION,
-            "capabilities": { "tools": {} },
-            "serverInfo": {
-                "name": "maraca",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        })),
+        "initialize" => {
+            let client_version = req
+                .get("params")
+                .and_then(|p| p.get("protocolVersion"))
+                .and_then(|v| v.as_str());
+            let negotiated = negotiate_protocol_version(client_version);
+            Ok(json!({
+                "protocolVersion": negotiated,
+                "capabilities": { "tools": {} },
+                "serverInfo": {
+                    "name": "maraca",
+                    "version": env!("CARGO_PKG_VERSION")
+                }
+            }))
+        }
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tool_definitions() })),
         "tools/call" => {
@@ -594,5 +610,13 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_lemmas"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_impact"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_verify_log"));
+    }
+
+    #[test]
+    fn test_negotiate_protocol_version() {
+        assert_eq!(negotiate_protocol_version(Some("2025-03-26")), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2024-11-05")), "2024-11-05");
+        assert_eq!(negotiate_protocol_version(None), "2025-03-26");
+        assert_eq!(negotiate_protocol_version(Some("2026-01-01")), "2025-03-26");
     }
 }
