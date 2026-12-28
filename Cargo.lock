@@ -652,7 +652,7 @@ dependencies = [
 
 [[package]]
 name = "maraca"
-version = "0.1.17"
+version = "0.1.18"
 dependencies = [
  "anyhow",
  "base64",
