@@ -1576,6 +1576,7 @@ mod tests {
         let base = std::env::temp_dir().join(format!("maraca-mcp-test-path-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base.join("subdir")).unwrap();
+        let canon_base = base.canonicalize().unwrap();
 
         // None/empty returns base.
         let none_result = resolve_contained_path_with_override(&base, None, false).unwrap();
@@ -1584,14 +1585,14 @@ mod tests {
         let empty_result = resolve_contained_path_with_override(&base, Some(""), false).unwrap();
         assert_eq!(empty_result, base);
 
-        // Subdirectory within base is allowed.
+        // Subdirectory within base is allowed (compare against canonicalized base for macOS /private/var & Windows \\?\).
         let subdir_result = resolve_contained_path_with_override(&base, Some("subdir"), false).unwrap();
-        assert!(subdir_result.starts_with(&base));
+        assert!(subdir_result.starts_with(&canon_base));
         assert!(subdir_result.ends_with("subdir"));
 
         // Relative path within base is allowed.
         let rel_result = resolve_contained_path_with_override(&base, Some("subdir/nested/file.txt"), false).unwrap();
-        assert!(rel_result.starts_with(&base));
+        assert!(rel_result.starts_with(&canon_base));
 
         // Traversal outside base is rejected (both direct and nested non-existent `subdir/../../outside`).
         for bad in ["../outside", "subdir/../../outside"] {
