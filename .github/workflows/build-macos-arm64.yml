@@ -13,19 +13,21 @@ on:
           - "true"
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-macos-arm64:
     runs-on: macos-15
     timeout-minutes: 120
+    permissions:
+      contents: write
     env:
       RATTLE_ARM_COMMIT: bdc907ac5709e78d436aec0720736a4be6576581
       TOOLCHAIN_VERSION: "0.1.0"
       MACOSX_DEPLOYMENT_TARGET: "14.4"
     steps:
       - name: Checkout maraca
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Verify Apple Silicon host & install CI-only packaging tools
         run: |

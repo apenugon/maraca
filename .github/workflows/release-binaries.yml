@@ -4,20 +4,24 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   linux-x86_64:
     name: Build Static maraca-x86_64-linux (musl)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install musl-tools
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Install Rust + musl target
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
         with:
           targets: x86_64-unknown-linux-musl
 
@@ -31,7 +35,7 @@ jobs:
           musl-gcc --version | head -n 2 || true
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test & build static musl binary
         run: |
@@ -53,14 +57,23 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
           gh release upload "$TAG" maraca-x86_64-linux maraca-x86_64-linux.sha256 --clobber
 
+      - name: Attest SLSA Build Provenance (Linux)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: maraca-x86_64-linux
+
   macos-aarch64:
     name: Build Native maraca-aarch64-darwin
     runs-on: macos-15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - name: Record reproducible build environment
         run: |
@@ -71,7 +84,7 @@ jobs:
           clang --version | head -n 2
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test & build native arm64 binary
         run: |
@@ -93,14 +106,23 @@ jobs:
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
           gh release upload "$TAG" maraca-aarch64-darwin maraca-aarch64-darwin.sha256 --clobber
 
+      - name: Attest SLSA Build Provenance (macOS)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: maraca-aarch64-darwin
+
   windows-x86_64:
     name: Build Native maraca-x86_64-windows
     runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@1.100.1
+        uses: dtolnay/rust-toolchain@be52e43a62bf64eb2a436df752ae83cd2f34e88b # 1.100.1
 
       - name: Record reproducible build environment
         shell: pwsh
@@ -109,7 +131,7 @@ jobs:
           cargo --version
 
       - name: Cache Cargo artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Test & build native windows binary
         shell: pwsh
@@ -139,4 +161,9 @@ jobs:
           $TAG = "v$VER"
           gh release view $TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $TAG --title "maraca $TAG" --notes "Static Linux x86-64 (musl), native Apple Silicon macOS, and native Windows x86-64 binaries for maraca $TAG." }
           gh release upload $TAG maraca-x86_64-windows.exe maraca-x86_64-windows.exe.sha256 --clobber
+
+      - name: Attest SLSA Build Provenance (Windows)
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: maraca-x86_64-windows.exe
 

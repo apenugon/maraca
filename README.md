@@ -14,6 +14,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/apenugon/maraca?style=social)](https://github.com/apenugon/maraca/stargazers)
 [![CI](https://github.com/apenugon/maraca/actions/workflows/ci.yml/badge.svg)](https://github.com/apenugon/maraca/actions/workflows/ci.yml)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/apenugon/maraca/badge)](https://scorecard.dev/viewer/?uri=github.com/apenugon/maraca)
 [![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-apenugon-maraca-80750ae5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-apenugon-maraca-80750ae5)
 
 <p>
