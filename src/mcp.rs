@@ -280,6 +280,18 @@ fn tool_definitions() -> Value {
             }
         },
         {
+            "name": "maraca_check_advisories",
+            "description": "Check OSV 1.6.0-compatible Security Advisories for Rattle Seeds. Pass `seed` for one package; omit it to list every active advisory across the registry. Answers 'is this verified package safe to adopt or upgrade?' with machine-readable records and a plain-language summary.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "seed": { "type": "string", "description": "Optional exact package name (e.g. sha256, brotli). Omit to list every active advisory." },
+                    "severity": { "type": "string", "enum": ["critical", "high", "medium", "low", "informational"], "description": "Optional severity filter" },
+                    "registry": { "type": "string", "description": "Optional registry base URL (defaults to the configured registry)" }
+                }
+            }
+        },
+        {
             "name": "maraca_verify_log",
             "description": "Cryptographically verify the maraca.dev Ed25519 transparency log checkpoint, or verify an RFC 6962 SHA-256 Merkle inclusion proof for a specific `name` + `version`.",
             "inputSchema": {
@@ -297,6 +309,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
     let config = registry::Config::load();
     let reg_url = registry::resolve_registry(None, Some(&config));
     let reg = registry::Registry::new(&reg_url, config.token.clone());
+
+    /// Registry override for tools that only talk HTTP: `registry` argument >
+    /// configured registry. Returns a client bound to that base URL.
+    fn registry_for(args: &Value, config: &registry::Config) -> registry::Registry {
+        let url =
+            registry::resolve_registry(args.get("registry").and_then(|v| v.as_str()), Some(config));
+        registry::Registry::new(&url, config.token.clone())
+    }
 
     match name {
         "maraca_search" => {
@@ -538,6 +558,31 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let report = workspace::compute_impact(&root, &members)?;
             Ok(serde_json::to_value(report)?)
         }
+        "maraca_check_advisories" => {
+            let target = registry_for(args, &config);
+            let seed = args
+                .get("seed")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let severity = args
+                .get("severity")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Some(sev) = severity {
+                if !matches!(
+                    sev,
+                    "critical" | "high" | "medium" | "low" | "informational"
+                ) {
+                    anyhow::bail!(
+                        "invalid severity `{}`: expected one of critical, high, medium, low, informational",
+                        sev
+                    );
+                }
+            }
+            target.list_advisories(seed, severity)
+        }
         "maraca_verify_log" => {
             let pkg = args.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
             let ver = args.get("version").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -609,7 +654,143 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_tree"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_lemmas"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_impact"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_check_advisories"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_verify_log"));
+    }
+
+    #[test]
+    fn mcp_check_advisories_tool_schema() {
+        let defs = tool_definitions();
+        let adv = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "maraca_check_advisories")
+            .expect("maraca_check_advisories advertised in tools/list");
+
+        // Valid JSON Schema object shape, like every other tool in the list.
+        let schema = &adv["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props["seed"]["type"], "string");
+        assert_eq!(props["severity"]["type"], "string");
+        assert_eq!(props["registry"]["type"], "string");
+        assert_eq!(
+            props["severity"]["enum"],
+            serde_json::json!(["critical", "high", "medium", "low", "informational"])
+        );
+        // All parameters are optional.
+        assert!(schema.get("required").is_none());
+        assert!(adv["description"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("Advisories"));
+
+        // Dispatch accepts an empty/override argument object offline without hitting
+        // the live internet (connection refused returns a tool error, not unknown tool).
+        let resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 9,
+            "method": "tools/call",
+            "params": {
+                "name": "maraca_check_advisories",
+                "arguments": { "registry": "http://127.0.0.1:1" }
+            }
+        }))
+        .expect("response for tools/call");
+        assert_eq!(resp["id"], 9);
+        assert_eq!(resp["result"]["content"][0]["type"], "text");
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(!text.contains("unknown tool"), "unexpected dispatch error: {text}");
+
+        // An unsupported severity is rejected before any HTTP call.
+        let bad = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "maraca_check_advisories",
+                "arguments": { "severity": "apocalyptic" }
+            }
+        }))
+        .expect("response for invalid severity");
+        assert_eq!(bad["result"]["isError"], true);
+        assert!(bad["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("invalid severity"));
+    }
+
+    /// Advisory report shaping is pure: severity rollups, hosted-shape aliases,
+    /// and the plain-language summary must be right without touching the network.
+    #[test]
+    fn advisory_report_counts_severity_and_writes_summary() {
+        let advisories = vec![
+            serde_json::json!({
+                "id": "MARACA-2026-0002",
+                "severity": "critical",
+                "status": "active",
+                "affected_versions": "<0.2.0",
+                "patched_versions": ">=0.2.0",
+                "summary": "Overflow in interest math",
+            }),
+            serde_json::json!({
+                "id": "MARACA-2026-0003",
+                "severity": "low",
+                "status": "active",
+                "summary": "Cosmetic",
+            }),
+        ];
+        let out = registry::advisory_report_for_test(
+            "seed",
+            Some("fin_money"),
+            Some("https://example.test".to_string()),
+            None,
+            advisories,
+            "https://example.test/api/v1/seeds/fin_money/advisories".to_string(),
+        );
+        assert_eq!(out["schema"], "osv-maraca-v1");
+        assert_eq!(out["scope"], "seed");
+        assert_eq!(out["seed"], "fin_money");
+        assert_eq!(out["seed_url"], "https://example.test/seeds/fin_money");
+        assert_eq!(out["total_active"], 2);
+        assert_eq!(out["total"], 2);
+        assert_eq!(out["returned"], 2);
+        assert_eq!(out["withdrawn_count"], 0);
+        assert_eq!(out["include_withdrawn"], false);
+
+        let counts = out["active_severities"]["counts"].as_array().unwrap();
+        assert_eq!(counts.len(), 2);
+        assert_eq!(counts[0]["severity"], "critical");
+        assert_eq!(counts[0]["count"], 1);
+        assert_eq!(counts[1]["severity"], "low");
+        assert_eq!(counts[1]["count"], 1);
+
+        let summary = out["summary"].as_str().unwrap();
+        assert!(summary.contains("2 active advisory(ies)"), "{}", summary);
+        assert!(summary.contains("fin_money"), "{}", summary);
+        assert!(summary.contains("MARACA-2026-0002"), "{}", summary);
+        assert!(summary.contains("critical"), "{}", summary);
+
+        // Empty result: friendly "safe to adopt" wording and empty counts.
+        let clean = registry::advisory_report_for_test(
+            "registry-wide",
+            None,
+            Some("https://example.test".to_string()),
+            Some("critical"),
+            Vec::new(),
+            "https://example.test/api/v1/advisories?severity=critical".to_string(),
+        );
+        assert_eq!(clean["scope"], "registry-wide");
+        assert_eq!(clean["seed"], Value::Null);
+        assert_eq!(clean["total_active"], 0);
+        assert_eq!(clean["active_severities"]["counts"], serde_json::json!([]));
+        // Registry-wide shape carries no per-seed aliases.
+        assert!(clean.get("seed_url").is_none());
+        assert!(clean.get("withdrawn_count").is_none());
+        let s = clean["summary"].as_str().unwrap();
+        assert!(s.contains("No active advisories"), "{}", s);
+        assert!(s.contains("`critical`"), "{}", s);
     }
 
     #[test]

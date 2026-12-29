@@ -9,6 +9,7 @@ use std::path::PathBuf;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 pub const DEFAULT_REGISTRY: &str = "https://maraca.dev";
 
@@ -250,6 +251,236 @@ pub struct SeedAdvisoryResponse {
     pub advisories: Vec<SeedAdvisory>,
 }
 
+/// `GET /api/v1/advisories` (registry-wide) response.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SeedAdvisoryListResponse {
+    #[serde(default)]
+    pub advisories: Vec<SeedAdvisory>,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub total: usize,
+    #[serde(default)]
+    #[allow(dead_code)]
+    pub limit: Option<usize>,
+}
+
+/// Canonical severity ordering (most severe first) for advisory rollups.
+const ADVISORY_SEVERITY_ORDER: &[&str] = &[
+    "critical",
+    "high",
+    "medium",
+    "low",
+    "informational",
+];
+
+/// Lowercased severity of an advisory, defaulting to `informational` when the
+/// registry sent something unexpected.
+fn advisory_severity(a: &SeedAdvisory) -> String {
+    let sev = a.severity.trim().to_ascii_lowercase();
+    if ADVISORY_SEVERITY_ORDER.contains(&sev.as_str()) {
+        sev
+    } else {
+        "informational".to_string()
+    }
+}
+
+/// One OSV-style advisory record as returned by `maraca_check_advisories`.
+fn advisory_json(a: &SeedAdvisory) -> serde_json::Value {
+    json!({
+        "id": a.id,
+        "seed": if a.seed_name.trim().is_empty() { Value::Null } else { json!(a.seed_name) },
+        "severity": advisory_severity(a),
+        "status": if a.status.trim().is_empty() { "active".to_string() } else { a.status.trim().to_string() },
+        "affected_versions": if a.affected_versions.trim().is_empty() { "*".to_string() } else { a.affected_versions.clone() },
+        "patched_versions": a.patched_versions.clone().unwrap_or_else(|| "?".to_string()),
+        "cve_id": a.cve_id.clone().filter(|s| !s.trim().is_empty()),
+        "summary": a.summary.clone(),
+    })
+}
+
+/// Severity counts keyed by `critical`/`high`/... (only severities with a
+/// non-zero count are included), mirroring the hosted `check_advisories` output.
+fn severity_counts(advisories: &[serde_json::Value]) -> serde_json::Value {
+    let mut counts: Vec<(String, usize)> = ADVISORY_SEVERITY_ORDER
+        .iter()
+        .map(|s| (s.to_string(), 0usize))
+        .collect();
+    for a in advisories {
+        let sev = a
+            .get("severity")
+            .and_then(|v| v.as_str())
+            .unwrap_or("informational")
+            .to_string();
+        if let Some(slot) = counts.iter_mut().find(|(k, _)| *k == sev) {
+            slot.1 += 1;
+        } else {
+            counts.push((sev, 1));
+        }
+    }
+    json!({
+        "counts": counts
+            .into_iter()
+            .filter(|(_, n)| *n > 0)
+            .map(|(k, n)| json!({ "severity": k, "count": n }))
+            .collect::<Vec<_>>()
+    })
+}
+
+/// Build the structured `maraca_check_advisories` payload: clean JSON records
+/// plus a readable plain-language `summary`. Field names mirror the hosted
+/// `check_advisories` tool at `https://maraca.dev/mcp` so local and remote
+/// answers are interchangeable.
+#[cfg(test)]
+pub(crate) fn advisory_report_for_test(
+    scope: &str,
+    seed: Option<&str>,
+    registry: Option<String>,
+    severity_filter: Option<&str>,
+    advisories: Vec<serde_json::Value>,
+    advisories_url: String,
+) -> serde_json::Value {
+    json_advisory_report(scope, seed, registry, severity_filter, advisories, advisories_url)
+}
+
+fn json_advisory_report(
+    scope: &str,
+    seed: Option<&str>,
+    registry: Option<String>,
+    severity_filter: Option<&str>,
+    advisories: Vec<serde_json::Value>,
+    advisories_url: String,
+) -> serde_json::Value {
+    let total = advisories.len();
+    let sev_counts = severity_counts(&advisories);
+    let summary = advisory_summary(scope, seed, severity_filter, total, &sev_counts, &advisories);
+    let mut out = serde_json::Map::new();
+    out.insert("schema".to_string(), json!("osv-maraca-v1"));
+    out.insert("scope".to_string(), json!(scope));
+    out.insert(
+        "seed".to_string(),
+        match seed {
+            Some(s) => json!(s),
+            None => Value::Null,
+        },
+    );
+    out.insert(
+        "registry".to_string(),
+        match &registry {
+            Some(r) => json!(r),
+            None => Value::Null,
+        },
+    );
+    out.insert("severity_filter".to_string(), json!(severity_filter));
+    out.insert("advisories_url".to_string(), json!(advisories_url));
+    if scope == "seed" {
+        // Hosted `check_advisories` per-seed shape: `seed_url` + `total` +
+        // `withdrawn_count` + `include_withdrawn`, so local and remote answers
+        // stay interchangeable.
+        out.insert(
+            "seed_url".to_string(),
+            match &registry {
+                Some(base) => json!(format!("{}/seeds/{}", base, seed.unwrap_or("?"))),
+                None => Value::Null,
+            },
+        );
+        out.insert("total".to_string(), json!(total));
+        out.insert("withdrawn_count".to_string(), json!(0u64));
+        out.insert("include_withdrawn".to_string(), json!(false));
+    }
+    out.insert("total_active".to_string(), json!(total));
+    out.insert("returned".to_string(), json!(total));
+    out.insert("active_severities".to_string(), sev_counts);
+    out.insert("advisories".to_string(), json!(advisories));
+    out.insert("summary".to_string(), json!(summary));
+    if scope == "seed" {
+        out.insert("total".to_string(), json!(total));
+        out.insert("withdrawn_count".to_string(), json!(0u64));
+        out.insert("include_withdrawn".to_string(), json!(false));
+    }
+    Value::Object(out)
+}
+
+/// Compose the human-readable one-line answer to "is this safe to adopt/upgrade?".
+fn advisory_summary(
+    scope: &str,
+    seed: Option<&str>,
+    severity_filter: Option<&str>,
+    total: usize,
+    counts: &serde_json::Value,
+    advisories: &[serde_json::Value],
+) -> String {
+    let filter_note = severity_filter
+        .map(|s| format!(" matching severity `{}`", s))
+        .unwrap_or_default();
+    if total == 0 {
+        return match scope {
+            "seed" => format!(
+                "No active advisories for `{}`{filter_note}: nothing published for this seed, so it is safe to adopt or upgrade as-is.",
+                seed.unwrap_or("?")
+            ),
+            _ => format!(
+                "No active advisories{filter_note}: the registry currently has no open security findings for this filter."
+            ),
+        };
+    }
+    let breakdown: Vec<String> = counts["counts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|c| {
+            format!(
+                "{} {}",
+                c.get("count").and_then(|v| v.as_u64()).unwrap_or(0),
+                c.get("severity").and_then(|v| v.as_str()).unwrap_or("?")
+            )
+        })
+        .collect();
+    let worst = counts["counts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .next()
+        .and_then(|c| c.get("severity").and_then(|v| v.as_str()).map(|s| s.to_string()));
+    let mut lines: Vec<String> = vec![format!(
+        "{} active advisory(ies){}{}, highest severity: {}.",
+        total,
+        filter_note,
+        match scope {
+            "seed" => format!(" for `{}`", seed.unwrap_or("?")),
+            _ => " registry-wide".to_string(),
+        },
+        worst.unwrap_or_else(|| "unknown".to_string())
+    )];
+    if !breakdown.is_empty() {
+        lines.push(format!("Severity breakdown: {}.", breakdown.join(", ")));
+    }
+    for a in advisories.iter().take(10) {
+        let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+        let sev = a.get("severity").and_then(|v| v.as_str()).unwrap_or("?");
+        let affected = a
+            .get("affected_versions")
+            .and_then(|v| v.as_str())
+            .unwrap_or("*");
+        let patched = a
+            .get("patched_versions")
+            .and_then(|v| v.as_str())
+            .unwrap_or("?");
+        let what = a.get("summary").and_then(|v| v.as_str()).unwrap_or("");
+        lines.push(format!(
+            "- {} [{}]: {} (affected: {}, patched: {})",
+            id,
+            sev,
+            if what.trim().is_empty() { "no summary" } else { what },
+            affected,
+            patched
+        ));
+    }
+    if advisories.len() > 10 {
+        lines.push(format!("... and {} more (see `advisories`).", advisories.len() - 10));
+    }
+    lines.join("\n")
+}
+
 /// `PUT /api/v1/seeds/publish` request body.
 #[derive(Debug, Clone, Serialize)]
 pub struct PublishRequest {
@@ -484,6 +715,103 @@ impl Registry {
     /// that as "no advisories known" rather than an error (see `is_not_found`).
     pub fn seed_advisories(&self, name: &str) -> Result<SeedAdvisoryResponse> {
         self.get_json(&format!("/api/v1/seeds/{}/advisories", urlencode(name)))
+    }
+
+    /// Structured security-advisory report, used by the built-in MCP
+    /// `maraca_check_advisories` tool (parity with the hosted
+    /// `check_advisories` tool at `https://maraca.dev/mcp`).
+    ///
+    /// - `seed = Some(name)` -> `GET /api/v1/seeds/{name}/advisories` (per-seed scope).
+    ///   A 404 (older registry without the advisories API, or an unknown seed) is
+    ///   degraded gracefully to "no advisories known" via `is_not_found`.
+    /// - `seed = None` -> `GET /api/v1/advisories` (registry-wide scope), adding
+    ///   `?severity=...` when a severity filter is requested.
+    ///
+    /// Returns the OSV-shaped advisory records plus a plain-language `summary`.
+    pub fn list_advisories(
+        &self,
+        seed: Option<&str>,
+        severity: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        match seed.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(name) => self.advisory_report_for_seed(name, severity),
+            None => self.advisory_report_registry_wide(severity),
+        }
+    }
+
+    /// Per-seed advisory report: `GET /api/v1/seeds/{name}/advisories`.
+    fn advisory_report_for_seed(
+        &self,
+        name: &str,
+        severity: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let url = format!("{}/api/v1/seeds/{}/advisories", self.base, urlencode(name));
+        let resp = match self.seed_advisories(name) {
+            Ok(r) => r,
+            Err(e) if Registry::is_not_found(&e) => {
+                // Registry predates the advisories API (or the seed is unknown):
+                // report "no advisories known" instead of failing.
+                return Ok(json_advisory_report(
+                    "seed",
+                    Some(name),
+                    Some(self.base.clone()),
+                    None,
+                    Vec::new(),
+                    url,
+                ));
+            }
+            Err(e) => return Err(e),
+        };
+        let wanted = severity.map(str::trim).filter(|s| !s.is_empty());
+        // Status filtering only when the registry actually reports a status; a
+        // registry that omits it for everything must not silently drop records.
+        let reports_status = resp.advisories.iter().any(|a| !a.status.trim().is_empty());
+        let advisories: Vec<serde_json::Value> = resp
+            .advisories
+            .iter()
+            .filter(|a| {
+                !reports_status || a.status.trim().to_ascii_lowercase() == "active"
+            })
+            .filter(|a| wanted.is_none_or(|w| advisory_severity(a) == w))
+            .map(advisory_json)
+            .collect();
+        Ok(json_advisory_report(
+            "seed",
+            Some(name),
+            Some(self.base.clone()),
+            wanted,
+            advisories,
+            url,
+        ))
+    }
+
+    /// Registry-wide advisory report: `GET /api/v1/advisories?severity=...`.
+    fn advisory_report_registry_wide(
+        &self,
+        severity: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let wanted = severity.map(str::trim).filter(|s| !s.is_empty());
+        let path = match wanted {
+            Some(s) => format!("/api/v1/advisories?severity={}", urlencode(s)),
+            None => "/api/v1/advisories".to_string(),
+        };
+        let url = format!("{}{}", self.base, path);
+        let resp: SeedAdvisoryListResponse = self.get_json(&path)?;
+        let reports_status = resp.advisories.iter().any(|a| !a.status.trim().is_empty());
+        let advisories: Vec<serde_json::Value> = resp
+            .advisories
+            .iter()
+            .filter(|a| !reports_status || a.status.trim().to_ascii_lowercase() == "active")
+            .map(advisory_json)
+            .collect();
+        Ok(json_advisory_report(
+            "registry-wide",
+            None,
+            Some(self.base.clone()),
+            wanted,
+            advisories,
+            url,
+        ))
     }
 
     /// Whether an error (or any error in its chain) came from an HTTP 404 response —
