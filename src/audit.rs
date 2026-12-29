@@ -1616,3 +1616,587 @@ allow-unconfined = ["risky_lib"]
     }
 }
 
+// ---------------------------------------------------------------------------
+// Capabilities scan (`maraca capabilities`)
+// ---------------------------------------------------------------------------
+
+/// One located capability site: a relative `file` path plus a `symbol`
+/// describing what was found (e.g. `fn main`, `unsafe { <line>`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CapabilityHit {
+    pub file: String,
+    pub symbol: String,
+}
+
+/// Capability profile of one package (root crate or dependency).
+///
+/// `inspected = false` means the package's source directory was never found
+/// on disk (e.g. a registry dependency that hasn't been fetched yet): every
+/// capability list stays empty and the report must render `"unknown"`,
+/// never `"none"`.
+#[derive(Debug, Clone, Serialize)]
+pub struct PackageCapabilities {
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
+    pub is_root: bool,
+    pub inspected: bool,
+    pub unconfined_fns: Vec<CapabilityHit>,
+    pub unsafe_hits: Vec<CapabilityHit>,
+    pub extern_hits: Vec<CapabilityHit>,
+    pub foreign_files: Vec<String>,
+    pub inherited_from_deps: Vec<String>,
+}
+
+impl PackageCapabilities {
+    fn empty(name: &str, version: Option<String>, is_root: bool) -> Self {
+        PackageCapabilities {
+            name: name.to_string(),
+            version,
+            is_root,
+            inspected: false,
+            unconfined_fns: Vec::new(),
+            unsafe_hits: Vec::new(),
+            extern_hits: Vec::new(),
+            foreign_files: Vec::new(),
+            inherited_from_deps: Vec::new(),
+        }
+    }
+
+    /// Public API surface (used by tooling outside this crate).
+    #[allow(dead_code)]
+    pub fn total_hits(&self) -> usize {
+        self.unconfined_fns.len() + self.unsafe_hits.len() + self.extern_hits.len()
+    }
+
+    pub fn has_capabilities(&self) -> bool {
+        !self.unconfined_fns.is_empty()
+            || !self.unsafe_hits.is_empty()
+            || !self.extern_hits.is_empty()
+            || !self.foreign_files.is_empty()
+    }
+}
+
+/// Short machine-readable summary of the capabilities a package declares
+/// (e.g. `#[unconfined]=2, unsafe=1`). Empty when the package is pure Rattle.
+pub fn capability_summary_short(caps: &PackageCapabilities) -> String {
+    let mut parts = Vec::new();
+    if !caps.unconfined_fns.is_empty() {
+        parts.push(format!("#[unconfined]={}", caps.unconfined_fns.len()));
+    }
+    if !caps.unsafe_hits.is_empty() {
+        parts.push(format!("unsafe={}", caps.unsafe_hits.len()));
+    }
+    if !caps.extern_hits.is_empty() {
+        parts.push(format!("extern={}", caps.extern_hits.len()));
+    }
+    if !caps.foreign_files.is_empty() {
+        parts.push(format!("foreign_files={}", caps.foreign_files.len()));
+    }
+    parts.join(", ")
+}
+
+/// Aggregate counts across a set of packages (used by `--json` totals and the
+/// `update` capability-gain warnings).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct CapabilityTotals {
+    pub unconfined: usize,
+    pub unsafe_hits: usize,
+    pub extern_hits: usize,
+    pub foreign_files: usize,
+    pub uninspected_deps: usize,
+}
+
+impl CapabilityTotals {
+    /// Counts for `new` minus counts for `old`; any positive component means
+    /// the upgrade *gained* that capability.
+    pub fn gains(old: &CapabilityTotals, new: &CapabilityTotals) -> Self {
+        CapabilityTotals {
+            unconfined: new.unconfined.saturating_sub(old.unconfined),
+            unsafe_hits: new.unsafe_hits.saturating_sub(old.unsafe_hits),
+            extern_hits: new.extern_hits.saturating_sub(old.extern_hits),
+            foreign_files: new.foreign_files.saturating_sub(old.foreign_files),
+            uninspected_deps: new
+                .uninspected_deps
+                .saturating_sub(old.uninspected_deps),
+        }
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.unconfined == 0
+            && self.unsafe_hits == 0
+            && self.extern_hits == 0
+            && self.foreign_files == 0
+            && self.uninspected_deps == 0
+    }
+
+    pub fn describe(&self) -> String {
+        let mut parts = Vec::new();
+        if self.unconfined > 0 {
+            parts.push(format!("#[unconfined] +{}", self.unconfined));
+        }
+        if self.unsafe_hits > 0 {
+            parts.push(format!("unsafe +{}", self.unsafe_hits));
+        }
+        if self.extern_hits > 0 {
+            parts.push(format!("extern +{}", self.extern_hits));
+        }
+        if self.foreign_files > 0 {
+            parts.push(format!("foreign files +{}", self.foreign_files));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Totals over `packages`, counting `uninspected_deps` as the number of
+/// non-root packages whose sources were never found on disk.
+pub fn compute_capability_totals(packages: &[PackageCapabilities]) -> CapabilityTotals {
+    CapabilityTotals {
+        unconfined: packages.iter().map(|p| p.unconfined_fns.len()).sum(),
+        unsafe_hits: packages.iter().map(|p| p.unsafe_hits.len()).sum(),
+        extern_hits: packages.iter().map(|p| p.extern_hits.len()).sum(),
+        foreign_files: packages.iter().map(|p| p.foreign_files.len()).sum(),
+        uninspected_deps: packages.iter().filter(|p| !p.is_root && !p.inspected).count(),
+    }
+}
+
+/// Totals describing one package's capability counts (for update diffing).
+pub fn capability_totals_for(caps: &PackageCapabilities) -> CapabilityTotals {
+    CapabilityTotals {
+        unconfined: caps.unconfined_fns.len(),
+        unsafe_hits: caps.unsafe_hits.len(),
+        extern_hits: caps.extern_hits.len(),
+        foreign_files: caps.foreign_files.len(),
+        uninspected_deps: usize::from(!caps.inspected),
+    }
+}
+
+/// Foreign (non-Rattle) source-file extensions tracked as capabilities.
+const FOREIGN_EXTS: &[&str] = &["c", "h", "cc", "cpp", "cxx", "s", "S", "rs"];
+
+fn rel_path_str(root: &Path, path: &Path) -> String {
+    path.strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// Scan one package directory (root crate or unpacked dependency) for
+/// capability sites: `#[unconfined]` attributes, `unsafe` blocks/functions,
+/// `extern` declarations, and foreign (non-Rattle) source files such as
+/// `.c`/`.h`/`.rs`.
+///
+/// Sets `inspected = true` when the package's source directory was found on
+/// disk; otherwise every capability list stays empty and the report renders
+/// `"unknown"`.
+pub fn scan_package_capabilities(
+    name: &str,
+    version: Option<String>,
+    dir: &Path,
+    is_root: bool,
+) -> PackageCapabilities {
+    let mut caps = PackageCapabilities::empty(name, version, is_root);
+    if !dir.is_dir() {
+        return caps;
+    }
+    // A package counts as inspected when its `src/` tree is on disk (or it
+    // carries no manifest at all and simply holds sources, e.g. a fixture).
+    caps.inspected = dir.join("src").is_dir() || crate::manifest::manifest_path(dir).is_none();
+    if !caps.inspected {
+        return caps;
+    }
+
+    let mut foreign = BTreeSet::new();
+    for entry in walkdir::WalkDir::new(dir)
+        .sort_by_file_name()
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().is_file())
+    {
+        let path = entry.path();
+        if path
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new("target"))
+        {
+            continue;
+        }
+        let rel = rel_path_str(dir, path);
+        if path
+            .components()
+            .any(|c| c.as_os_str() == std::ffi::OsStr::new(".maraca"))
+        {
+            continue;
+        }
+        let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if FOREIGN_EXTS.contains(&ext) {
+            foreign.insert(rel);
+            continue;
+        }
+        if ext != "rt" && ext != "antt" {
+            continue;
+        }
+        let Ok(text) = fs::read_to_string(path) else {
+            continue;
+        };
+        let mut last_fn = String::new();
+        for (line_offset, raw) in text.lines().enumerate() {
+            let line = raw.trim();
+            if line.is_empty() || line.starts_with("//") || line.starts_with("--") {
+                continue;
+            }
+            if line.contains("#[unconfined") {
+                // The attribute annotates the NEXT declaration: attribute it
+                // to the function declared immediately after, if any, by
+                // scanning forward for the next `fn` keyword line.
+                let mut symbol = String::new();
+                for future in text.lines().skip(line_offset + 1).take(8) {
+                    let fline = future.trim();
+                    if fline.is_empty() {
+                        continue;
+                    }
+                    if let Some(fn_name) = parse_fn_name(fline) {
+                        symbol = format!("fn {fn_name}");
+                        break;
+                    }
+                    if fline.contains('#') || fline.starts_with("pub ") && !fline.contains(" fn ") {
+                        continue;
+                    }
+                    break;
+                }
+                if symbol.is_empty() && !last_fn.is_empty() {
+                    symbol = format!("fn {last_fn}");
+                }
+                if symbol.is_empty() {
+                    symbol = "#[unconfined]".to_string();
+                }
+                caps.unconfined_fns.push(CapabilityHit {
+                    file: rel.clone(),
+                    symbol,
+                });
+                continue;
+            }
+            // Track the enclosing function: any line declaring a fn resets
+            // `last_fn`; any other structural line (block/decl terminator)
+            // clears it, so hits inside the next fn body attribute correctly.
+            if let Some(fn_name) = parse_fn_name(line) {
+                last_fn = fn_name;
+            } else if line.ends_with('{') || line.ends_with(';') || line.ends_with('}') {
+                last_fn.clear();
+            }
+            if contains_word(line, "unsafe") {
+                caps.unsafe_hits.push(CapabilityHit {
+                    file: rel.clone(),
+                    symbol: if line.contains("unsafe fn") {
+                        format!(
+                            "unsafe fn {}",
+                            parse_fn_name(line).unwrap_or_else(|| "<anonymous>".to_string())
+                        )
+                    } else {
+                        format!("unsafe {{ <{}> }}", truncate_line(line, 60))
+                    },
+                });
+            }
+            if contains_word(line, "extern") && !contains_word(line, "extern crate") {
+                caps.extern_hits.push(CapabilityHit {
+                    file: rel.clone(),
+                    symbol: match line.split_once("extern ") {
+                        Some((_, rest)) => format!("extern {}", rest.trim()),
+                        None => format!("extern <{}>", truncate_line(line, 60)),
+                    },
+                });
+            }
+        }
+    }
+    caps.foreign_files = foreign.into_iter().collect();
+    caps
+}
+
+fn truncate_line(line: &str, max: usize) -> String {
+    if line.chars().count() <= max {
+        line.to_string()
+    } else {
+        let prefix: String = line.chars().take(max).collect();
+        format!("{prefix}…")
+    }
+}
+
+/// Extract the function name from a `pub fn name` / `fn name` /
+/// `pub unsafe fn name` style declaration line.
+fn parse_fn_name(line: &str) -> Option<String> {
+    let idx = line.find(" fn ")?;
+    let rest = &line[idx + 4..];
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_alphanumeric() || *c == '_' || *c == '!')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+/// Scan the root crate at `project_root` plus every locally available
+/// dependency, in manifest declaration order.
+///
+/// Dependency locations, best effort:
+/// 1. `path` declarations in `maraca.toml` / `Seed.toml`, resolved relative
+///    to the root;
+/// 2. `maraca.lock` / `Seed.lock` entries still unpacked in the global seeds
+///    cache (registry deps) or in place (path/git deps);
+/// 3. `<root>/.maraca/deps/<name>/` vendored directories.
+///
+/// Anything not found on disk is reported with `inspected = false`.
+pub fn scan_capabilities_for_project(
+    project_root: &Path,
+    manifest: &Manifest,
+) -> (PackageCapabilities, Vec<PackageCapabilities>) {
+    let root_caps = scan_package_capabilities(
+        &manifest.seed.name,
+        Some(manifest.seed.version.clone()),
+        project_root,
+        true,
+    );
+
+    // Lock entries give us on-disk paths for registry/git deps that were
+    // fetched during a previous `maraca add`/`maraca lock`.
+    let mut locked_paths: BTreeMap<String, PathBuf> = BTreeMap::new();
+    if let Ok(lock) = crate::manifest::Lockfile::load(project_root) {
+        for entry in &lock.seed {
+            if let Some(dir) = entry.source.path_dir() {
+                let p = if Path::new(dir).is_absolute() {
+                    PathBuf::from(dir)
+                } else {
+                    project_root.join(dir)
+                };
+                if p.is_dir() {
+                    locked_paths.insert(entry.name.clone(), p);
+                }
+            }
+            let cache_dir = crate::registry::seeds_cache_dir()
+                .join(format!("{}-{}", entry.name, entry.version));
+            if cache_dir.is_dir() {
+                locked_paths.entry(entry.name.clone()).or_insert(cache_dir);
+            }
+        }
+    }
+
+    let mut deps = Vec::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    for (dep_name, dep) in &manifest.dependencies {
+        if dep_name == &manifest.seed.name || !seen.insert(dep_name.clone()) {
+            continue;
+        }
+        let mut dir: Option<PathBuf> = None;
+        if let crate::manifest::Dependency::Table(t) = dep {
+            if let Some(p) = t.path.as_deref() {
+                let candidate = if Path::new(p).is_absolute() {
+                    PathBuf::from(p)
+                } else {
+                    project_root.join(p)
+                };
+                if candidate.is_dir() {
+                    dir = Some(candidate);
+                }
+            }
+        }
+        if dir.is_none() {
+            if let Some(p) = locked_paths.get(dep_name) {
+                dir = Some(p.clone());
+            }
+        }
+        if dir.is_none() {
+            let vendored = project_root.join(".maraca").join("deps").join(dep_name);
+            if vendored.is_dir() {
+                dir = Some(vendored);
+            }
+        }
+        let version = crate::manifest::Dependency::version(dep).map(|s| s.to_string());
+        match dir {
+            Some(d) => deps.push(scan_package_capabilities(dep_name, version, &d, false)),
+            None => {
+                let mut caps = PackageCapabilities::empty(dep_name, version, false);
+                caps.inspected = false;
+                deps.push(caps);
+            }
+        }
+    }
+
+    (root_caps, deps)
+}
+#[cfg(test)]
+mod capabilities_tests {
+    use super::*;
+
+    fn mk_pkg(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maraca-test-caps-{tag}"));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("src")).unwrap();
+        d
+    }
+
+    #[test]
+    fn pure_rattle_crate_has_zero_capabilities() {
+        let dir = mk_pkg("pure");
+        fs::write(
+            dir.join("src/lib.rt"),
+            "#[total]\npub fn add(a: i64, b: i64) -> i64\n    ensures { result == a + b }\n{\n    a + b\n}\n",
+        )
+        .unwrap();
+
+        let caps = scan_package_capabilities("pure_crate", Some("0.1.0".into()), &dir, true);
+        assert!(caps.inspected, "src/ exists so the crate must be inspected");
+        assert_eq!(caps.unconfined_fns.len(), 0);
+        assert_eq!(caps.unsafe_hits.len(), 0);
+        assert_eq!(caps.extern_hits.len(), 0);
+        assert!(caps.foreign_files.is_empty());
+        assert!(!caps.has_capabilities());
+        assert_eq!(capability_summary_short(&caps), "");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn detects_unconfined_unsafe_extern_and_foreign_files_with_exact_paths() {
+        let dir = mk_pkg("full");
+        fs::write(
+            dir.join("src/lib.rt"),
+            "#[total]\npub fn pure(a: i64) -> i64 { a }\n\n#[unconfined]\npub fn main() {\n    unsafe {\n        println!(\"io\");\n    }\n}\n\nextern \"C\" {\n    fn native_thing();\n}\n",
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("native")).unwrap();
+        fs::write(dir.join("native/helper.c"), "int helper(void) { return 1; }\n").unwrap();
+        fs::write(dir.join("native/helper.h"), "int helper(void);\n").unwrap();
+        // Files under target/ and .maraca/ must be ignored.
+        fs::create_dir_all(dir.join("target")).unwrap();
+        fs::write(dir.join("target/generated.c"), "// generated\n").unwrap();
+        fs::create_dir_all(dir.join(".maraca/deps/x")).unwrap();
+        fs::write(dir.join(".maraca/deps/x/ignored.c"), "// vendored\n").unwrap();
+
+        let caps = scan_package_capabilities("full_crate", Some("0.2.0".into()), &dir, true);
+        assert!(caps.inspected);
+
+        assert_eq!(caps.unconfined_fns.len(), 1);
+        assert_eq!(caps.unconfined_fns[0].file, "src/lib.rt");
+        assert_eq!(caps.unconfined_fns[0].symbol, "fn main");
+
+        assert_eq!(caps.unsafe_hits.len(), 1);
+        assert_eq!(caps.unsafe_hits[0].file, "src/lib.rt");
+        assert!(caps.unsafe_hits[0].symbol.starts_with("unsafe {"), "got {:?}", caps.unsafe_hits[0]);
+
+        assert_eq!(caps.extern_hits.len(), 1);
+        assert_eq!(caps.extern_hits[0].file, "src/lib.rt");
+        assert!(caps.extern_hits[0].symbol.contains("extern"), "got {:?}", caps.extern_hits[0]);
+
+        assert_eq!(
+            caps.foreign_files,
+            vec!["native/helper.c".to_string(), "native/helper.h".to_string()]
+        );
+        assert!(caps.has_capabilities());
+        let summary = capability_summary_short(&caps);
+        assert!(summary.contains("unsafe=1"), "got: {summary}");
+        assert!(summary.contains("extern=1"), "got: {summary}");
+        assert!(summary.contains("foreign_files=2"), "got: {summary}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn capability_gain_diff_reports_exact_gains() {
+        // old: pure crate
+        let old_dir = mk_pkg("gain-old");
+        fs::write(old_dir.join("src/lib.rt"), "#[total]\npub fn add(a: i64, b: i64) -> i64 { a + b }\n").unwrap();
+        let old_caps = scan_package_capabilities("gain", Some("0.1.0".into()), &old_dir, false);
+
+        // new: gains #[unconfined] and a .c file
+        let new_dir = mk_pkg("gain-new");
+        fs::write(
+            new_dir.join("src/lib.rt"),
+            "#[total]\npub fn add(a: i64, b: i64) -> i64 { a + b }\n\n#[unconfined]\npub fn run() { println!(\"io\"); }\n",
+        )
+        .unwrap();
+        // (mk_pkg only creates src/; create the native/ dir explicitly.)
+        fs::create_dir_all(new_dir.join("native")).unwrap();
+        fs::write(new_dir.join("native/helper.c"), "int helper(void) { return 1; }\n").unwrap();
+        let new_caps = scan_package_capabilities("gain", Some("0.2.0".into()), &new_dir, false);
+
+        let old_totals = capability_totals_for(&old_caps);
+        let new_totals = capability_totals_for(&new_caps);
+        let gained = CapabilityTotals::gains(&old_totals, &new_totals);
+        assert!(!gained.is_zero());
+        assert_eq!(gained.unconfined, 1);
+        assert_eq!(gained.foreign_files, 1);
+        assert_eq!(gained.unsafe_hits, 0);
+        assert_eq!(gained.extern_hits, 0);
+        let desc = gained.describe();
+        assert!(desc.contains("#[unconfined] +1"), "got: {desc}");
+        assert!(desc.contains("foreign files +1"), "got: {desc}");
+
+        // same counts -> no gain
+        let again = CapabilityTotals::gains(&old_totals, &capability_totals_for(&old_caps));
+        assert!(again.is_zero());
+        assert_eq!(again.describe(), "");
+
+        let _ = fs::remove_dir_all(&old_dir);
+        let _ = fs::remove_dir_all(&new_dir);
+    }
+
+    #[test]
+    fn ensure_lf_gitattributes_creates_when_absent_and_never_clobbers() {
+        let dir = mk_pkg("gitattr");
+        // Absent: created with the exact LF template.
+        crate::ensure_lf_gitattributes(&dir).unwrap();
+        let path = dir.join(".gitattributes");
+        assert!(path.is_file());
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            text,
+            "*.rt text eol=lf\n*.antt text eol=lf\n*.toml text eol=lf\n*.sh text eol=lf\n"
+        );
+        assert!(!text.contains('\r'), "must use LF endings only");
+
+        // Existing: untouched (never clobbered, never appended to).
+        fs::write(&path, "# custom rules\n*.md text eol=crlf\n").unwrap();
+        crate::ensure_lf_gitattributes(&dir).unwrap();
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "# custom rules\n*.md text eol=crlf\n"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scan_project_marks_unfetched_deps_unknown_never_none() {
+        let root = mk_pkg("proj-root");
+        fs::write(
+            root.join("maraca.toml"),
+            "[seed]\nname = \"proj_root\"\nversion = \"0.1.0\"\n\n[dependencies]\nnot_fetched = \"1.0.0\"\n",
+        )
+        .unwrap();
+        fs::write(root.join("src/lib.rt"), "#[total]\npub fn ok() -> bool { true }\n").unwrap();
+        let m = Manifest::from_str(
+            &fs::read_to_string(root.join("maraca.toml")).unwrap(),
+        )
+        .unwrap();
+
+        let (root_caps, deps) = scan_capabilities_for_project(&root, &m);
+        assert!(root_caps.inspected);
+        assert_eq!(deps.len(), 1);
+        assert_eq!(deps[0].name, "not_fetched");
+        assert!(
+            !deps[0].inspected,
+            "unfetched registry dep must be marked unknown, never none"
+        );
+        assert!(!deps[0].has_capabilities());
+
+        let all: Vec<PackageCapabilities> =
+            std::iter::once(root_caps).chain(deps.iter().cloned()).collect();
+        let totals = compute_capability_totals(&all);
+        assert_eq!(totals.uninspected_deps, 1);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

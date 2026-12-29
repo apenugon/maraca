@@ -446,3 +446,110 @@ fn init_from_rattle_json_writes_loadable_manifest() {
     let _ = fs::remove_dir_all(&app);
     let _ = fs::remove_dir_all(&dep_dep);
 }
+/// `maraca capabilities --json` on a temp crate (pure + with capabilities and
+/// a path dependency) must exit 0 and emit the `maraca-capabilities-v1` schema.
+#[test]
+fn capabilities_json_reports_schema_and_capabilities() {
+    let home = mk_tmp("caps-home");
+    let ws = mk_tmp("caps-ws");
+    let dep = ws.join("dep");
+    let app = ws.join("app");
+
+    // Dependency with capabilities: #[unconfined] + a native .c file.
+    fs::create_dir_all(dep.join("src")).unwrap();
+    fs::write(
+        dep.join("maraca.toml"),
+        "[seed]\nname = \"dep_lib\"\nversion = \"0.1.0\"\nedition = \"2026\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dep.join("src/lib.rt"),
+        "#[total]\npub fn one() -> u64\n    ensures { result == 1 }\n{\n    1\n}\n\n#[unconfined]\npub fn boom() {\n    println!(\"io\");\n}\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dep.join("native")).unwrap();
+    fs::write(dep.join("native/helper.c"), "int helper(void) { return 1; }\n").unwrap();
+
+    // App: pure Rattle with one path dependency.
+    write_minimal_crate(
+        &app,
+        "caps_app",
+        Some("dep_lib = { path = \"../dep\", version = \"0.1.0\" }"),
+    );
+
+    let out = Command::new(maraca_bin())
+        .args(["capabilities", "--json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`maraca capabilities --json` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("capabilities JSON must parse: {e}\n{stdout}"));
+    assert_eq!(v["schema"], "maraca-capabilities-v1");
+    assert_eq!(v["root"]["name"], "caps_app");
+    assert_eq!(v["root"]["is_root"], true);
+    assert_eq!(v["root"]["inspected"], true);
+    assert_eq!(v["root"]["unconfined_fns"].as_array().unwrap().len(), 0);
+    let deps = v["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0]["name"], "dep_lib");
+    assert_eq!(deps[0]["inspected"], true);
+    assert_eq!(deps[0]["unconfined_fns"].as_array().unwrap().len(), 1);
+    assert_eq!(deps[0]["foreign_files"].as_array().unwrap().len(), 1);
+    assert_eq!(v["totals"]["unconfined"], 1);
+    assert_eq!(v["totals"]["foreign_files"], 1);
+    assert_eq!(v["totals"]["uninspected_deps"], 0);
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&ws);
+}
+
+/// `maraca capabilities --json` on a pure crate with an unfetched registry
+/// dependency must exit 0 and mark that dep `inspected: false` (never "none").
+#[test]
+fn capabilities_json_marks_unfetched_deps_unknown() {
+    let home = mk_tmp("caps-unknown-home");
+    let app = mk_tmp("caps-unknown-app");
+    write_minimal_crate(&app, "caps_pure", Some("missing_dep = \"9.9.9\""));
+
+    let out = Command::new(maraca_bin())
+        .args(["capabilities", "--json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`maraca capabilities --json` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("capabilities JSON must parse: {e}\n{stdout}"));
+    assert_eq!(v["schema"], "maraca-capabilities-v1");
+    assert_eq!(v["root"]["name"], "caps_pure");
+    let deps = v["dependencies"].as_array().unwrap();
+    assert_eq!(deps.len(), 1);
+    assert_eq!(deps[0]["name"], "missing_dep");
+    assert_eq!(
+        deps[0]["inspected"], false,
+        "unfetched dep must be reported unknown (inspected=false), never none"
+    );
+    assert_eq!(v["totals"]["uninspected_deps"], 1);
+    assert_eq!(v["totals"]["unconfined"], 0);
+    assert_eq!(v["totals"]["unsafe_hits"], 0);
+    assert_eq!(v["totals"]["extern_hits"], 0);
+    assert_eq!(v["totals"]["foreign_files"], 0);
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}

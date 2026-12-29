@@ -410,6 +410,15 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Show the IO/unsafe/FFI capability surface of the local package and its dependencies
+    Capabilities {
+        /// Project directory to inspect (defaults to the current directory)
+        #[arg(default_value = ".")]
+        path: Option<PathBuf>,
+        /// Emit machine-readable JSON capability report
+        #[arg(long)]
+        json: bool,
+    },
     /// Search exported AnTT lemmas, theorems, and specs across the toolchain, deps, and local crate
     Lemmas {
         /// Search query (space-separated tokens matched against name, module, and signature)
@@ -1028,6 +1037,7 @@ fn run_cli() -> Result<()> {
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
         Command::Tree { depth, io, json } => cmd_tree(depth, io, json),
+        Command::Capabilities { path, json } => cmd_capabilities(path.as_deref(), json),
         Command::Lemmas { query, for_goal, scope, limit, json } => {
             cmd_lemmas(query.as_deref().unwrap_or(""), for_goal.as_deref(), &scope, limit, json)
         }
@@ -1158,7 +1168,8 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::VerifyLog { json, .. }
         | Command::Witness { json, .. }
         | Command::ImportBazel { json, .. }
-        | Command::ExportBazel { json, .. } => !*json,
+        | Command::ExportBazel { json, .. }
+        | Command::Capabilities { json, .. } => !*json,
         Command::Trust {
             command: TrustCommand::List { json, .. },
         } => !*json,
@@ -1280,6 +1291,28 @@ pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic
 
 const GITIGNORE: &str = "/target\n/bazel-*\n/MODULE.bazel.lock\n";
 
+/// Contents of the LF-normalizing `.gitattributes` seeded by `new`/`init`.
+/// Cross-platform rule: all tracked text sources MUST use LF in the repo
+/// (no CRLF on Windows checkouts).
+const LF_GITATTRIBUTES: &str = "*.rt text eol=lf\n*.antt text eol=lf\n*.toml text eol=lf\n*.sh text eol=lf\n";
+
+/// Ensure `dir/.gitattributes` exists with LF-normalization rules.
+/// Creates the file ONLY when it does not already exist — an existing
+/// `.gitattributes` is never clobbered or appended to.
+pub fn ensure_lf_gitattributes(dir: &Path) -> Result<()> {
+    let path = dir.join(".gitattributes");
+    if path.exists() {
+        return Ok(());
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    fs::write(&path, LF_GITATTRIBUTES)
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(())
+}
+
 /// Scaffold template files that `new`/`init` creates (never overwriting
 /// existing ones). Returns the list of created paths.
 fn scaffold(dir: &Path, name: &str, kind: SeedKind) -> Result<Vec<PathBuf>> {
@@ -1328,6 +1361,7 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     let m = Manifest::new(name, kind);
     m.save(&dir)?;
     let created = scaffold(&dir, name, kind)?;
+    ensure_lf_gitattributes(&dir)?;
     let wrote_agents = mcp_install::write_agents_md(&dir, name)?;
     println!("created {} project `{}` ({})", if kind == SeedKind::Root { "root" } else { "seed" }, name, kind);
     for p in created {
@@ -1389,6 +1423,7 @@ fn cmd_init(
     let m = Manifest::new(seed_name, kind);
     m.save(&cwd)?;
     let created = scaffold(&cwd, seed_name, kind)?;
+    ensure_lf_gitattributes(&cwd)?;
     println!("initialized `{}` ({}) in {}", seed_name, kind, cwd.display());
     for p in created {
         println!("  {}", p.display());
@@ -1452,6 +1487,7 @@ fn cmd_init_from(from_path: &Path, name: Option<&str>, ci: bool, agents: bool) -
     println!("  {}", manifest::MANIFEST_FILE);
     // Scaffold src/ templates for missing source files (never overwrites existing ones).
     let created = scaffold(&cwd, &seed_name, kind)?;
+    ensure_lf_gitattributes(&cwd)?;
     for p in created {
         println!("  {}", p.display());
     }
@@ -1699,6 +1735,17 @@ fn cmd_add(
         .into_iter()
         .find(|(n, _)| n == &name)
         .map(|(_, p)| p);
+    // Capability-gain notice (stderr only: never pollutes `--json` stdout).
+    if let Some(dir) = &cached_path {
+        let caps = audit::scan_package_capabilities(&name, Some(ver.clone()), dir, false);
+        if caps.inspected && caps.has_capabilities() {
+            eprintln!(
+                "note: dependency `{}` declares capabilities: {} (run `maraca capabilities` to inspect)",
+                name,
+                audit::capability_summary_short(&caps)
+            );
+        }
+    }
     if json {
         println!(
             "{}",
@@ -3407,6 +3454,126 @@ fn cmd_tree(max_depth: Option<usize>, show_io: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn cmd_capabilities(path: Option<&Path>, json: bool) -> Result<()> {
+    let start = match path {
+        Some(p) => p.to_path_buf(),
+        None => std::env::current_dir().context("reading cwd")?,
+    };
+    let start = start
+        .canonicalize()
+        .with_context(|| format!("{} does not exist", start.display()))?;
+    let root = manifest::find_manifest_dir(&start).with_context(|| {
+        format!(
+            "no maraca.toml (or Seed.toml) found at {} or any parent directory",
+            start.display()
+        )
+    })?;
+    let m = Manifest::load(&root)?;
+    let (root_caps, dep_caps) = audit::scan_capabilities_for_project(&root, &m);
+
+    // Root summary: which dependencies introduce any capability.
+    let mut inherited: Vec<String> = dep_caps
+        .iter()
+        .filter(|d| d.inspected && d.has_capabilities())
+        .map(|d| d.name.clone())
+        .collect();
+    inherited.sort();
+    let mut root_caps_full = root_caps;
+    root_caps_full.inherited_from_deps = inherited;
+
+    let all: Vec<audit::PackageCapabilities> =
+        std::iter::once(root_caps_full.clone()).chain(dep_caps.iter().cloned()).collect();
+    let totals = audit::compute_capability_totals(&all);
+
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "schema": "maraca-capabilities-v1",
+                "root": root_caps_full,
+                "dependencies": dep_caps,
+                "totals": {
+                    "unconfined": totals.unconfined,
+                    "unsafe_hits": totals.unsafe_hits,
+                    "extern_hits": totals.extern_hits,
+                    "foreign_files": totals.foreign_files,
+                    "uninspected_deps": totals.uninspected_deps,
+                },
+            }))?
+        );
+        return Ok(());
+    }
+
+    println!("capabilities of `{}`", root_caps_full.name);
+    println!("----------------------------------------");
+    print_capability_line("root", &root_caps_full);
+    if !root_caps_full.inherited_from_deps.is_empty() {
+        println!(
+            "  inherited from deps: {}",
+            root_caps_full.inherited_from_deps.join(", ")
+        );
+    }
+    if !dep_caps.is_empty() {
+        println!();
+        println!("dependencies:");
+        for dep in &dep_caps {
+            print_capability_line("dep", dep);
+        }
+    } else {
+        println!();
+        println!("dependencies: (none)");
+    }
+    println!("----------------------------------------");
+    if totals.is_zero() && root_caps_full.inspected {
+        println!("summary: pure Rattle (no IO/unsafe/FFI)");
+    } else {
+        let mut parts = Vec::new();
+        if totals.unconfined > 0 {
+            parts.push(format!("{} unconfined fn(s)", totals.unconfined));
+        }
+        if totals.unsafe_hits > 0 {
+            parts.push(format!("{} unsafe hit(s)", totals.unsafe_hits));
+        }
+        if totals.extern_hits > 0 {
+            parts.push(format!("{} extern hit(s)", totals.extern_hits));
+        }
+        if totals.foreign_files > 0 {
+            parts.push(format!("{} foreign file(s)", totals.foreign_files));
+        }
+        if totals.uninspected_deps > 0 {
+            parts.push(format!(
+                "{} dep(s) unknown (not fetched)",
+                totals.uninspected_deps
+            ));
+        }
+        println!("summary: {}", parts.join(", "));
+        if !root_caps_full.inherited_from_deps.is_empty() {
+            println!("  inherited from deps: {}", root_caps_full.inherited_from_deps.join(", "));
+        }
+    }
+    Ok(())
+}
+
+fn print_capability_line(label: &str, caps: &audit::PackageCapabilities) {
+    let version = caps.version.as_deref().unwrap_or("?");
+    let head = format!("{} {} v{}", label, caps.name, version);
+    if !caps.inspected {
+        println!("  {} — unknown (not fetched)", head);
+        return;
+    }
+    if !caps.has_capabilities() {
+        println!("  {} — pure Rattle (none)", head);
+        return;
+    }
+    println!("  {} — {}", head, audit::capability_summary_short(caps));
+    for hit in caps.unconfined_fns.iter().chain(&caps.unsafe_hits).chain(&caps.extern_hits) {
+        println!("      - {} :: {}", hit.file, hit.symbol);
+    }
+    for file in &caps.foreign_files {
+        println!("      - {} :: foreign file", file);
+    }
+}
+
 fn cmd_lemmas(
     query: &str,
     for_goal: Option<&str>,
@@ -3716,6 +3883,18 @@ fn cmd_update(
         archive::extract_tar_gz(&b_new, &d_new)?;
         let s_old = diff::snapshot_package_dir(&d_old)?;
         let s_new = diff::snapshot_package_dir(&d_new)?;
+        // Capability-gain check (stderr only: never pollutes `--json` stdout).
+        let caps_old = audit::scan_package_capabilities(&dep_name, Some(current_ver.clone()), &d_old, false);
+        let caps_new = audit::scan_package_capabilities(&dep_name, Some(latest.clone()), &d_new, false);
+        let old_totals = audit::capability_totals_for(&caps_old);
+        let new_totals = audit::capability_totals_for(&caps_new);
+        let gained = audit::CapabilityTotals::gains(&old_totals, &new_totals);
+        if !gained.is_zero() {
+            eprintln!(
+                "warning: capability gain in `{}` ({} -> {}): {} (run `maraca capabilities` to inspect)",
+                dep_name, current_ver, latest, gained.describe()
+            );
+        }
         let _ = fs::remove_dir_all(&tmp);
 
         let diff_rep = diff::diff_snapshots(&dep_name, &current_ver, &latest, &s_old, &s_new);
