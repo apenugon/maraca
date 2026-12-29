@@ -64,6 +64,9 @@ pub struct DepAuditFacts {
     pub version: String,
     pub kind: String,
     pub source_dir: String,
+    /// License the dependency declares in its own `maraca.toml` / `Seed.toml`
+    /// (trimmed). Empty when undeclared. Enforced by `[policy].allowed_licenses`.
+    pub license: String,
     pub proved: bool,
     pub axioms: Vec<String>,
     pub proof_holes: usize,
@@ -82,6 +85,23 @@ pub struct DepAuditFacts {
     /// Active security advisories matched against the locked version
     /// (only populated by `--online` runs; see [`apply_online_checks`]).
     pub advisories: Vec<DepAdvisory>,
+}
+
+/// Numeric severity rank for advisory filtering: higher means more severe.
+///
+/// Matches the ordering used by `maraca advisories --severity`. An unknown or
+/// empty string is treated as `informational` (rank 0) so a malformed advisory
+/// never ranks above a real finding.
+///
+/// `informational = 0, low = 1, medium = 2, high = 3, critical = 4`.
+pub fn severity_rank(s: &str) -> u8 {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "critical" => 4,
+        "high" => 3,
+        "medium" => 2,
+        "low" => 1,
+        _ => 0, // informational and anything unrecognized
+    }
 }
 
 /// Full zero-trust audit report for a workspace.
@@ -165,6 +185,24 @@ pub fn evaluate_dep_policy(
     active_compiler_sha256: Option<&str>,
 ) {
     facts.violations.clear();
+
+    // 0. License policy (`[policy].allowed_licenses`). Enforced at every trust
+    // level (including `permissive`): an allowlist of licenses is orthogonal to
+    // proof tier, so it runs before the permissive short-circuit below.
+    if !policy.allowed_licenses.is_empty() && facts.kind != "root" {
+        if facts.license.trim().is_empty() {
+            facts.violations.push(format!(
+                "has no declared license (policy requires one of: {})",
+                policy.allowed_licenses.join(", ")
+            ));
+        } else if !license_allowed(&facts.license, &policy.allowed_licenses) {
+            facts.violations.push(format!(
+                "declares license `{}` (not in [policy].allowed_licenses: {})",
+                facts.license.trim(),
+                policy.allowed_licenses.join(", ")
+            ));
+        }
+    }
 
     if policy.level == TrustLevel::Permissive {
         return;
@@ -444,6 +482,10 @@ pub fn inspect_dep_dir(
         version: version.to_string(),
         kind,
         source_dir: dir.display().to_string(),
+        license: dep_manifest
+            .as_ref()
+            .map(|m| m.seed.license.trim().to_string())
+            .unwrap_or_default(),
         proved,
         axioms,
         proof_holes: audit.proof_holes as usize,
@@ -471,6 +513,7 @@ pub fn apply_online_checks(
     resolved: &Resolution,
     default_registry: &str,
     token: Option<&str>,
+    min_rank: Option<u8>,
 ) {
     let strict = report.policy_level == "strict";
     for dep_idx in 0..report.dependencies.len() {
@@ -484,7 +527,7 @@ pub fn apply_online_checks(
         };
         let url = if reg_url.is_empty() { default_registry } else { reg_url };
         let reg = Registry::new(url, token.map(|s| s.to_string()));
-        check_advisories(&reg, dep, strict);
+        check_advisories(&reg, dep, strict, min_rank);
         match reg.seed_detail(&dep.name) {
             Err(e) => {
                 let msg = format!("online lookup failed ({}): {}", url, e);
@@ -570,7 +613,7 @@ pub fn apply_online_checks(
 /// never crash the audit:
 /// - HTTP 404 (endpoint not implemented) -> no note, no advisories.
 /// - Network error -> a single `online_notes` warning, no advisories.
-fn check_advisories(reg: &Registry, dep: &mut DepAuditFacts, strict: bool) {
+fn check_advisories(reg: &Registry, dep: &mut DepAuditFacts, strict: bool, min_rank: Option<u8>) {
     match reg.seed_advisories(&dep.name) {
         Err(e) if Registry::is_not_found(&e) => {
             // Registry predates the advisories API: silently skip.
@@ -582,11 +625,17 @@ fn check_advisories(reg: &Registry, dep: &mut DepAuditFacts, strict: bool) {
             let matching: Vec<SeedAdvisory> = resp
                 .advisories
                 .into_iter()
-                .filter(|a| a.status.trim() == "active" && version_matches_clauses(&dep.version, &a.affected_versions))
+                .filter(|a| advisory_affects_version(a, &dep.version))
                 .collect();
             for a in matching {
                 let sev = a.severity.trim().to_ascii_lowercase();
-                let blocking = strict || matches!(sev.as_str(), "high" | "critical");
+                // Explicit `--severity` sets the blocking threshold (all matching
+                // advisories are still displayed); without `--severity`, `strict`
+                // blocks on all severities and other policies block on high/critical.
+                let blocking = match min_rank {
+                    Some(threshold) => severity_rank(&sev) >= threshold,
+                    None => strict || matches!(sev.as_str(), "high" | "critical"),
+                };
                 let cve = a.cve_id.clone().filter(|s| !s.is_empty());
                 let msg = format!(
                     "security advisory {} [{}]{}: {} (affected: {}, patched: {}){}",
@@ -614,6 +663,154 @@ fn check_advisories(reg: &Registry, dep: &mut DepAuditFacts, strict: bool) {
                 });
             }
         }
+    }
+}
+
+/// True when `advisory` is an *active* advisory whose `affected_versions`
+/// clauses match `version`.
+///
+/// Withdrawn advisories never affect a version. This is the shared predicate
+/// used both by the audit report and by the post-`add`/`update` stderr warning,
+/// so both agree on what "affected" means.
+pub fn advisory_affects_version(advisory: &SeedAdvisory, version: &str) -> bool {
+    advisory.status.trim().to_ascii_lowercase() == "active"
+        && version_matches_clauses(version, &advisory.affected_versions)
+}
+
+/// One entry in the `maraca audit --online --fix` plan: either an executable
+/// upgrade, or a hold explaining why a dependency could not be auto-fixed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum AdvisoryFixAction {
+    /// Upgrade `seed` from `from` to the lowest valid semver `> from` that still
+    /// matches the manifest requirement (when present) and is free of every
+    /// active advisory in the plan input.
+    Upgrade {
+        seed: String,
+        from: String,
+        to: String,
+        resolved_advisories: Vec<String>,
+    },
+    /// No safe upgrade exists: either a fixed version sits outside the manifest
+    /// requirement, or nothing published fixes the active advisories yet.
+    Held {
+        seed: String,
+        current: String,
+        reason: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        blocking_constraint: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        candidate_outside_range: Option<String>,
+    },
+}
+
+/// Plan the fix for one advisory-affected dependency.
+///
+/// Picks the LOWEST valid semver version `> current_version` that (a) matches
+/// `req_str` when present and (b) is not affected by any active advisory in
+/// `advisories`. Falls back to a [`AdvisoryFixAction::Held`] when either a fixed
+/// version exists only outside the manifest range, or nothing published fixes
+/// the active advisories.
+pub fn plan_advisory_fix(
+    dep_name: &str,
+    current_version: &str,
+    req_str: Option<&str>,
+    available_versions: &[String],
+    advisories: &[SeedAdvisory],
+) -> AdvisoryFixAction {
+    let active: Vec<&SeedAdvisory> = advisories
+        .iter()
+        .filter(|a| a.status.trim().to_ascii_lowercase() == "active")
+        .collect();
+
+    // Parse the current version once; anything unparseable sorts last.
+    let cur = semver::Version::parse(current_version.trim()).ok();
+
+    // Candidate versions that are strictly newer than `current_version`, sorted
+    // ascending (lowest first) so we pick the minimal safe upgrade.
+    let mut newer: Vec<semver::Version> = available_versions
+        .iter()
+        .filter_map(|s| semver::Version::parse(s.trim()).ok())
+        .filter(|v| cur.as_ref().map_or(true, |c| v > c))
+        .collect();
+    newer.sort();
+
+    // A candidate is "safe" when it is not affected by any active advisory AND
+    // (when a requirement is present) it matches that requirement.
+    let is_safe = |v: &semver::Version| {
+        let affected = active
+            .iter()
+            .any(|a| version_matches_clauses(&v.to_string(), &a.affected_versions));
+        if affected {
+            return false;
+        }
+        match req_str.map(str::trim).filter(|s| !s.is_empty() && *s != "*") {
+            Some(req) => match semver::VersionReq::parse(req) {
+                Ok(vr) => vr.matches(v),
+                Err(_) => version_matches_clauses(&v.to_string(), req),
+            },
+            None => true,
+        }
+    };
+
+    if let Some(target) = newer.iter().find(|v| is_safe(v)) {
+        let resolved = active
+            .iter()
+            .filter(|a| !version_matches_clauses(&target.to_string(), &a.affected_versions))
+            .map(|a| a.id.clone())
+            .collect();
+        return AdvisoryFixAction::Upgrade {
+            seed: dep_name.to_string(),
+            from: current_version.to_string(),
+            to: target.to_string(),
+            resolved_advisories: resolved,
+        };
+    }
+
+    // No safe in-range upgrade. Was there a fixed (unaffected) newer version
+    // that only fell outside the manifest requirement?
+    let candidate_outside_range = newer
+        .iter()
+        .find(|v| {
+            let affected = active
+                .iter()
+                .any(|a| version_matches_clauses(&v.to_string(), &a.affected_versions));
+            !affected
+        })
+        .map(|v| v.to_string());
+
+    let (reason, blocking_constraint, candidate) = match (
+        req_str.map(str::trim).filter(|s| !s.is_empty() && *s != "*"),
+        candidate_outside_range,
+    ) {
+        (Some(req), Some(cand)) => (
+            format!("fixed in {cand}, held back by manifest requirement {req}"),
+            Some(req.to_string()),
+            Some(cand),
+        ),
+        (_, Some(cand)) => (
+            format!("fixed in {cand}, held back by manifest requirement"),
+            None,
+            Some(cand),
+        ),
+        (Some(req), None) => (
+            format!("no fixed version published yet"),
+            Some(req.to_string()),
+            None,
+        ),
+        (None, None) => (
+            format!("no fixed version published yet"),
+            None,
+            None,
+        ),
+    };
+
+    AdvisoryFixAction::Held {
+        seed: dep_name.to_string(),
+        current: current_version.to_string(),
+        reason,
+        blocking_constraint,
+        candidate_outside_range: candidate,
     }
 }
 
@@ -1240,6 +1437,38 @@ fn collect_files_with_ext(dir: &Path, ext: &str, out: &mut Vec<PathBuf>) {
 
 fn list_contains(list: &[String], needle: &str) -> bool {
     list.iter().any(|s| s == needle)
+}
+
+/// True when `lic` satisfies `[policy].allowed_licenses`.
+///
+/// Matching is case-insensitive: an entry matches if it equals the whole
+/// declared license, OR — for `" OR "` expressions (e.g. `"MIT OR Apache-2.0"`)
+/// — if at least one branch equals an entry.
+fn license_allowed(lic: &str, allowed: &[String]) -> bool {
+    fn strip_parens(s: &str) -> &str {
+        s.trim().trim_matches(|c| c == '(' || c == ')').trim()
+    }
+    let lic_lc = strip_parens(lic).to_ascii_lowercase();
+    for entry in allowed {
+        let entry = strip_parens(entry);
+        if entry.is_empty() {
+            continue;
+        }
+        let entry_lc = entry.to_ascii_lowercase();
+        if entry_lc == lic_lc {
+            return true;
+        }
+        // Split the declared license into `" OR "` branches and allow if any
+        // branch matches an entry exactly (case-insensitive).
+        if lic_lc.contains(" or ") {
+            for branch in lic_lc.split(" or ") {
+                if strip_parens(branch) == entry_lc {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 fn is_ident_start(c: char) -> bool {
@@ -2238,5 +2467,157 @@ mod capabilities_tests {
         assert_eq!(totals.uninspected_deps, 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn severity_rank_orders_levels_and_defaults_unknown_to_zero() {
+        assert_eq!(severity_rank("informational"), 0);
+        assert_eq!(severity_rank("low"), 1);
+        assert_eq!(severity_rank("medium"), 2);
+        assert_eq!(severity_rank("HIGH"), 3);
+        assert_eq!(severity_rank("Critical"), 4);
+        assert_eq!(severity_rank("unknown"), 0);
+        assert!(severity_rank("high") > severity_rank("medium"));
+    }
+
+    #[test]
+    fn plan_advisory_fix_picks_lowest_patched_in_range() {
+        let adv = crate::registry::SeedAdvisory {
+            id: "MARACA-2026-0100".to_string(),
+            seed_name: "demo_tls".to_string(),
+            severity: "high".to_string(),
+            status: "active".to_string(),
+            cve_id: None,
+            affected_versions: "<0.1.3".to_string(),
+            patched_versions: Some(">=0.1.3".to_string()),
+            summary: "nonce reuse".to_string(),
+        };
+        let available = vec![
+            "0.1.0".to_string(),
+            "0.1.2".to_string(),
+            "0.1.3".to_string(),
+            "0.1.4".to_string(),
+            "0.2.0".to_string(),
+        ];
+        let action = plan_advisory_fix("demo_tls", "0.1.1", Some("^0.1.0"), &available, &[adv]);
+        assert_eq!(
+            action,
+            AdvisoryFixAction::Upgrade {
+                seed: "demo_tls".to_string(),
+                from: "0.1.1".to_string(),
+                to: "0.1.3".to_string(),
+                resolved_advisories: vec!["MARACA-2026-0100".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn plan_advisory_fix_reports_held_when_blocked_by_range_or_unfixed() {
+        let adv = crate::registry::SeedAdvisory {
+            id: "MARACA-2026-0101".to_string(),
+            seed_name: "demo_tls".to_string(),
+            severity: "critical".to_string(),
+            status: "active".to_string(),
+            cve_id: None,
+            affected_versions: "<0.2.0".to_string(),
+            patched_versions: Some(">=0.2.0".to_string()),
+            summary: "breaking fix".to_string(),
+        };
+        // Blocked by manifest range ^0.1.0
+        let held = plan_advisory_fix(
+            "demo_tls",
+            "0.1.1",
+            Some("^0.1.0"),
+            &["0.1.1".into(), "0.1.5".into(), "0.2.0".into()],
+            &[adv.clone()],
+        );
+        match held {
+            AdvisoryFixAction::Held {
+                seed,
+                reason,
+                blocking_constraint,
+                candidate_outside_range,
+                ..
+            } => {
+                assert_eq!(seed, "demo_tls");
+                assert!(reason.contains("0.2.0"), "reason={reason}");
+                assert_eq!(blocking_constraint.as_deref(), Some("^0.1.0"));
+                assert_eq!(candidate_outside_range.as_deref(), Some("0.2.0"));
+            }
+            other => panic!("expected Held, got {other:?}"),
+        }
+        // Unfixed everywhere
+        let unfixed = plan_advisory_fix(
+            "demo_tls",
+            "0.1.1",
+            Some("^0.1.0"),
+            &["0.1.1".into(), "0.1.2".into()],
+            &[adv],
+        );
+        match unfixed {
+            AdvisoryFixAction::Held {
+                reason,
+                candidate_outside_range,
+                ..
+            } => {
+                assert!(reason.contains("no fixed version"), "reason={reason}");
+                assert!(candidate_outside_range.is_none());
+            }
+            other => panic!("expected Held, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn allowed_licenses_policy_allows_matching_and_rejects_disallowed_or_missing() {
+        let mut policy = crate::manifest::AuditPolicy::default();
+        policy.level = crate::manifest::TrustLevel::Permissive;
+        policy.allowed_licenses = vec!["MIT".to_string(), "Apache-2.0".to_string()];
+
+        let mk_facts = |lic: &str| DepAuditFacts {
+            name: "dep_x".to_string(),
+            version: "0.1.0".to_string(),
+            kind: "lib".to_string(),
+            source_dir: ".".to_string(),
+            license: lic.to_string(),
+            proved: true,
+            axioms: vec![],
+            proof_holes: 0,
+            unproved_modules: 0,
+            foreign_count: 0,
+            unsafe_count: 0,
+            unconfined_count: 0,
+            pub_fns: vec![],
+            contract_fns: vec![],
+            tier: "full_spec".to_string(),
+            vacuous_contracts: vec![],
+            called_fns: vec![],
+            compiler_sha256: None,
+            violations: vec![],
+            online_notes: vec![],
+            advisories: vec![],
+        };
+
+        // Dual OR expression matching Apache-2.0 -> allowed
+        let mut ok_dual = mk_facts("BSD-3-Clause OR Apache-2.0");
+        evaluate_dep_policy(&policy, &mut ok_dual, None);
+        assert!(ok_dual.violations.is_empty(), "got {:?}", ok_dual.violations);
+
+        // Disallowed license -> rejected even under Permissive trust level
+        let mut bad_gpl = mk_facts("GPL-3.0");
+        evaluate_dep_policy(&policy, &mut bad_gpl, None);
+        assert!(
+            bad_gpl.violations.iter().any(|v| v.contains("GPL-3.0")),
+            "got {:?}",
+            bad_gpl.violations
+        );
+
+        // Missing license -> rejected
+        let mut missing = mk_facts("");
+        evaluate_dep_policy(&policy, &mut missing, None);
+        assert!(
+            missing.violations.iter().any(|v| v.contains("no declared license")),
+            "got {:?}",
+            missing.violations
+        );
     }
 }

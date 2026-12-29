@@ -59,6 +59,10 @@ impl ResolveOptions {
     pub fn is_locked(self) -> bool {
         self.locked || self.frozen
     }
+
+    pub fn is_frozen(self) -> bool {
+        self.frozen
+    }
 }
 
 /// Loads/maintains `maraca.lock` (legacy `Seed.lock`) and resolves the dependency graph.

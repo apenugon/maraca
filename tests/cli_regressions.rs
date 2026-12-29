@@ -623,3 +623,52 @@ fn init_from_build_bazel_json_writes_loadable_manifest_and_gitattributes() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&app);
 }
+
+#[test]
+fn audit_invalid_severity_exits_nonzero_offline() {
+    let home = mk_tmp("audit-sev-home");
+    let app = mk_tmp("audit-sev-app");
+    write_minimal_crate(&app, "audit_sev", None);
+
+    let out = Command::new(maraca_bin())
+        .args(["audit", "--severity", "bogus"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "invalid --severity must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid --severity"),
+        "expected invalid --severity error, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+#[test]
+fn audit_fix_without_online_exits_nonzero_offline() {
+    let home = mk_tmp("audit-fix-home");
+    let app = mk_tmp("audit-fix-app");
+    write_minimal_crate(&app, "audit_fix", None);
+
+    let out = Command::new(maraca_bin())
+        .args(["audit", "--fix"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(!out.status.success(), "--fix without --online must fail");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("--online"),
+        "expected --online requirement error, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+

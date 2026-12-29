@@ -268,6 +268,11 @@ pub struct AuditPolicy {
     /// than `cooldown_hours` ago (0 = disabled; e.g. `72` for a 3-day cooldown).
     #[serde(default, alias = "cooldown-hours", skip_serializing_if = "is_zero_u64")]
     pub cooldown_hours: u64,
+    /// Licenses a dependency may declare (empty = any license permitted). Matching is
+    /// case-insensitive exact, or splitting an `" OR "` expression where at least one
+    /// branch is allowed. Enforced by `maraca audit`.
+    #[serde(default, alias = "allowed-licenses", skip_serializing_if = "Vec::is_empty")]
+    pub allowed_licenses: Vec<String>,
 }
 
 impl Default for AuditPolicy {
@@ -285,6 +290,7 @@ impl Default for AuditPolicy {
             deny_unconfined: false,
             deny_vacuous: false,
             cooldown_hours: 0,
+            allowed_licenses: Vec::new(),
         }
     }
 }

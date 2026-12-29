@@ -328,6 +328,15 @@ enum Command {
         /// Check locked versions online against maraca.dev for yanks, SHA-256, and compiler provenance
         #[arg(long)]
         online: bool,
+        /// Fail the audit only on advisories at or above this severity (informational, low, medium, high, critical); all matching advisories are still shown
+        #[arg(long, value_name = "LEVEL")]
+        severity: Option<String>,
+        /// Plan (and, without --dry-run, apply) safe advisory-driven upgrades; requires --online
+        #[arg(long)]
+        fix: bool,
+        /// With --fix: print the plan without modifying maraca.toml / the lockfile
+        #[arg(long)]
+        dry_run: bool,
         /// Registry URL (used with --online)
         #[arg(long)]
         registry: Option<String>,
@@ -1010,17 +1019,17 @@ fn run_cli() -> Result<()> {
                 cmd_verify(json, brief, skip_bazel, no_gen, regen, recheck_std, recheck_core, mutate, max_mutants, couplet, no_couplet)
             }
         }
-        Command::Audit { workspace, level, online, registry, mutate, max_mutants, reprove, couplet, protect_specs, sarif, json } => {
+        Command::Audit { workspace, level, online, registry, severity, fix, dry_run, mutate, max_mutants, reprove, couplet, protect_specs, sarif, json } => {
             if workspace {
                 run_over_workspace(|dir| {
                     let prev = std::env::current_dir()?;
                     std::env::set_current_dir(dir)?;
-                    let r = cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json);
+                    let r = cmd_audit(level.as_deref(), online, &registry, severity.as_deref(), fix, dry_run, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json);
                     let _ = std::env::set_current_dir(prev);
                     r
                 })
             } else {
-                cmd_audit(level.as_deref(), online, &registry, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json)
+                cmd_audit(level.as_deref(), online, &registry, severity.as_deref(), fix, dry_run, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json)
             }
         }
         Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, prove, json } => {
@@ -1710,7 +1719,7 @@ fn cmd_add(
     let config = registry::Config::load();
     let registry_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
 
-    let (name, (ver, _checksum)) = if let Some(p) = path {
+    let (name, (ver, _checksum)) = if let Some(ref p) = path {
         // Path dependency: validate it looks like a seed, lock with a tree hash.
         let abs = std::fs::canonicalize(&p)
             .with_context(|| format!("path dependency {} does not exist", p.display()))?;
@@ -1889,6 +1898,29 @@ fn cmd_add(
                 name,
                 audit::capability_summary_short(&caps)
             );
+        }
+    }
+    // Post-add security-advisory warning (registry deps only, never when frozen).
+    // Best-effort: network/registry errors must never fail `maraca add`. stderr
+    // only so `--json` stdout stays pure JSON.
+    if path.is_none() && git.is_none() && !lockfile::global_resolve_options().is_frozen() {
+        let config = registry::Config::load();
+        let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+        let reg = registry::Registry::new(&reg_url, config.token.clone());
+        if let Ok(resp) = reg.seed_advisories(&name) {
+            let matching: Vec<String> = resp
+                .advisories
+                .iter()
+                .filter(|a| audit::advisory_affects_version(a, &ver))
+                .map(|a| a.id.clone())
+                .collect();
+            if !matching.is_empty() {
+                eprintln!(
+                    "warning: `{name}@{ver}` is affected by {} security advisory(ies): {} (run `maraca audit --online --fix`)",
+                    matching.len(),
+                    matching.join(", ")
+                );
+            }
         }
     }
     if json {
@@ -2896,6 +2928,9 @@ fn cmd_audit(
     level_flag: Option<&str>,
     online: bool,
     registry_flag: &Option<String>,
+    severity_flag: Option<&str>,
+    fix: bool,
+    dry_run: bool,
     run_mutate: bool,
     max_mutants: usize,
     reprove: bool,
@@ -2904,9 +2939,29 @@ fn cmd_audit(
     sarif: bool,
     json: bool,
 ) -> Result<()> {
+    // Validate severity locally (offline) so bad input fails fast, matching
+    // `maraca advisories --severity`. `--fix` requires `--online`.
+    const VALID_SEVERITIES: &[&str] = &["critical", "high", "medium", "low", "informational"];
+    let min_rank: Option<u8> = match severity_flag {
+        Some(s) => {
+            let norm = s.trim().to_ascii_lowercase();
+            if !VALID_SEVERITIES.contains(&norm.as_str()) {
+                bail!(
+                    "invalid --severity `{}`; expected one of: {}",
+                    s,
+                    VALID_SEVERITIES.join(", ")
+                );
+            }
+            Some(audit::severity_rank(&norm))
+        }
+        None => None,
+    };
+    if fix && !online {
+        bail!("`--fix` requires `--online` (advisory-driven upgrades need the registry)");
+    }
     let root = manifest::find_manifest_dir(&std::env::current_dir()?)
         .context("no maraca.toml (or Seed.toml) found in this directory or any parent")?;
-    let m = Manifest::load(&root)?;
+    let mut m = Manifest::load(&root)?;
     let override_level = match level_flag {
         Some(s) => Some(manifest::TrustLevel::parse(s)?),
         None => None,
@@ -2920,10 +2975,104 @@ fn cmd_audit(
 
     let active_sha = active_compiler_sha256_opt();
     let mut report = audit::audit_workspace(&root, &m, &resolution, override_level, active_sha)?;
+    let mut fix_plan: Vec<audit::AdvisoryFixAction> = Vec::new();
     if online {
         let config = registry::Config::load();
         let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
-        audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref());
+        audit::apply_online_checks(&mut report, &resolution, &reg_url, config.token.as_deref(), min_rank);
+        // Advisory-driven auto-fix (`--fix`): for every dependency carrying an
+        // active advisory, plan (and optionally apply) the lowest safe upgrade.
+        if fix {
+            let config = registry::Config::load();
+            let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+            let reg = registry::Registry::new(&reg_url, config.token.clone());
+            let affected: Vec<String> = report
+                .dependencies
+                .iter()
+                .filter(|d| !d.advisories.is_empty())
+                .map(|d| d.name.clone())
+                .collect();
+            for dep_name in affected {
+                let Some(dep_facts) = report.dependencies.iter().find(|d| d.name == dep_name) else {
+                    continue;
+                };
+                let current_version = dep_facts.version.clone();
+                // Re-fetch the active advisories for this seed (raw records).
+                let advisories: Vec<registry::SeedAdvisory> = match reg.seed_advisories(&dep_name) {
+                    Ok(resp) => resp
+                        .advisories
+                        .into_iter()
+                        .filter(|a| {
+                            a.status.trim().to_ascii_lowercase() == "active"
+                                && audit::advisory_affects_version(a, &current_version)
+                        })
+                        .collect(),
+                    Err(_) => Vec::new(),
+                };
+                if advisories.is_empty() {
+                    continue;
+                }
+                let available: Vec<String> = match reg.seed_detail(&dep_name) {
+                    Ok(detail) => detail.versions.iter().map(|v| v.version.clone()).collect(),
+                    Err(_) => Vec::new(),
+                };
+                // Manifest requirement for this dep, if any (Simple or Table version).
+                let req_str = m
+                    .dependencies
+                    .get(&dep_name)
+                    .and_then(|d| d.version())
+                    .map(|s| s.to_string());
+                let action = audit::plan_advisory_fix(
+                    &dep_name,
+                    &current_version,
+                    req_str.as_deref(),
+                    &available,
+                    &advisories,
+                );
+                fix_plan.push(action);
+            }
+            // Apply the plan (unless `--dry-run`): rewrite pinned manifest
+            // requirements for every `Upgrade` and re-run lock resolution.
+            if !dry_run {
+                let upgrades: Vec<(String, String)> = fix_plan
+                    .iter()
+                    .filter_map(|a| match a {
+                        audit::AdvisoryFixAction::Upgrade { seed, to, .. } => {
+                            Some((seed.clone(), to.clone()))
+                        }
+                        audit::AdvisoryFixAction::Held { .. } => None,
+                    })
+                    .collect();
+                if !upgrades.is_empty() {
+                    let mut manifest_changed = false;
+                    for (dep_name, new_ver) in &upgrades {
+                        if let Some(existing) = m.dependencies.get(dep_name).cloned() {
+                            let bump_req = |old: Option<&str>| -> String {
+                                match old.map(str::trim) {
+                                    Some(o) if o.starts_with('^') => format!("^{new_ver}"),
+                                    _ => new_ver.clone(),
+                                }
+                            };
+                            let new_dep = match existing {
+                                Dependency::Table(mut t) => {
+                                    t.version = Some(bump_req(t.version.as_deref()));
+                                    Dependency::Table(t)
+                                }
+                                Dependency::Simple(old) => Dependency::Simple(bump_req(Some(&old))),
+                            };
+                            m.add_dependency(dep_name, new_dep);
+                            manifest_changed = true;
+                        }
+                    }
+                    if manifest_changed {
+                        m.save(&root)?;
+                    }
+                    let mut lock2 = lockfile::LockStore::load(&root)?;
+                    let _ = lock2.resolve_all(&root, &m)?;
+                    lock2.save(&root)?;
+                }
+            }
+        }
     }
     let mut reproved_results: Vec<serde_json::Value> = Vec::new();
     if reprove {
@@ -3089,20 +3238,21 @@ fn cmd_audit(
         let sarif_doc = build_sarif_report(&report, &spec_rep, mutation_rep.as_ref());
         println!("{}", serde_json::to_string_pretty(&sarif_doc)?);
     } else if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema_version": 1,
-                "spec_compliance": format!("{}/{}", spec_rep.full_spec_count, spec_rep.pub_fn_count),
-                "policy_audit": report,
-                "spec_strength": spec_rep,
-                "mutation": mutation_rep,
-                "couplet": couplet_rep,
-                "rattle_guard": rg_rep,
-                "reproved": if reprove { Some(&reproved_results) } else { None },
-                "passed": report.passed && !mutation_failed && !couplet_failed && !rg_failed,
-            }))?
-        );
+        let mut out = serde_json::json!({
+            "schema_version": 1,
+            "spec_compliance": format!("{}/{}", spec_rep.full_spec_count, spec_rep.pub_fn_count),
+            "policy_audit": report,
+            "spec_strength": spec_rep,
+            "mutation": mutation_rep,
+            "couplet": couplet_rep,
+            "rattle_guard": rg_rep,
+            "reproved": if reprove { Some(&reproved_results) } else { None },
+            "passed": report.passed && !mutation_failed && !couplet_failed && !rg_failed,
+        });
+        if fix {
+            out["fix_plan"] = serde_json::to_value(&fix_plan)?;
+        }
+        println!("{}", serde_json::to_string_pretty(&out)?);
     } else {
         audit::print_report(&report);
         print_spec_strength_summary(&spec_rep);
@@ -3123,11 +3273,48 @@ fn cmd_audit(
         if let Some(ref rg) = rg_rep {
             rattle_guard::print_rattle_guard_summary(rg);
         }
+        if fix {
+            print_fix_plan(&fix_plan, dry_run);
+        }
     }
     if !report.passed || mutation_failed || couplet_failed || rg_failed {
         std::process::exit(1);
     }
     Ok(())
+}
+
+/// Print the `maraca audit --online --fix` plan in human-readable form.
+fn print_fix_plan(plan: &[audit::AdvisoryFixAction], dry_run: bool) {
+    if plan.is_empty() {
+        println!("  advisory fix    : nothing to fix (no affected dependencies)");
+        return;
+    }
+    println!("  advisory fix    : {} planned action(s){}", plan.len(), if dry_run { " (dry-run: not applied)" } else { "" });
+    for action in plan {
+        match action {
+            audit::AdvisoryFixAction::Upgrade { seed, from, to, resolved_advisories } => {
+                println!(
+                    "    ↑ upgrade {} {} -> {} (resolves: {})",
+                    seed,
+                    from,
+                    to,
+                    if resolved_advisories.is_empty() { "-".to_string() } else { resolved_advisories.join(", ") }
+                );
+            }
+            audit::AdvisoryFixAction::Held { seed, current, reason, candidate_outside_range, .. } => {
+                println!(
+                    "    ⏸ hold {} v{}: {}{}",
+                    seed,
+                    current,
+                    reason,
+                    candidate_outside_range
+                        .as_ref()
+                        .map(|c| format!(" (candidate outside range: {c})"))
+                        .unwrap_or_default()
+                );
+            }
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3996,6 +4183,24 @@ fn cmd_update(
                 "status": "up_to_date"
             }));
             continue;
+        }
+
+        // Post-update security-advisory warning (best-effort: never fails
+        // `maraca update`; stderr only so `--json` stdout stays pure JSON).
+        if let Ok(resp) = reg.seed_advisories(&dep_name) {
+            let matching: Vec<String> = resp
+                .advisories
+                .iter()
+                .filter(|a| audit::advisory_affects_version(a, &latest))
+                .map(|a| a.id.clone())
+                .collect();
+            if !matching.is_empty() {
+                eprintln!(
+                    "warning: `{dep_name}@{latest}` is affected by {} security advisory(ies): {} (run `maraca audit --online --fix`)",
+                    matching.len(),
+                    matching.join(", ")
+                );
+            }
         }
 
         // Contract-aware upgrade check!
