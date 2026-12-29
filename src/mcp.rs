@@ -409,6 +409,27 @@ fn tool_definitions() -> Value {
                 "idempotentHint": true,
                 "openWorldHint": true
             }
+        },
+        {
+            "name": "maraca_bisect",
+            "description": "Binary-search changed dependency versions against a known-good lockfile path or git revision (e.g. HEAD~1) in an isolated zero-mutation tempdir to pinpoint the exact dependency & version that broke a proof, enriched with zero-download maraca-version-diff-v1 contract/capability diff.",
+            "inputSchema": {
+                "type": "object",
+                "required": ["good"],
+                "properties": {
+                    "good": { "type": "string", "description": "Earlier lockfile path or git revision (e.g. HEAD~1)" },
+                    "dep": { "type": "string", "description": "Restrict bisection to one dependency name" },
+                    "path": { "type": "string", "description": "Project directory (defaults to current working directory)" },
+                    "timeout": { "type": "integer", "description": "Per-probe timeout in seconds (default 180)" },
+                    "registry": { "type": "string", "description": "Registry URL override (auth token NEVER sent)" }
+                }
+            },
+            "annotations": {
+                "readOnlyHint": true,
+                "destructiveHint": false,
+                "idempotentHint": true,
+                "openWorldHint": true
+            }
         }
     ])
 }
@@ -802,6 +823,91 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 Ok(audit::capabilities_report(&root, &m))
             }
         }
+        "maraca_bisect" => {
+            let good = args
+                .get("good")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| anyhow::anyhow!("missing required `good` parameter"))?;
+            let dep = args.get("dep").and_then(|v| v.as_str());
+            let timeout = args.get("timeout").and_then(|v| v.as_u64()).unwrap_or(180);
+            let path_arg = args.get("path").and_then(|v| v.as_str());
+            let reg_target = registry_for(args, &config);
+
+            // Resolve project directory with path containment enforcement.
+            let base_cwd = std::env::current_dir()?;
+            let project_dir = resolve_contained_path(&base_cwd, path_arg)?;
+
+            // Discover manifest root.
+            let root = manifest::find_manifest_dir(&project_dir).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no maraca.toml (or Seed.toml) found in {} or any parent directory",
+                    project_dir.display()
+                )
+            })?;
+
+            // Load current lockfile (Lockfile::load takes the project directory).
+            let _current_lock_path = manifest::lock_path(&root).ok_or_else(|| {
+                anyhow::anyhow!("no lockfile found in {}", root.display())
+            })?;
+            let current_lock = manifest::Lockfile::load(&root)?;
+
+            // Load known-good lockfile.
+            let (good_source, good_lock) = crate::bisect::load_good_lockfile(&root, good)?;
+
+            // Diff the lockfiles.
+            let dep_filter = dep.map(str::trim).filter(|s| !s.is_empty());
+            let changed = crate::bisect::diff_lockfiles(&good_lock, &current_lock, dep_filter)?;
+
+            // Run the bisection with isolated probe, registry detail, and version diff.
+            let report = crate::bisect::run_bisect(
+                &good_source,
+                &changed,
+                |_label, overrides| {
+                    crate::bisect::probe_project_isolated(
+                        &root,
+                        overrides,
+                        timeout,
+                        &reg_target.base,
+                    )
+                },
+                |pkg_name| {
+                    // List versions from registry for this package.
+                    reg_target
+                        .seed_detail(pkg_name)
+                        .map(|detail| {
+                            detail
+                                .versions
+                                .iter()
+                                .map(|v| v.version.clone())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                },
+                |pkg_name, from_ver, to_ver| {
+                    // Fetch zero-download version diff.
+                    reg_target
+                        .get_version_diff(pkg_name, Some(from_ver), Some(to_ver))
+                        .ok()
+                },
+            );
+
+            // Build the JSON response with report fields and provenance.
+            let exit_code = report.exit_code();
+            let reg_url = reg_target.base;
+            Ok(json!({
+                "schema": report.schema,
+                "good_source": report.good_source,
+                "changed_packages": serde_json::to_value(&report.changed_packages)?,
+                "states": serde_json::to_value(&report.states)?,
+                "outcome": serde_json::to_value(&report.outcome)?,
+                "exit_code": exit_code,
+                "_provenance": {
+                    "registry": reg_url,
+                    "contains_untrusted_third_party_text": true,
+                    "token_sent": false
+                }
+            }))
+        }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
     }
 }
@@ -811,6 +917,76 @@ fn resolve_dir(opt: Option<&str>) -> Result<PathBuf> {
         Some(s) if !s.trim().is_empty() => Ok(PathBuf::from(s)),
         _ => Ok(std::env::current_dir()?),
     }
+}
+
+/// Resolve a path argument within the workspace, optionally enforcing containment
+/// unless `MARACA_MCP_ALLOW_OUTSIDE_CWD` is set to "1".
+///
+/// When `requested` is `None` or empty, returns `base_cwd`. Otherwise, resolves
+/// relative paths against `base_cwd`, canonicalizes, and checks containment.
+fn resolve_contained_path(base_cwd: &Path, requested: Option<&str>) -> Result<PathBuf> {
+    // No path requested: use base.
+    let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(base_cwd.to_path_buf());
+    };
+
+    // Resolve relative paths against base_cwd.
+    let resolved = if Path::new(raw).is_absolute() {
+        PathBuf::from(raw)
+    } else {
+        base_cwd.join(raw)
+    };
+
+    // Lexically normalize `.` and `..` components first so non-existent traversal
+    // paths like `subdir/../../outside` cannot slip past `Path::starts_with`.
+    let mut normalized = PathBuf::new();
+    for comp in resolved.components() {
+        match comp {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                normalized.pop();
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+
+    // Canonicalize base and normalized target (handling non-existent targets gracefully).
+    let canon_base = base_cwd
+        .canonicalize()
+        .unwrap_or_else(|_| base_cwd.to_path_buf());
+
+    let canon_resolved = match normalized.canonicalize() {
+        Ok(p) => p,
+        Err(_) => {
+            // If target doesn't exist yet, canonicalize its nearest existing ancestor
+            // and re-append the already-normalized relative tail.
+            normalized
+                .ancestors()
+                .find(|p| p.exists())
+                .and_then(|existing_path| {
+                    let canon_existing = existing_path.canonicalize().ok()?;
+                    let rest = normalized.strip_prefix(existing_path).unwrap_or(Path::new(""));
+                    Some(canon_existing.join(rest))
+                })
+                .unwrap_or(normalized)
+        }
+    };
+
+    // Check containment unless override is set.
+    let allow_outside = std::env::var("MARACA_MCP_ALLOW_OUTSIDE_CWD")
+        .ok()
+        .as_deref()
+        == Some("1");
+
+    if !allow_outside && !canon_resolved.starts_with(&canon_base) {
+        anyhow::bail!(
+            "path `{}` escapes the MCP server workspace root `{}` (set MARACA_MCP_ALLOW_OUTSIDE_CWD=1 to override)",
+            raw,
+            base_cwd.display()
+        );
+    }
+
+    Ok(canon_resolved)
 }
 
 #[cfg(test)]
@@ -857,9 +1033,10 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_check_advisories"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_verify_log"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_capabilities"));
-        // Exactly 15 local stdio tools, each with a unique name and a valid
+        assert!(tools.iter().any(|t| t["name"] == "maraca_bisect"));
+        // Exactly 16 local stdio tools, each with a unique name and a valid
         // object-shaped input schema (guards against accidental duplicates).
-        assert_eq!(tools.len(), 15, "expected 15 local stdio MCP tools");
+        assert_eq!(tools.len(), 16, "expected 16 local stdio MCP tools");
         let mut names: Vec<String> = tools
             .iter()
             .map(|t| t["name"].as_str().expect("tool name").to_string())
@@ -867,7 +1044,7 @@ mod tests {
         names.sort_unstable();
         let mut uniq = names.clone();
         uniq.dedup();
-        assert_eq!(uniq.len(), 15, "tool names must be unique: {names:?}");
+        assert_eq!(uniq.len(), 16, "tool names must be unique: {names:?}");
         for t in tools {
             assert_eq!(t["inputSchema"]["type"], "object", "tool {}", t["name"]);
             assert!(
@@ -1146,12 +1323,12 @@ mod tests {
         (format!("http://127.0.0.1:{port}"), handle)
     }
 
-    /// All 15 tools must expose MCP 2025-03-26 annotations and never be destructive.
+    /// All 16 tools must expose MCP 2025-03-26 annotations and never be destructive.
     #[test]
     fn mcp_tools_have_annotations() {
         let defs = tool_definitions();
         let tools = defs.as_array().unwrap();
-        assert_eq!(tools.len(), 15);
+        assert_eq!(tools.len(), 16);
 
         for t in tools {
             let name = t["name"].as_str().expect("tool name");
@@ -1248,5 +1425,84 @@ mod tests {
         assert_eq!(payload["_provenance"]["contains_untrusted_third_party_text"], true);
         assert_eq!(payload["_provenance"]["token_sent"], false);
         assert!(payload["results"]["seeds"].is_array());
+    }
+
+    /// Verify maraca_bisect is in tool_definitions() with correct schema and annotations.
+    #[test]
+    fn mcp_bisect_tool_schema() {
+        let defs = tool_definitions();
+        let bisect = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "maraca_bisect")
+            .expect("maraca_bisect advertised in tools/list");
+
+        // Check input schema.
+        let schema = &bisect["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        let required = schema["required"].as_array().expect("bisect has required fields");
+        assert!(required.contains(&serde_json::json!("good")), "good must be required");
+
+        let props = schema["properties"].as_object().unwrap();
+        assert!(props.contains_key("good"), "missing good parameter");
+        assert!(props.contains_key("dep"), "missing dep parameter");
+        assert!(props.contains_key("path"), "missing path parameter");
+        assert!(props.contains_key("timeout"), "missing timeout parameter");
+        assert!(props.contains_key("registry"), "missing registry parameter");
+        assert_eq!(props["good"]["type"], "string");
+        assert_eq!(props["dep"]["type"], "string");
+        assert_eq!(props["path"]["type"], "string");
+        assert_eq!(props["timeout"]["type"], "integer");
+        assert_eq!(props["registry"]["type"], "string");
+
+        // Check annotations.
+        let annot = &bisect["annotations"];
+        assert_eq!(annot["readOnlyHint"], true, "maraca_bisect must be readOnly");
+        assert_eq!(annot["destructiveHint"], false, "maraca_bisect must not be destructive");
+        assert_eq!(annot["idempotentHint"], true);
+        assert_eq!(annot["openWorldHint"], true);
+    }
+
+    /// Verify resolve_contained_path enforces path containment correctly.
+    #[test]
+    fn test_resolve_contained_path() {
+        let base = std::env::temp_dir().join(format!("maraca-mcp-test-path-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base.join("subdir")).unwrap();
+
+        // None/empty returns base.
+        let none_result = resolve_contained_path(&base, None).unwrap();
+        assert_eq!(none_result, base);
+
+        let empty_result = resolve_contained_path(&base, Some("")).unwrap();
+        assert_eq!(empty_result, base);
+
+        // Subdirectory within base is allowed.
+        let subdir_result = resolve_contained_path(&base, Some("subdir")).unwrap();
+        assert!(subdir_result.starts_with(&base));
+        assert!(subdir_result.ends_with("subdir"));
+
+        // Relative path within base is allowed.
+        let rel_result = resolve_contained_path(&base, Some("subdir/nested/file.txt")).unwrap();
+        assert!(rel_result.starts_with(&base));
+
+        // Traversal outside base is rejected (both direct and nested non-existent `subdir/../../outside`).
+        std::env::remove_var("MARACA_MCP_ALLOW_OUTSIDE_CWD");
+        for bad in ["../outside", "subdir/../../outside"] {
+            let outside_result = resolve_contained_path(&base, Some(bad));
+            assert!(outside_result.is_err(), "expected traversal `{bad}` to be rejected");
+            let err_msg = outside_result.unwrap_err().to_string();
+            assert!(err_msg.contains("escapes the MCP server workspace root"), "{err_msg}");
+            assert!(err_msg.contains("MARACA_MCP_ALLOW_OUTSIDE_CWD=1"), "{err_msg}");
+        }
+
+        // With override set, traversal is allowed.
+        std::env::set_var("MARACA_MCP_ALLOW_OUTSIDE_CWD", "1");
+        let override_result = resolve_contained_path(&base, Some("../outside"));
+        assert!(override_result.is_ok());
+        std::env::remove_var("MARACA_MCP_ALLOW_OUTSIDE_CWD");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
