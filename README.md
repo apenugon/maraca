@@ -138,7 +138,16 @@ maraca inspect sha256 --contracts --json
 
 ---
 
-## What's New (v0.1.26 – v0.1.31)
+## What's New (v0.1.26 – v0.1.32)
+
+### Safe Global Program Tracking & Upgrade Preview (`maraca install --list | --check | --upgrade`, v0.1.32)
+Every `maraca install <program>` now tracks the installed verified binary (`~/.maraca/installed.json`, `maraca-installed-v1`). Run `maraca install --list [--json]` to inspect installed programs, `maraca install --check [--json]` (or `--upgrade --dry-run`) to preview available updates with zero-download `maraca-version-diff-v1` capability-escalation & contract-weakening checks, and `maraca install --upgrade` to safely upgrade programs (automatically blocking risky escalations/weakenings unless `--force`). Also hardens `maraca bisect` to distinguish transient registry outages from proof failures.
+
+```sh
+maraca install --list
+maraca install --check --json
+maraca install --upgrade --dry-run
+```
 
 ### `maraca_bisect` MCP Tool, Universal Workspace Sandboxing & `--read-only` Mode (v0.1.31)
 Local `maraca mcp` now exposes **16 stdio tools** including `maraca_bisect` (automated O(log N + log V) proof-regression bisection with zero-download culprit contract diff directly inside your AI coding agent), enforces lexically-normalized workspace path containment across every local filesystem tool (blocking `../` escapes unless `MARACA_MCP_ALLOW_OUTSIDE_CWD=1`), and adds `maraca mcp --read-only` to expose and allow strictly `readOnlyHint: true` tools.
