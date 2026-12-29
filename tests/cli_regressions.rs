@@ -252,3 +252,197 @@ fn advisories_invalid_severity_exits_nonzero_offline() {
     );
     let _ = fs::remove_dir_all(&home);
 }
+
+/// `maraca init --from rattlebell.json` must convert a Rattlebell manifest into
+/// a clean `maraca.toml` that loads with `maraca lock` (fully offline: no deps,
+/// empty PATH so any network attempt would fail loudly).
+#[test]
+fn init_from_rattlebell_json_writes_loadable_manifest() {
+    let home = mk_tmp("init-rattlebell-home");
+    let app = mk_tmp("init-rattlebell-app");
+    // Local path dependency stand-in so the lock step stays fully offline.
+    let dep_dep = mk_tmp("init-rattlebell-dep");
+    fs::create_dir_all(dep_dep.join("src")).unwrap();
+    fs::write(
+        dep_dep.join("maraca.toml"),
+        "[seed]\nname = \"ignore\"\nversion = \"0.4.0\"\nedition = \"2026\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(dep_dep.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+    fs::write(
+        app.join("rattlebell.json"),
+        r#"{
+  "name": "sift-tool",
+  "version": "1.0.0",
+  "description": "fast file finder",
+  "license": "Apache-2.0",
+  "dependencies": {
+    "ignore": "0.4.0"
+  },
+  "kind": "bin",
+  "entry": "src/main.rt"
+}"#,
+    )
+    .unwrap();
+
+    let out = Command::new(maraca_bin())
+        .args(["init", "--from", "rattlebell.json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`maraca init --from rattlebell.json` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let manifest_path = app.join("maraca.toml");
+    assert!(manifest_path.is_file(), "maraca.toml must be created");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    assert!(text.contains("sift_tool"), "manifest must carry the imported name; got:\n{text}");
+    assert!(text.contains("ignore"), "manifest must carry the imported dependency; got:\n{text}");
+    assert!(app.join("rattlebell.json").is_file(), "source manifest must be left in place");
+
+    // The generated maraca.toml must load cleanly: prove it by locking with a
+    // local path dependency (offline: empty PATH, no registry needed).
+    let rewritten = text.replace(
+        "ignore = \"0.4.0\"",
+        &format!(
+            "ignore = {{ version = \"0.4.0\", path = \"{}\" }}",
+            dep_dep.display().to_string().replace('\\', "/")
+        ),
+    );
+    fs::write(&manifest_path, &rewritten).unwrap();
+    let lock_out = Command::new(maraca_bin())
+        .args(["lock"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "`maraca lock` must load the imported maraca.toml cleanly:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lock_out.stdout),
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+    assert!(app.join("maraca.lock").is_file(), "maraca.lock must be generated");
+
+    // A second init --from must fail cleanly without clobbering the manifest.
+    let again = Command::new(maraca_bin())
+        .args(["init", "--from", "rattlebell.json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        !again.status.success(),
+        "second `maraca init --from` must fail when maraca.toml already exists"
+    );
+    assert_eq!(
+        fs::read_to_string(&manifest_path).unwrap(),
+        rewritten,
+        "existing maraca.toml must not be touched"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+    let _ = fs::remove_dir_all(&dep_dep);
+}
+
+/// `maraca init --from Rattle.json` must convert an RFC 0000 Rattle manifest
+/// (with `requires`) into a loadable `maraca.toml`.
+#[test]
+fn init_from_rattle_json_writes_loadable_manifest() {
+    let home = mk_tmp("init-rattle-home");
+    let app = mk_tmp("init-rattle-app");
+    // Local path dependency stand-in so the lock step stays fully offline.
+    let dep_dep = mk_tmp("init-rattle-dep");
+    fs::create_dir_all(dep_dep.join("src")).unwrap();
+    fs::write(
+        dep_dep.join("maraca.toml"),
+        "[seed]\nname = \"sha_256\"\nversion = \"0.4.0\"\nedition = \"2026\"\nkind = \"lib\"\n",
+    )
+    .unwrap();
+    fs::write(dep_dep.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(app.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+    fs::write(
+        app.join("Rattle.json"),
+        r#"{
+  "name": "my-hmac",
+  "version": "0.4.0",
+  "description": "HMAC toolkit",
+  "license": "MIT",
+  "crates": {
+    "my-hmac": { "path": "src/lib.rt", "deps": ["std"] }
+  },
+  "requires": {
+    "sha-256": "0.4.0"
+  }
+}"#,
+    )
+    .unwrap();
+    let src_before = fs::read_to_string(app.join("src/lib.rt")).unwrap();
+
+    let out = Command::new(maraca_bin())
+        .args(["init", "--from", "Rattle.json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`maraca init --from Rattle.json` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let manifest_path = app.join("maraca.toml");
+    assert!(manifest_path.is_file(), "maraca.toml must be created");
+    let text = fs::read_to_string(&manifest_path).unwrap();
+    assert!(text.contains("my_hmac"), "manifest must carry the imported name; got:\n{text}");
+    assert!(text.contains("sha_256"), "manifest must carry the normalized dep; got:\n{text}");
+    // Existing src/ files must not be clobbered.
+    assert_eq!(
+        fs::read_to_string(app.join("src/lib.rt")).unwrap(),
+        src_before,
+        "existing src/lib.rt must be left untouched"
+    );
+
+    // Point the imported dep at a local path so locking stays fully offline.
+    fs::write(
+        app.join("maraca.toml"),
+        text.replace(
+            "sha_256 = \"0.4.0\"",
+            &format!(
+                "sha_256 = {{ version = \"0.4.0\", path = \"{}\" }}",
+                dep_dep.display().to_string().replace('\\', "/")
+            ),
+        ),
+    )
+    .unwrap();
+
+    let lock_out = Command::new(maraca_bin())
+        .args(["lock"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        lock_out.status.success(),
+        "`maraca lock` must load the imported maraca.toml cleanly:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&lock_out.stdout),
+        String::from_utf8_lossy(&lock_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+    let _ = fs::remove_dir_all(&dep_dep);
+}

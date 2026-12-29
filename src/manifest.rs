@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
+use serde_json::Value as JsonValue;
 use toml;
 
 /// Where a locked dependency came from.
@@ -815,6 +816,433 @@ impl Manifest {
     }
 }
 
+/// Normalize a foreign package name into a valid maraca seed name: lowercase,
+/// `-` → `_`, and every other character outside `[a-z0-9_]` replaced with `_`
+/// (RFC 0000 keeps `__`/`___` reserved for owners/internal crates, so repeated
+/// separators collapse and leading/trailing underscores are trimmed).
+pub fn normalize_seed_name(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut prev_underscore = false;
+    for c in raw.chars() {
+        let mapped = if c.is_ascii_uppercase() {
+            c.to_ascii_lowercase()
+        } else if c.is_ascii_alphanumeric() {
+            c
+        } else {
+            '_'
+        };
+        if mapped == '_' {
+            // Collapse runs of underscores and skip leading ones (RFC 0000
+            // reserves `__`/`___` for owners/internal crates).
+            if prev_underscore || out.is_empty() {
+                continue;
+            }
+            prev_underscore = true;
+        } else {
+            prev_underscore = false;
+        }
+        out.push(mapped);
+    }
+    while out.ends_with('_') {
+        out.pop();
+    }
+    out
+}
+
+/// Coerce a semver-ish version string (e.g. `1`, `0.4`, `v0.4.0`) into a valid
+/// semver `major.minor.patch` string, keeping a leading `^` / `~` / `=` prefix.
+pub fn normalize_semver(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let (prefix, rest) = trimmed
+        .strip_prefix('^')
+        .map(|r| ("^", r))
+        .or_else(|| trimmed.strip_prefix('~').map(|r| ("~", r)))
+        .or_else(|| trimmed.strip_prefix('=').map(|r| ("", r)))
+        .unwrap_or(("", trimmed));
+    let rest = rest.trim_start_matches('v');
+    let parts: Vec<&str> = rest.split('.').collect();
+    match parts.len() {
+        0 => format!("{prefix}0.0.0"),
+        1 => format!("{prefix}{}.0.0", parts[0]),
+        2 => format!("{prefix}{}.{}.0", parts[0], parts[1]),
+        _ => format!("{prefix}{rest}"),
+    }
+}
+
+/// Coerce an edition string to a bare year (e.g. `"rust-2021"` → `"2021"`),
+/// falling back to `2026` when unparseable.
+pub fn normalize_edition(raw: &str) -> String {
+    let digits: String = raw.chars().filter(|c| c.is_ascii_digit()).collect();
+    match digits.len() {
+        4 => digits,
+        _ => "2026".to_string(),
+    }
+}
+
+/// Read `rattle`, `edition`, and `requires` (map of dep → version) from a JSON
+/// object, accepting either the RFC 0000 top-level layout or a nested `package`
+/// table, plus the `deps` / `dependencies` / `rattlebell` aliases for deps.
+fn json_package_fields(v: &JsonValue) -> (String, String, BTreeMap<String, String>) {
+    let mut rattle = String::new();
+    let mut edition = String::new();
+    let mut requires: BTreeMap<String, String> = BTreeMap::new();
+    fn visit(
+        val: &JsonValue,
+        rattle: &mut String,
+        edition: &mut String,
+        requires: &mut BTreeMap<String, String>,
+    ) {
+        let Some(obj) = val.as_object() else { return };
+        if rattle.is_empty() {
+            if let Some(r) = obj.get("rattle").and_then(|r| r.as_str()) {
+                *rattle = r.to_string();
+            }
+        }
+        if edition.is_empty() {
+            if let Some(e) = obj.get("edition").and_then(|e| e.as_str()) {
+                *edition = e.to_string();
+            }
+        }
+        for key in ["requires", "deps", "dependencies"] {
+            if let Some(map) = obj.get(key).and_then(|m| m.as_object()) {
+                for (dep_name, dep_val) in map {
+                    let ver = match dep_val {
+                        JsonValue::String(s) => s.clone(),
+                        JsonValue::Object(o) => o
+                            .get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("*")
+                            .to_string(),
+                        _ => continue,
+                    };
+                    requires.entry(dep_name.clone()).or_insert(ver);
+                }
+            }
+        }
+    }
+    visit(v, &mut rattle, &mut edition, &mut requires);
+    if let Some(pkg) = v.get("package") {
+        visit(pkg, &mut rattle, &mut edition, &mut requires);
+    }
+    (rattle, edition, requires)
+}
+
+/// Extract `[seed]`/`[package]`-style fields (name/version/description/license/
+/// repository/edition) plus `[dependencies]` from a parsed TOML document.
+fn toml_package_fields(doc: &toml::Value) -> (BTreeMap<String, String>, BTreeMap<String, toml::Value>) {
+    let mut meta: BTreeMap<String, String> = BTreeMap::new();
+    let mut deps: BTreeMap<String, toml::Value> = BTreeMap::new();
+    for table_key in ["package", "seed"] {
+        if let Some(t) = doc.get(table_key).and_then(|t| t.as_table()) {
+            for (k, v) in t {
+                if let Some(s) = v.as_str() {
+                    meta.entry(k.clone()).or_insert_with(|| s.to_string());
+                }
+            }
+        }
+    }
+    for table_key in ["dependencies", "deps"] {
+        if let Some(t) = doc.get(table_key).and_then(|t| t.as_table()) {
+            for (k, v) in t {
+                deps.entry(k.clone()).or_insert_with(|| v.clone());
+            }
+        }
+    }
+    (meta, deps)
+}
+
+/// Build a `Dependency` from a TOML dependency value: either a bare version
+/// string or a `{ version = "...", path = "...", git = "..." }` table.
+fn dep_from_toml(name: &str, val: &toml::Value) -> Result<Dependency> {
+    if let Some(s) = val.as_str() {
+        return Ok(Dependency::Simple(normalize_semver(s)));
+    }
+    let tbl = val
+        .as_table()
+        .with_context(|| format!("dependency `{name}` must be a version string or table"))?;
+    let mut table = DepTable::default();
+    if let Some(v) = tbl.get("version").and_then(|v| v.as_str()) {
+        table.version = Some(normalize_semver(v));
+    }
+    if let Some(p) = tbl.get("path").and_then(|v| v.as_str()) {
+        table.path = Some(p.to_string());
+    }
+    if let Some(g) = tbl.get("git").and_then(|v| v.as_str()) {
+        table.git = Some(g.to_string());
+    }
+    if let Some(r) = tbl.get("registry").and_then(|v| v.as_str()) {
+        table.registry = Some(r.to_string());
+    }
+    if table.version.is_none() && table.path.is_none() && table.registry.is_none() && table.git.is_none() {
+        bail!("dependency `{name}` has an empty table form (add a version, path, or git field)");
+    }
+    Ok(Dependency::Table(table))
+}
+
+/// Convert an existing Rattle project manifest into a clean maraca [`Manifest`].
+///
+/// Auto-detects the source format by filename and key layout:
+/// - `Rattle.json` — RFC 0000 / `cargo-rattle` (top-level or `package` table).
+/// - `rattlebell.json` — flat JSON with `dependencies` map and optional `kind`/`entry`/`bin`.
+/// - `rtly.toml` / `Rattle.toml` — TOML `[package]` or `[seed]` + `[dependencies]`.
+/// - `Seed.toml` — native maraca manifest (delegates to [`Manifest::from_str`]).
+pub fn import_foreign_manifest(path: &Path) -> Result<Manifest> {
+    let text = fs::read_to_string(path)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let dir = path.parent();
+    let m = if file_name.ends_with(".json") {
+        import_json_manifest(&text, dir)?
+    } else if file_name.ends_with(".toml") {
+        import_toml_manifest(&text, dir, &file_name)?
+    } else {
+        bail!(
+            "unrecognized manifest `{}`: expected a .json or .toml file \
+             (Rattle.json, rattlebell.json, rtly.toml, Rattle.toml, or Seed.toml)",
+            path.display()
+        );
+    };
+    validate(&m).with_context(|| format!("invalid imported manifest {}", path.display()))?;
+    Ok(m)
+}
+
+fn import_json_manifest(text: &str, dir: Option<&Path>) -> Result<Manifest> {
+    let v: JsonValue =
+        serde_json::from_str(text).with_context(|| "failed to parse JSON manifest (expected a JSON object)")?;
+    let obj = v
+        .as_object()
+        .context("JSON manifest must be an object with a `name` and `version` field")?;
+
+    let pkg = obj.get("package");
+    let name_raw = obj
+        .get("name")
+        .or_else(|| pkg.and_then(|p| p.get("name")))
+        .and_then(|n| n.as_str())
+        .with_context(|| "JSON manifest is missing a `name` field (add \"name\": \"<crate>\")")?;
+    let version_raw = obj
+        .get("version")
+        .or_else(|| pkg.and_then(|p| p.get("version")))
+        .and_then(|n| n.as_str())
+        .with_context(|| "JSON manifest is missing a `version` field (add \"version\": \"0.1.0\")")?;
+
+    let (mut kind, mut no_std) = (SeedKind::Lib, false);
+
+    // RFC 0000 `crates` table: infer kind from the primary crate entry.
+    if let Some(crates) = obj.get("crates").and_then(|c| c.as_object()) {
+        let primary = crates
+            .get(name_raw)
+            .or_else(|| crates.get(&name_raw.replace('-', "_")))
+            .or_else(|| crates.values().next());
+        if let Some(cdef) = primary {
+            let (path, deps_list, crate_kind) = match cdef {
+                JsonValue::String(p) => (p.clone(), None, None),
+                JsonValue::Object(o) => (
+                    o.get("path").and_then(|p| p.as_str()).unwrap_or("").to_string(),
+                    o.get("deps").and_then(|d| d.as_array()).map(|a| {
+                        a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect::<Vec<_>>()
+                    }),
+                    o.get("kind").and_then(|k| k.as_str()).map(|s| s.to_string()),
+                ),
+                _ => (String::new(), None, None),
+            };
+            if crate_kind.as_deref().map(|k| k.eq_ignore_ascii_case("bin")).unwrap_or(false)
+                || path.ends_with("main.rt")
+                || path.ends_with("main.rs")
+            {
+                kind = SeedKind::Bin;
+            } else if crate_kind.as_deref().map(|k| k.eq_ignore_ascii_case("root")).unwrap_or(false) {
+                kind = SeedKind::Root;
+            }
+            if let Some(dlist) = deps_list {
+                if !dlist.iter().any(|d| d == "std") {
+                    no_std = true;
+                }
+            }
+        }
+    }
+    // rattlebell.json / flat JSON hints.
+    for key in ["kind", "entry", "bin"] {
+        if let Some(k) = obj.get(key).and_then(|k| k.as_str()) {
+            if k.eq_ignore_ascii_case("bin") {
+                kind = SeedKind::Bin;
+            } else if k.eq_ignore_ascii_case("root") {
+                kind = SeedKind::Root;
+            }
+        }
+    }
+    if kind == SeedKind::Lib {
+        if let Some(d) = dir {
+            let has_lib = d.join("src/lib.rt").is_file() || d.join("src/lib.rs").is_file();
+            let has_main = d.join("src/main.rt").is_file() || d.join("src/main.rs").is_file();
+            if has_main && !has_lib {
+                kind = SeedKind::Bin;
+            }
+        }
+    }
+
+    let (rattle_ver, edition_raw, requires) = json_package_fields(&v);
+    let description = obj
+        .get("description")
+        .or_else(|| pkg.and_then(|p| p.get("description")))
+        .and_then(|d| d.as_str())
+        .unwrap_or("")
+        .to_string();
+    let license = obj
+        .get("license")
+        .or_else(|| pkg.and_then(|p| p.get("license")))
+        .and_then(|l| l.as_str())
+        .unwrap_or("")
+        .to_string();
+    let repository = obj
+        .get("repository")
+        .or_else(|| pkg.and_then(|p| p.get("repository")))
+        .and_then(|r| r.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut dependencies = BTreeMap::new();
+    for (dep_raw, ver_req) in requires {
+        let dep_name = normalize_seed_name(&dep_raw);
+        if dep_name.is_empty() || dep_name == "std" || dep_name == normalize_seed_name(name_raw) {
+            continue;
+        }
+        dependencies.insert(dep_name, Dependency::Simple(normalize_semver(&ver_req)));
+    }
+
+    let rattle_ver = if semver::Version::parse(&rattle_ver).is_ok() {
+        rattle_ver
+    } else {
+        "0.1.0".to_string()
+    };
+
+    let m = Manifest {
+        seed: SeedMeta {
+            name: normalize_seed_name(name_raw),
+            crate_name: String::new(),
+            root: String::new(),
+            crate_features: Vec::new(),
+            crate_edition: String::new(),
+            unproved_tests: Vec::new(),
+            version: normalize_semver(version_raw),
+            edition: normalize_edition(&edition_raw),
+            kind,
+            description,
+            license: if license.is_empty() { "Apache-2.0".to_string() } else { license },
+            repository,
+            authors: Vec::new(),
+            homepage: String::new(),
+            documentation: String::new(),
+            readme: String::new(),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            bin_name: String::new(),
+            const_eval: false,
+            o3: false,
+            no_std,
+            proved: None,
+        },
+        toolchain: ToolchainReq {
+            rattle: rattle_ver,
+            require_proved: true,
+        },
+        dependencies,
+        dev_dependencies: BTreeMap::new(),
+        policy: AuditPolicy::default(),
+        workspace: WorkspaceSpec::default(),
+    };
+    Ok(m)
+}
+
+fn import_toml_manifest(text: &str, dir: Option<&Path>, file_name: &str) -> Result<Manifest> {
+    // Seed.toml is already a native maraca manifest: delegate to the stock parser.
+    if file_name == "seed.toml" {
+        return Manifest::from_str(text);
+    }
+    let doc: toml::Value = toml::from_str(text)
+        .with_context(|| format!("failed to parse {file_name} (expected TOML with a [package] or [seed] table)"))?;
+    let (meta, deps) = toml_package_fields(&doc);
+    let name_raw = meta
+        .get("name")
+        .with_context(|| format!("{file_name} is missing a `[package].name` (or `[seed].name`) field"))?;
+    let version_raw = meta
+        .get("version")
+        .with_context(|| format!("{file_name} is missing a `version` field in its `[package]`/`[seed]` table"))?;
+
+    let mut kind = SeedKind::Lib;
+    if let Some(k) = meta.get("kind") {
+        if k.eq_ignore_ascii_case("bin") {
+            kind = SeedKind::Bin;
+        } else if k.eq_ignore_ascii_case("root") {
+            kind = SeedKind::Root;
+        }
+    } else if let Some(d) = dir {
+        let has_lib = d.join("src/lib.rt").is_file() || d.join("src/lib.rs").is_file();
+        let has_main = d.join("src/main.rt").is_file() || d.join("src/main.rs").is_file();
+        if has_main && !has_lib {
+            kind = SeedKind::Bin;
+        }
+    }
+
+    let mut dependencies = BTreeMap::new();
+    for (dep_name_raw, dep_val) in &deps {
+        let dep_name = normalize_seed_name(dep_name_raw);
+        if dep_name.is_empty() || dep_name == "std" || dep_name == normalize_seed_name(name_raw) {
+            continue;
+        }
+        dependencies.insert(dep_name, dep_from_toml(dep_name_raw, dep_val)?);
+    }
+
+    let rattle_ver = meta
+        .get("rattle")
+        .filter(|v| semver::Version::parse(v).is_ok())
+        .cloned()
+        .unwrap_or_else(|| "0.1.0".to_string());
+
+    let edition_raw = meta.get("edition").cloned().unwrap_or_default();
+    let license = meta.get("license").cloned().unwrap_or_default();
+
+    let m = Manifest {
+        seed: SeedMeta {
+            name: normalize_seed_name(name_raw),
+            crate_name: String::new(),
+            root: String::new(),
+            crate_features: Vec::new(),
+            crate_edition: String::new(),
+            unproved_tests: Vec::new(),
+            version: normalize_semver(version_raw),
+            edition: normalize_edition(&edition_raw),
+            kind,
+            description: meta.get("description").cloned().unwrap_or_default(),
+            license: if license.is_empty() { "Apache-2.0".to_string() } else { license },
+            repository: meta.get("repository").cloned().unwrap_or_default(),
+            authors: Vec::new(),
+            homepage: String::new(),
+            documentation: String::new(),
+            readme: String::new(),
+            categories: Vec::new(),
+            keywords: Vec::new(),
+            bin_name: String::new(),
+            const_eval: false,
+            o3: false,
+            no_std: false,
+            proved: None,
+        },
+        toolchain: ToolchainReq {
+            rattle: rattle_ver,
+            require_proved: true,
+        },
+        dependencies,
+        dev_dependencies: BTreeMap::new(),
+        policy: AuditPolicy::default(),
+        workspace: WorkspaceSpec::default(),
+    };
+    Ok(m)
+}
+
 /// Validate a parsed manifest for internal consistency.
 /// Pre-flight RFC 0000 (#972 / #978) publish name validation: enforces `1..=64` ASCII
 /// `[a-z0-9_-]`, no leading/trailing `_` or `-`, and no consecutive underscores (with `-`
@@ -1422,5 +1850,171 @@ license = "Apache-2.0"
 
         let _ = fs::remove_dir_all(&dir);
         let _ = fs::remove_dir_all(&bin_dir);
+    }
+
+    #[test]
+    fn import_foreign_rattle_json() {
+        let dir = std::env::temp_dir().join("maraca-test-import-rattle-json");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::write(
+            dir.join("Rattle.json"),
+            r#"{
+  "name": "my-hmac",
+  "version": "0.4.0",
+  "description": "HMAC toolkit",
+  "license": "MIT",
+  "repository": "https://github.com/acme/my-hmac",
+  "edition": "2024",
+  "crates": {
+    "my-hmac": { "path": "src/lib.rt", "deps": ["std", "sha256"] }
+  },
+  "requires": {
+    "sha-256": "0.4.0",
+    "crypto-core": "1.2"
+  },
+  "rattle": "3237c1496bb7"
+}"#,
+        )
+        .unwrap();
+        let m = import_foreign_manifest(&dir.join("Rattle.json")).unwrap();
+        assert_eq!(m.seed.name, "my_hmac");
+        assert_eq!(m.seed.version, "0.4.0");
+        assert_eq!(m.seed.description, "HMAC toolkit");
+        assert_eq!(m.seed.license, "MIT");
+        assert_eq!(m.seed.repository, "https://github.com/acme/my-hmac");
+        assert_eq!(m.seed.edition, "2024");
+        assert_eq!(m.seed.kind, SeedKind::Lib);
+        assert!(!m.seed.no_std);
+        // RFC 0000 toolchain SHA is not semver: falls back to 0.1.0.
+        assert_eq!(m.toolchain.rattle, "0.1.0");
+        // Non-semver dep version "1.2" is normalized to 1.2.0; dashes become underscores.
+        assert_eq!(m.dependencies["sha_256"].version(), Some("0.4.0"));
+        assert_eq!(m.dependencies["crypto_core"].version(), Some("1.2.0"));
+        // The generated maraca.toml must load cleanly through the stock parser.
+        let text = m.to_toml().unwrap();
+        let round = Manifest::from_str(&text).unwrap();
+        assert_eq!(round.seed.name, m.seed.name);
+        assert_eq!(round.dependencies.len(), m.dependencies.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_foreign_rattlebell_json() {
+        let dir = std::env::temp_dir().join("maraca-test-import-rattlebell");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("rattlebell.json"),
+            r#"{
+  "name": "sift-tool",
+  "version": "1.0.0",
+  "description": "file finder",
+  "license": "Apache-2.0",
+  "repository": "https://github.com/acme/sift",
+  "dependencies": {
+    "ignore": "0.4.0",
+    "walkdir": { "version": "2.5.0", "features": ["parallel"] }
+  },
+  "kind": "bin",
+  "entry": "src/main.rt"
+}"#,
+        )
+        .unwrap();
+        let m = import_foreign_manifest(&dir.join("rattlebell.json")).unwrap();
+        assert_eq!(m.seed.name, "sift_tool");
+        assert_eq!(m.seed.version, "1.0.0");
+        assert_eq!(m.seed.kind, SeedKind::Bin);
+        assert_eq!(m.dependencies["ignore"].version(), Some("0.4.0"));
+        assert_eq!(m.dependencies["walkdir"].version(), Some("2.5.0"));
+        let text = m.to_toml().unwrap();
+        let round = Manifest::from_str(&text).unwrap();
+        assert_eq!(round.seed.name, "sift_tool");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_foreign_rtly_toml() {
+        let dir = std::env::temp_dir().join("maraca-test-import-rtly");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("rtly.toml"),
+            r#"[package]
+name = "rtly-demo"
+version = "0.3.1"
+description = "rtly manifest"
+license = "MIT"
+repository = "https://github.com/acme/rtly-demo"
+edition = "2026"
+kind = "lib"
+
+[dependencies]
+fin_money = "0.2.0"
+local = { version = "0.1.0", path = "../local" }
+remote = { version = "1.0.0", registry = "http://127.0.0.1:8787" }
+"#,
+        )
+        .unwrap();
+        let m = import_foreign_manifest(&dir.join("rtly.toml")).unwrap();
+        assert_eq!(m.seed.name, "rtly_demo");
+        assert_eq!(m.seed.version, "0.3.1");
+        assert_eq!(m.seed.license, "MIT");
+        assert_eq!(m.dependencies["fin_money"].version(), Some("0.2.0"));
+        assert_eq!(m.dependencies["local"].path(), Some("../local"));
+        assert_eq!(m.dependencies["remote"].registry(), Some("http://127.0.0.1:8787"));
+        let text = m.to_toml().unwrap();
+        let round = Manifest::from_str(&text).unwrap();
+        assert_eq!(round.seed.name, "rtly_demo");
+        assert_eq!(round.dependencies.len(), 3);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_foreign_seed_toml() {
+        let dir = std::env::temp_dir().join("maraca-test-import-seed-toml");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("Seed.toml"), GOOD).unwrap();
+        let m = import_foreign_manifest(&dir.join("Seed.toml")).unwrap();
+        assert_eq!(m.seed.name, "fin_money");
+        assert_eq!(m.seed.version, "0.1.0");
+        assert_eq!(m.dependencies.len(), 3);
+        assert_eq!(m.dependencies["fin_other"].version(), Some("0.2.0"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_foreign_rejects_invalid_files() {
+        let dir = std::env::temp_dir().join("maraca-test-import-bad");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Unknown extension.
+        fs::write(dir.join("manifest.yaml"), "name: x\n").unwrap();
+        assert!(import_foreign_manifest(&dir.join("manifest.yaml")).is_err());
+        // JSON without a name.
+        fs::write(dir.join("rattlebell.json"), r#"{"version": "1.0.0"}"#).unwrap();
+        let err = import_foreign_manifest(&dir.join("rattlebell.json")).unwrap_err();
+        assert!(err.to_string().contains("name"), "error must mention `name`: {err:#}");
+        // TOML without [package]/[seed].
+        fs::write(dir.join("rtly.toml"), "[dependencies]\nx = \"1.0.0\"\n").unwrap();
+        assert!(import_foreign_manifest(&dir.join("rtly.toml")).is_err());
+        // Nonexistent file.
+        assert!(import_foreign_manifest(&dir.join("missing.json")).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn normalize_seed_name_helpers() {
+        assert_eq!(normalize_seed_name("my-hmac"), "my_hmac");
+        assert_eq!(normalize_seed_name("My Cool-Pkg!!"), "my_cool_pkg");
+        assert_eq!(normalize_seed_name("_leading_"), "leading");
+        assert_eq!(normalize_semver("1"), "1.0.0");
+        assert_eq!(normalize_semver("0.4"), "0.4.0");
+        assert_eq!(normalize_semver("v0.4.0"), "0.4.0");
+        assert_eq!(normalize_semver("^1.2.3"), "^1.2.3");
+        assert_eq!(normalize_edition("rust-2021"), "2021");
+        assert_eq!(normalize_edition("nonsense"), "2026");
     }
 }

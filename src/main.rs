@@ -105,6 +105,9 @@ enum Command {
         /// Package name (defaults to the directory name)
         #[arg(long)]
         name: Option<String>,
+        /// Import metadata and dependencies from an existing Rattle.json, rattlebell.json, rtly.toml, or Seed.toml
+        #[arg(long, value_name = "PATH")]
+        from: Option<PathBuf>,
         /// Also write `.github/workflows/maraca-publish.yml` for secretless GitHub OIDC publishing
         #[arg(long)]
         ci: bool,
@@ -913,7 +916,7 @@ fn run_cli() -> Result<()> {
     let should_check_updates = !cli.frozen && command_allows_update_notice(&cli.command);
     let result = match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
-        Command::Init { bin, lib, root, name, ci, agents } => cmd_init(bin, lib, root, name.as_deref(), ci, agents),
+        Command::Init { bin, lib, root, name, from, ci, agents } => cmd_init(bin, lib, root, name.as_deref(), from.as_deref(), ci, agents),
         Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, cooldown, ignore_cooldown, json } => {
             cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
@@ -1338,7 +1341,18 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool, agents: bool) -> Result<()> {
+fn cmd_init(
+    bin: bool,
+    lib: bool,
+    root: bool,
+    name: Option<&str>,
+    from: Option<&Path>,
+    ci: bool,
+    agents: bool,
+) -> Result<()> {
+    if let Some(from_path) = from {
+        return cmd_init_from(from_path, name, ci, agents);
+    }
     let kind = project_kind(bin, lib, root);
     let cwd = std::env::current_dir().context("reading cwd")?;
     let default_name = cwd
@@ -1385,6 +1399,67 @@ fn cmd_init(bin: bool, lib: bool, root: bool, name: Option<&str>, ci: bool, agen
     }
     if agents {
         if mcp_install::write_agents_md(&cwd, seed_name)? {
+            println!("  AGENTS.md (Rattle + maraca coding-agent guide)");
+        } else {
+            println!("  AGENTS.md already exists (left unchanged)");
+        }
+    }
+    Ok(())
+}
+
+/// `maraca init --from <PATH>`: convert an existing Rattle project manifest
+/// (`Rattle.json`, `rattlebell.json`, `rtly.toml`, `Rattle.toml`, or `Seed.toml`)
+/// into a clean `maraca.toml`, never clobbering existing files.
+fn cmd_init_from(from_path: &Path, name: Option<&str>, ci: bool, agents: bool) -> Result<()> {
+    let cwd = std::env::current_dir().context("reading cwd")?;
+    if cwd.join(manifest::MANIFEST_FILE).is_file() {
+        bail!(
+            "{} already exists in {}; remove or rename it first, or run `maraca init --from <file>` elsewhere",
+            manifest::MANIFEST_FILE,
+            cwd.display()
+        );
+    }
+    let from_abs = std::fs::canonicalize(from_path)
+        .with_context(|| format!("import manifest {} does not exist", from_path.display()))?;
+    let mut m = manifest::import_foreign_manifest(&from_abs)
+        .with_context(|| format!("importing {}", from_path.display()))?;
+    if let Some(rename_to) = name {
+        if !rename_to
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            bail!(
+                "seed name `{}` must be ASCII alphanumerics or `_` (use --name)",
+                rename_to
+            );
+        }
+        m.seed.name = rename_to.to_string();
+        m.seed.crate_name = String::new();
+    }
+    manifest::validate(&m).context("invalid imported manifest")?;
+    let seed_name = m.seed.name.clone();
+    let kind = m.seed.kind;
+    // Write maraca.toml directly: never clobber an existing maraca.toml/Seed.toml
+    // and never touch the source manifest or existing src/ files.
+    let target = cwd.join(manifest::MANIFEST_FILE);
+    fs::write(&target, m.to_toml()?).with_context(|| format!("writing {}", target.display()))?;
+    println!(
+        "imported `{}` ({}) from {}",
+        seed_name,
+        kind,
+        from_abs.display()
+    );
+    println!("  {}", manifest::MANIFEST_FILE);
+    // Scaffold src/ templates for missing source files (never overwrites existing ones).
+    let created = scaffold(&cwd, &seed_name, kind)?;
+    for p in created {
+        println!("  {}", p.display());
+    }
+    if ci {
+        write_oidc_ci_workflow(&cwd, &seed_name)?;
+    }
+    if agents {
+        if mcp_install::write_agents_md(&cwd, &seed_name)? {
             println!("  AGENTS.md (Rattle + maraca coding-agent guide)");
         } else {
             println!("  AGENTS.md already exists (left unchanged)");
