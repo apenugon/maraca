@@ -23,6 +23,7 @@ mod archive;
 mod audit;
 mod bazel;
 mod bazel_interop;
+mod bisect;
 mod cabi;
 mod contract_list;
 mod couplet;
@@ -392,6 +393,24 @@ enum Command {
         #[arg(long)]
         fail_on_escalation: bool,
         /// Emit machine-readable JSON diff report
+        #[arg(long)]
+        json: bool,
+    },
+    /// Binary-search changed dependency versions against a known-good lockfile (path or git revision) to pinpoint which upgrade broke a proof, with automatic zero-download contract diff
+    Bisect {
+        /// Earlier known-good lockfile path (e.g. old.lock) OR git revision (e.g. HEAD~1, v0.1.0)
+        #[arg(long)]
+        good: String,
+        /// Restrict bisection to a single dependency name
+        #[arg(long)]
+        dep: Option<String>,
+        /// Per-probe verification timeout in seconds
+        #[arg(long, default_value_t = 180)]
+        timeout: u64,
+        /// Registry URL for intermediate version lookup & zero-download contract diff
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON bisect report (`maraca-bisect-v1`)
         #[arg(long)]
         json: bool,
     },
@@ -1061,6 +1080,9 @@ fn run_cli() -> Result<()> {
                 json,
             )
         }
+        Command::Bisect { good, dep, timeout, registry, json } => {
+            cmd_bisect(&good, dep.as_deref(), timeout, registry.as_deref(), json)
+        }
         Command::Fmt { check } => cmd_fmt(check),
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
@@ -1190,6 +1212,7 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::Score { json, .. }
         | Command::Rankings { json, .. }
         | Command::Diff { json, .. }
+        | Command::Bisect { json, .. }
         | Command::Publish { json, .. }
         | Command::Doctor { json, .. }
         | Command::Lock { json, .. }
@@ -6696,6 +6719,64 @@ fn cmd_diff_remote(
         }
     }
 
+    Ok(())
+}
+
+fn cmd_bisect(
+    good: &str,
+    dep: Option<&str>,
+    timeout_secs: u64,
+    registry_flag: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let project_root = manifest::find_manifest_dir(&cwd)
+        .with_context(|| format!("no `maraca.toml` or `Seed.toml` found in {} or any parent directory", cwd.display()))?;
+    let lock_path = manifest::lock_path(&project_root).with_context(|| {
+        format!(
+            "no `{}` or `{}` found in {} (run `maraca lock` first)",
+            manifest::LOCK_FILE,
+            manifest::LEGACY_LOCK_FILE,
+            project_root.display()
+        )
+    })?;
+    let current_lock = manifest::Lockfile::load(&project_root)
+        .with_context(|| format!("loading current lockfile {}", lock_path.display()))?;
+    let (good_source, good_lock) = bisect::load_good_lockfile(&project_root, good)?;
+    let changed = bisect::diff_lockfiles(&good_lock, &current_lock, dep)?;
+
+    let cfg = registry::Config::load();
+    let reg_url = registry::resolve_registry(registry_flag, Some(&cfg));
+    // Zero-token-leak policy: read-only bisection lookups never send auth tokens.
+    let reg = registry::Registry::new(&reg_url, None);
+
+    let report = bisect::run_bisect(
+        &good_source,
+        &changed,
+        |_label, overrides| {
+            bisect::probe_project_isolated(&project_root, overrides, timeout_secs, &reg_url)
+        },
+        |pkg| {
+            reg.seed_detail(pkg)
+                .map(|detail| detail.versions.into_iter().map(|v| v.version).collect())
+                .unwrap_or_default()
+        },
+        |pkg, from, to| reg.get_version_diff(pkg, Some(from), Some(to)).ok(),
+    );
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+    } else {
+        print!(
+            "{}",
+            bisect::format_bisect_report(&report, format_remote_version_diff)
+        );
+    }
+
+    let code = report.exit_code();
+    if code != 0 {
+        std::process::exit(code);
+    }
     Ok(())
 }
 

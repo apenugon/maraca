@@ -949,6 +949,15 @@ fn toml_package_fields(doc: &toml::Value) -> (BTreeMap<String, String>, BTreeMap
             }
         }
     }
+    // Flat `rack.toml` (rattlerack/cans) stores name/version/description/license/repository
+    // directly at the top level alongside `[dependencies]` / `[deps]`.
+    if let Some(root) = doc.as_table() {
+        for (k, v) in root {
+            if let Some(s) = v.as_str() {
+                meta.entry(k.clone()).or_insert_with(|| s.to_string());
+            }
+        }
+    }
     for table_key in ["dependencies", "deps"] {
         if let Some(t) = doc.get(table_key).and_then(|t| t.as_table()) {
             for (k, v) in t {
@@ -1028,6 +1037,7 @@ pub enum ForeignManifestFormat {
     RattleJson,
     RattlebellJson,
     RtlyToml,
+    RackToml,
     SeedToml,
     BuildBazel,
 }
@@ -1039,6 +1049,7 @@ impl ForeignManifestFormat {
             ForeignManifestFormat::RattleJson => "rattle_json",
             ForeignManifestFormat::RattlebellJson => "rattlebell_json",
             ForeignManifestFormat::RtlyToml => "rtly_toml",
+            ForeignManifestFormat::RackToml => "rack_toml",
             ForeignManifestFormat::SeedToml => "seed_toml",
             ForeignManifestFormat::BuildBazel => "build_bazel",
         }
@@ -1064,6 +1075,8 @@ impl ForeignManifestFormat {
         if name.ends_with(".toml") {
             return Some(if name == LEGACY_MANIFEST_FILE.to_ascii_lowercase() {
                 ForeignManifestFormat::SeedToml
+            } else if name == "rack.toml" {
+                ForeignManifestFormat::RackToml
             } else {
                 ForeignManifestFormat::RtlyToml
             });
@@ -2216,6 +2229,10 @@ rattle_binary(
             Some(ForeignManifestFormat::RtlyToml)
         );
         assert_eq!(
+            ForeignManifestFormat::detect(Path::new("rack.toml")),
+            Some(ForeignManifestFormat::RackToml)
+        );
+        assert_eq!(
             ForeignManifestFormat::detect(Path::new("Seed.toml")),
             Some(ForeignManifestFormat::SeedToml)
         );
@@ -2229,6 +2246,7 @@ rattle_binary(
             ForeignManifestFormat::RattleJson,
             ForeignManifestFormat::RattlebellJson,
             ForeignManifestFormat::RtlyToml,
+            ForeignManifestFormat::RackToml,
             ForeignManifestFormat::SeedToml,
             ForeignManifestFormat::BuildBazel,
         ]
@@ -2241,10 +2259,41 @@ rattle_binary(
                 "rattle_json",
                 "rattlebell_json",
                 "rtly_toml",
+                "rack_toml",
                 "seed_toml",
                 "build_bazel"
             ]
         );
+    }
+
+    #[test]
+    fn import_foreign_rack_toml_flat_fields() {
+        let dir = std::env::temp_dir().join(format!("maraca-rack-toml-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let rack = dir.join("rack.toml");
+        fs::write(
+            &rack,
+            r#"name = "copperhead"
+version = "0.5.95"
+description = "Verified codec"
+license = "Apache-2.0"
+repository = "https://github.com/example/copperhead"
+toolchain = "0.27.376"
+
+[dependencies]
+mimic = "0.2.66"
+"#,
+        )
+        .unwrap();
+        let m = import_foreign_manifest(&rack).unwrap();
+        assert_eq!(m.seed.name, "copperhead");
+        assert_eq!(m.seed.version, "0.5.95");
+        assert_eq!(m.seed.license, "Apache-2.0");
+        assert_eq!(m.seed.repository, "https://github.com/example/copperhead");
+        assert_eq!(m.toolchain.rattle, "0.1.0");
+        assert!(m.dependencies.contains_key("mimic"));
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

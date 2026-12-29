@@ -1116,3 +1116,73 @@ fn diff_remote_conflicts_with_prove() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&app);
 }
+
+#[test]
+fn bisect_help_exits_zero() {
+    let out = Command::new(maraca_bin())
+        .args(["bisect", "--help"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "bisect --help should exit 0");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("--good"), "{stdout}");
+    assert!(stdout.contains("--timeout"), "{stdout}");
+    assert!(stdout.contains("--json"), "{stdout}");
+}
+
+#[test]
+fn bisect_missing_good_exits_nonzero_without_mutating_workspace() {
+    let home = mk_tmp("bisect-missing-home");
+    let app = mk_tmp("bisect-missing-app");
+    write_minimal_crate(&app, "bisect_demo", None);
+    let lock_body = "version = 1\n\n[[package]]\nname = \"sha256\"\nversion = \"0.2.0\"\nsource = \"registry+https://maraca.dev\"\nchecksum = \"0000000000000000000000000000000000000000000000000000000000000000\"\n";
+    fs::write(app.join("maraca.lock"), lock_body).unwrap();
+    let manifest_before = fs::read_to_string(app.join("maraca.toml")).unwrap();
+
+    let out = Command::new(maraca_bin())
+        .args(["bisect", "--good", "nonexistent-ref-or-file"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "missing --good should exit non-zero");
+    assert_eq!(fs::read_to_string(app.join("maraca.toml")).unwrap(), manifest_before);
+    assert_eq!(fs::read_to_string(app.join("maraca.lock")).unwrap(), lock_body);
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+#[test]
+fn init_from_rack_toml_writes_loadable_manifest() {
+    let home = mk_tmp("init-rack-home");
+    let app = mk_tmp("init-rack-app");
+    fs::create_dir_all(&app).unwrap();
+    fs::write(
+        app.join("rack.toml"),
+        "name = \"my_can\"\nversion = \"0.3.1\"\ndescription = \"A verified can\"\nlicense = \"MIT\"\n\n[dependencies]\nsha256 = \"0.4.0\"\n",
+    )
+    .unwrap();
+
+    let out = Command::new(maraca_bin())
+        .args(["init", "--from", "rack.toml", "--json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "init --from rack.toml failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["format"], "rack_toml");
+    let written = fs::read_to_string(app.join("maraca.toml")).unwrap();
+    assert!(written.contains("name = \"my_can\""), "{written}");
+    assert!(written.contains("sha256 = \"0.4.0\""), "{written}");
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
