@@ -50,7 +50,7 @@ cargo build --release --locked
 ```
 
 > [!NOTE]
-> [`build.rs`](../build.rs) sets `/STACK:8388608` on MSVC targets so `maraca lock` and other deep-recursion CLI paths never hit Windows's 1 MiB default stack limit. The resulting `target\release\maraca.exe` is byte-for-byte equivalent to the release binary.
+> [`build.rs`](../build.rs) sets `/STACK:8388608` on MSVC targets so `maraca lock` and other deep-recursion CLI paths never hit Windows's 1 MiB default stack limit, matching the official release binary.
 
 ---
 
