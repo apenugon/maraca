@@ -1206,3 +1206,182 @@ fn mcp_help_shows_read_only_flag() {
         "mcp --help should mention --read-only, got:\n{help}"
     );
 }
+
+/// CLI regression: `maraca install --list --json` returns valid schema on empty home.
+#[test]
+fn install_list_json_empty_returns_valid_schema() {
+    let home = mk_tmp("install-list-json-home");
+
+    let out = Command::new(maraca_bin())
+        .args(["install", "--list", "--json"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "expected `maraca install --list --json` to succeed, got:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_str)
+        .unwrap();
+
+    assert_eq!(
+        parsed["schema"], "maraca-installed-v1",
+        "expected schema to be maraca-installed-v1, got: {}",
+        parsed["schema"]
+    );
+    assert_eq!(
+        parsed["programs"].as_object().unwrap().len(),
+        0,
+        "expected empty programs map for fresh HOME"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// CLI regression: `maraca install --check --json` previews updates and risks with mock registry.
+#[test]
+fn install_check_json_against_mock_registry_previews_update_and_risk() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+
+    let home = mk_tmp("install-check-mock-home");
+
+    // Create installed.json with a test program
+    let maraca_home = home.join(".maraca");
+    fs::create_dir_all(&maraca_home).unwrap();
+
+    // Start a mock HTTP server on a dynamic port
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+
+    // Create the manifest with the actual port
+    let manifest_json = format!(
+        r#"{{
+        "schema": "maraca-installed-v1",
+        "programs": {{
+            "merm": {{
+                "name": "merm",
+                "version": "1.0.0",
+                "bin_name": "merm",
+                "bin_path": "/usr/local/bin/merm",
+                "registry": "http://127.0.0.1:{}",
+                "sha256": "abc123",
+                "proof_tier": "verified",
+                "installed_at": "2026-01-01T00:00:00Z"
+            }}
+        }}
+    }}"#,
+        port
+    );
+    fs::write(maraca_home.join("installed.json"), manifest_json).unwrap();
+
+    // Spawn server to handle 2 requests (seed detail + version diff) with explicit Content-Length
+    // and assert zero Authorization header is ever forwarded.
+    let server_handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut req_line = String::new();
+            reader.read_line(&mut req_line).unwrap();
+            let mut saw_auth = false;
+            loop {
+                let mut hdr = String::new();
+                let n = reader.read_line(&mut hdr).unwrap_or(0);
+                if n == 0 || hdr == "\r\n" || hdr == "\n" {
+                    break;
+                }
+                if hdr.to_ascii_lowercase().starts_with("authorization:") {
+                    saw_auth = true;
+                }
+            }
+            assert!(!saw_auth, "maraca install --check must never send Authorization header");
+
+            let body = if req_line.contains("/api/v1/seeds/merm/diff") {
+                serde_json::json!({
+                    "schema": "maraca-version-diff-v1",
+                    "seed": "merm",
+                    "from_version": "1.0.0",
+                    "to_version": "1.1.0",
+                    "upgrade_safe": false,
+                    "capability_diff": {
+                        "capability_escalated": true,
+                        "transitive_capability_escalated": false
+                    },
+                    "contract_diff": {
+                        "contracts_weakened": false
+                    },
+                    "risk_reasons": ["capability escalated: new unconfined IO"]
+                })
+                .to_string()
+            } else if req_line.contains("/api/v1/seeds/merm") {
+                serde_json::json!({
+                    "name": "merm",
+                    "kind": "bin",
+                    "latest_version": "1.1.0",
+                    "versions": []
+                })
+                .to_string()
+            } else {
+                let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                stream.write_all(resp.as_bytes()).unwrap();
+                continue;
+            };
+
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    // Give server time to start
+    std::thread::sleep(std::time::Duration::from_millis(100));
+
+    // Run the install check command
+    let out = Command::new(maraca_bin())
+        .args(["install", "--check", "--json"])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    let _ = server_handle.join();
+
+    assert!(
+        out.status.success(),
+        "expected `maraca install --check --json` to succeed, got:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_str)
+        .unwrap();
+
+    assert_eq!(
+        parsed["schema"], "maraca-install-check-v1",
+        "expected schema to be maraca-install-check-v1"
+    );
+
+    let items = parsed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1, "expected 1 item in check results");
+
+    let item = &items[0];
+    assert_eq!(item["name"], "merm");
+    assert!(
+        item["update_available"].as_bool().unwrap(),
+        "expected update_available == true"
+    );
+    assert!(
+        item["capability_escalated"].as_bool().unwrap(),
+        "expected capability_escalated == true from mock registry"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+}

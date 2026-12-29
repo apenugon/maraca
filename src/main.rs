@@ -30,6 +30,7 @@ mod couplet;
 mod rattle_guard;
 mod diff;
 mod docgen;
+mod installed;
 mod lemmas;
 mod lockfile;
 mod manifest;
@@ -165,7 +166,7 @@ enum Command {
     /// Download, verify/build, and install a published binary seed (like `cargo install`)
     Install {
         /// Binary seed spec: name or name@version
-        spec: String,
+        spec: Option<String>,
         /// Registry URL
         #[arg(long)]
         registry: Option<String>,
@@ -178,6 +179,21 @@ enum Command {
         /// Show full Bazel/Rattle build output
         #[arg(short, long)]
         verbose: bool,
+        /// List globally installed verified Rattle programs
+        #[arg(long)]
+        list: bool,
+        /// Check for updates to installed programs (with zero-download capability/contract safety preview)
+        #[arg(long)]
+        check: bool,
+        /// Upgrade outdated installed programs (respects --dry-run; skips risky upgrades unless --force)
+        #[arg(long)]
+        upgrade: bool,
+        /// Preview upgrades without installing (with --upgrade or --check)
+        #[arg(long)]
+        dry_run: bool,
+        /// Emit machine-readable JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Measure and optionally publish hardware-tagged function benchmarks to maraca.dev
     Bench {
@@ -978,8 +994,8 @@ fn run_cli() -> Result<()> {
             cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
         Command::Remove { name } => cmd_remove(&name),
-        Command::Install { spec, registry, bin_dir, force, verbose } => {
-            cmd_install(&spec, &registry, bin_dir.as_deref(), force, verbose)
+        Command::Install { spec, registry, bin_dir, force, verbose, list, check, upgrade, dry_run, json } => {
+            cmd_install_dispatch(spec, registry, bin_dir.as_deref(), force, verbose, list, check, upgrade, dry_run, json)
         }
         Command::Bench {
             seed,
@@ -1237,6 +1253,8 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         Command::Trust {
             command: TrustCommand::List { json, .. },
         } => !*json,
+        // Suppress update notice when `maraca install` is used with `--json`
+        Command::Install { json, .. } => !*json,
         _ => true,
     }
 }
@@ -2539,7 +2557,193 @@ fn cmd_install(
     if bin_name != name {
         println!("  (from binary seed `{}`, executable name `{}`)", name, bin_name);
     }
+
+    // Record in installed manifest (best-effort)
+    let manifest_path = installed::InstalledManifest::path();
+    if let Ok(mut manifest) = installed::InstalledManifest::load_from(&manifest_path) {
+        let proof_tier = ver_info
+            .verification
+            .as_ref()
+            .map(|v| {
+                if v.proved {
+                    format!("verified ({})", v.compiler_sha256.chars().take(12).collect::<String>())
+                } else {
+                    "unverified".to_string()
+                }
+            });
+
+        manifest.programs.insert(
+            name.to_string(),
+            installed::InstalledProgram {
+                name: name.to_string(),
+                version: ver_info.version.clone(),
+                bin_name: bin_name.clone(),
+                bin_path: dest_path.display().to_string(),
+                registry: reg_url.clone(),
+                sha256: ver_info.sha256.clone(),
+                proof_tier,
+                installed_at: jiff::Timestamp::now().to_string(),
+            },
+        );
+
+        // Best-effort save
+        let _ = manifest.save_to(&manifest_path);
+    }
+
     Ok(())
+}
+
+/// Dispatch handler for `maraca install` with all flags.
+fn cmd_install_dispatch(
+    spec: Option<String>,
+    registry: Option<String>,
+    bin_dir: Option<&Path>,
+    force: bool,
+    verbose: bool,
+    list: bool,
+    check: bool,
+    upgrade: bool,
+    dry_run: bool,
+    json: bool,
+) -> Result<()> {
+    // --list: list installed programs
+    if list {
+        let manifest = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
+        if json {
+            println!("{}", serde_json::to_string_pretty(&manifest)?);
+        } else {
+            println!("{}", installed::format_installed_list(&manifest));
+        }
+        return Ok(());
+    }
+
+    // --check or (--upgrade && --dry-run): preview updates
+    if check || (upgrade && dry_run) {
+        let manifest = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
+        if manifest.programs.is_empty() {
+            if json {
+                println!("{{\"schema\": \"maraca-install-check-v1\", \"items\": []}}");
+            } else {
+                println!("No programs installed. Nothing to check.");
+            }
+            return Ok(());
+        }
+
+        let reg_override = registry.as_deref();
+        let fetch_latest = |name: &str, program_reg: &str| -> Result<String> {
+            let effective_reg = reg_override.unwrap_or(program_reg);
+            let reg = registry::Registry::new(effective_reg, None);
+            let detail = reg
+                .seed_detail(name)
+                .with_context(|| format!("seed `{}` not found at {}", name, effective_reg))?;
+            if detail.latest_version.is_empty() {
+                bail!("seed `{}` has no published versions", name);
+            }
+            Ok(detail.latest_version)
+        };
+
+        let fetch_diff = |name: &str, program_reg: &str, from: &str, to: &str| -> Option<serde_json::Value> {
+            let effective_reg = reg_override.unwrap_or(program_reg);
+            let reg = registry::Registry::new(effective_reg, None);
+            reg.get_version_diff(name, Some(from), Some(to)).ok()
+        };
+
+        let items = installed::check_program_updates(&manifest, spec.as_deref(), fetch_latest, fetch_diff);
+
+        if json {
+            let response = serde_json::json!({
+                "schema": "maraca-install-check-v1",
+                "items": items
+            });
+            println!("{}", serde_json::to_string_pretty(&response)?);
+        } else {
+            println!("{}", installed::format_update_preview(&items));
+        }
+
+        return Ok(());
+    }
+
+    // --upgrade (without --dry-run): upgrade outdated programs
+    if upgrade {
+        let manifest = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
+        if manifest.programs.is_empty() {
+            if json {
+                println!("{{\"schema\": \"maraca-install-check-v1\", \"items\": []}}");
+            } else {
+                println!("No programs installed. Nothing to upgrade.");
+            }
+            return Ok(());
+        }
+
+        let reg_override = registry.as_deref();
+        let fetch_latest = |name: &str, program_reg: &str| -> Result<String> {
+            let effective_reg = reg_override.unwrap_or(program_reg);
+            let reg = registry::Registry::new(effective_reg, None);
+            let detail = reg
+                .seed_detail(name)
+                .with_context(|| format!("seed `{}` not found at {}", name, effective_reg))?;
+            if detail.latest_version.is_empty() {
+                bail!("seed `{}` has no published versions", name);
+            }
+            Ok(detail.latest_version)
+        };
+
+        let fetch_diff = |name: &str, program_reg: &str, from: &str, to: &str| -> Option<serde_json::Value> {
+            let effective_reg = reg_override.unwrap_or(program_reg);
+            let reg = registry::Registry::new(effective_reg, None);
+            reg.get_version_diff(name, Some(from), Some(to)).ok()
+        };
+
+        let items = installed::check_program_updates(&manifest, spec.as_deref(), fetch_latest, fetch_diff);
+
+        for item in items {
+            if !item.update_available {
+                if !json {
+                    println!("{} is up-to-date at {}", item.name, item.installed_version);
+                }
+                continue;
+            }
+
+            let latest_ver = match item.latest_version {
+                Some(ref v) => v,
+                None => continue,
+            };
+
+            // Check if risky upgrade
+            let is_risky = item.capability_escalated || item.contracts_weakened;
+            if is_risky && !force {
+                if !json {
+                    eprintln!(
+                        "WARNING: {} {} -> {} has risk factors:\n  ",
+                        item.name,
+                        item.installed_version,
+                        latest_ver
+                    );
+                    for reason in &item.risk_reasons {
+                        eprintln!("  - {}", reason);
+                    }
+                    eprintln!("  Pass --force to upgrade anyway, or inspect with `maraca diff --remote`.");
+                }
+                continue;
+            }
+
+            // Perform upgrade
+            if !json {
+                println!("Upgrading {} from {} to {}...", item.name, item.installed_version, latest_ver);
+            }
+
+            let spec = format!("{}@{}", item.name, latest_ver);
+            cmd_install(&spec, &registry, bin_dir, true, verbose)?;
+        }
+
+        return Ok(());
+    }
+
+    // Normal install: spec must be provided
+    match spec {
+        Some(s) => cmd_install(&s, &registry, bin_dir, force, verbose),
+        None => bail!("maraca install requires a seed spec (e.g., `maraca install my-app`) or one of: --list, --check, --upgrade"),
+    }
 }
 
 fn ensure_workspace_inner(
