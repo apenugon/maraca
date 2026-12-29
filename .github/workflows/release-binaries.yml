@@ -92,3 +92,45 @@ jobs:
           TAG="v${VER}"
           gh release view "$TAG" >/dev/null 2>&1 || gh release create "$TAG" --title "maraca ${TAG}" --notes "Static Linux x86-64 (musl) and native Apple Silicon macOS binaries for maraca ${TAG}."
           gh release upload "$TAG" maraca-aarch64-darwin maraca-aarch64-darwin.sha256 --clobber
+
+  windows-x86_64:
+    name: Build Native maraca-x86_64-windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1.100.1
+
+      - name: Record reproducible build environment
+        shell: pwsh
+        run: |
+          rustc --version --verbose
+          cargo --version
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Test & build native windows binary
+        shell: pwsh
+        run: |
+          cargo test --locked
+          cargo build --release --locked
+          Copy-Item target/release/maraca.exe maraca-x86_64-windows.exe
+          $hash = (Get-FileHash maraca-x86_64-windows.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  maraca-x86_64-windows.exe" | Out-File -Encoding ascii -NoNewline maraca-x86_64-windows.exe.sha256
+          Get-Content maraca-x86_64-windows.exe.sha256
+          ./maraca-x86_64-windows.exe --version
+          ./maraca-x86_64-windows.exe audit --help | Out-Null
+          ./maraca-x86_64-windows.exe mcp --help | Out-Null
+
+      - name: Upload maraca-x86_64-windows to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $VER = (Select-String -Path Cargo.toml -Pattern '^version' | Select-Object -First 1).Line -replace '.*"([^"]+)".*', '$1'
+          $TAG = "v$VER"
+          gh release view $TAG 2>$null; if ($LASTEXITCODE -ne 0) { gh release create $TAG --title "maraca $TAG" --notes "Static Linux x86-64 (musl), native Apple Silicon macOS, and native Windows x86-64 binaries for maraca $TAG." }
+          gh release upload $TAG maraca-x86_64-windows.exe maraca-x86_64-windows.exe.sha256 --clobber
+

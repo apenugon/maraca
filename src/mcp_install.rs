@@ -351,10 +351,8 @@ pub fn remove_for_home(
 }
 
 fn user_home_dir() -> Result<PathBuf> {
-    std::env::var_os("HOME")
-        .or_else(|| std::env::var_os("USERPROFILE"))
-        .map(PathBuf::from)
-        .context("could not determine home directory ($HOME)")
+    crate::registry::user_home_dir()
+        .context("could not determine home directory ($HOME / $USERPROFILE / $HOMEDRIVE+$HOMEPATH)")
 }
 
 pub fn cmd_mcp_install(

@@ -217,6 +217,39 @@ pub struct SeedDetail {
     pub readme: String,
 }
 
+/// A single OSV-style security advisory for one seed, as returned by
+/// `GET /api/v1/seeds/{name}/advisories`.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedAdvisory {
+    /// Advisory identifier, e.g. `MARACA-2026-0001`.
+    pub id: String,
+    #[serde(default)]
+    pub seed_name: String,
+    /// Comma-separated affected-version clauses, e.g. `"<0.2.0"` or `">=0.1.0, <0.1.5"`.
+    /// `*` (or empty) means every version.
+    #[serde(default)]
+    pub affected_versions: String,
+    #[serde(default)]
+    pub patched_versions: Option<String>,
+    /// One of `low` | `medium` | `high` | `critical`.
+    #[serde(default)]
+    pub severity: String,
+    #[serde(default)]
+    pub summary: String,
+    /// `active` or `withdrawn`; only `active` advisories gate the audit.
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub cve_id: Option<String>,
+}
+
+/// `GET /api/v1/seeds/{name}/advisories` response.
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct SeedAdvisoryResponse {
+    #[serde(default)]
+    pub advisories: Vec<SeedAdvisory>,
+}
+
 /// `PUT /api/v1/seeds/publish` request body.
 #[derive(Debug, Clone, Serialize)]
 pub struct PublishRequest {
@@ -443,6 +476,30 @@ impl Registry {
 
     pub fn seed_detail(&self, name: &str) -> Result<SeedDetail> {
         self.get_json(&format!("/api/v1/seeds/{}", urlencode(name)))
+    }
+
+    /// OSV-style security advisories for a seed: `GET /api/v1/seeds/{name}/advisories`.
+    ///
+    /// Older registries that don't implement the endpoint answer 404; callers treat
+    /// that as "no advisories known" rather than an error (see `is_not_found`).
+    pub fn seed_advisories(&self, name: &str) -> Result<SeedAdvisoryResponse> {
+        self.get_json(&format!("/api/v1/seeds/{}/advisories", urlencode(name)))
+    }
+
+    /// Whether an error (or any error in its chain) came from an HTTP 404 response —
+    /// i.e. the registry doesn't implement the endpoint. Used to degrade gracefully
+    /// against older registries without the advisories API.
+    pub fn is_not_found(err: &anyhow::Error) -> bool {
+        let mut src: Option<&dyn std::error::Error> = Some(err.as_ref());
+        while let Some(e) = src {
+            if let Some(ureq_err) = e.downcast_ref::<ureq::Error>() {
+                if let ureq::Error::Status(404, _) = ureq_err {
+                    return true;
+                }
+            }
+            src = e.source();
+        }
+        false
     }
 
     pub fn seed_interface(&self, name: &str) -> Result<serde_json::Value> {
@@ -926,6 +983,29 @@ impl Config {
     }
 }
 
+/// Cross-platform home directory lookup.
+///
+/// Checks `$HOME`, then `$USERPROFILE` (Windows), then `$HOMEDRIVE` +
+/// `$HOMEPATH` (Windows). Returns `None` when nothing resolves.
+pub fn user_home_dir() -> Option<PathBuf> {
+    if let Ok(h) = std::env::var("HOME") {
+        if !h.is_empty() {
+            return Some(PathBuf::from(h));
+        }
+    }
+    if let Ok(h) = std::env::var("USERPROFILE") {
+        if !h.is_empty() {
+            return Some(PathBuf::from(h));
+        }
+    }
+    let drive = std::env::var("HOMEDRIVE").ok().filter(|d| !d.is_empty());
+    let path = std::env::var("HOMEPATH").ok().filter(|p| !p.is_empty());
+    match (drive, path) {
+        (Some(d), Some(p)) => Some(PathBuf::from(format!("{d}{p}"))),
+        _ => None,
+    }
+}
+
 /// `~/.maraca`, honoring `MARACA_HOME` for tests.
 pub fn maraca_home() -> PathBuf {
     if let Ok(h) = std::env::var("MARACA_HOME") {
@@ -933,8 +1013,15 @@ pub fn maraca_home() -> PathBuf {
             return PathBuf::from(h);
         }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    PathBuf::from(home).join(".maraca")
+    match user_home_dir() {
+        Some(home) => home.join(".maraca"),
+        None => {
+            #[cfg(unix)]
+            { PathBuf::from("/root").join(".maraca") }
+            #[cfg(not(unix))]
+            { PathBuf::from(".").join(".maraca") }
+        }
+    }
 }
 
 pub fn toolchains_dir() -> PathBuf {
@@ -971,6 +1058,65 @@ pub(crate) mod tests {
     pub(crate) fn env_lock() -> &'static Mutex<()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+    }
+
+    #[test]
+    fn user_home_dir_fallback_chain() {
+        let _g = env_lock().lock().unwrap();
+        let saved_home = std::env::var_os("HOME");
+        let saved_prof = std::env::var_os("USERPROFILE");
+        let saved_drive = std::env::var_os("HOMEDRIVE");
+        let saved_path = std::env::var_os("HOMEPATH");
+
+        // HOME wins when set and non-empty.
+        std::env::set_var("HOME", "/home/unix");
+        std::env::set_var("USERPROFILE", "C:\\Users\\win");
+        assert_eq!(user_home_dir(), Some(PathBuf::from("/home/unix")));
+
+        // Empty HOME falls through to USERPROFILE.
+        std::env::set_var("HOME", "");
+        assert_eq!(user_home_dir(), Some(PathBuf::from("C:\\Users\\win")));
+
+        // No HOME/USERPROFILE: HOMEDRIVE + HOMEPATH compose.
+        std::env::remove_var("HOME");
+        std::env::remove_var("USERPROFILE");
+        std::env::set_var("HOMEDRIVE", "C:");
+        std::env::set_var("HOMEPATH", "\\Users\\win");
+        assert_eq!(user_home_dir(), Some(PathBuf::from("C:\\Users\\win")));
+
+        // Nothing set -> None.
+        std::env::remove_var("HOMEDRIVE");
+        std::env::remove_var("HOMEPATH");
+        assert_eq!(user_home_dir(), None);
+
+        match saved_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        match saved_prof {
+            Some(v) => std::env::set_var("USERPROFILE", v),
+            None => std::env::remove_var("USERPROFILE"),
+        }
+        match saved_drive {
+            Some(v) => std::env::set_var("HOMEDRIVE", v),
+            None => std::env::remove_var("HOMEDRIVE"),
+        }
+        match saved_path {
+            Some(v) => std::env::set_var("HOMEPATH", v),
+            None => std::env::remove_var("HOMEPATH"),
+        }
+    }
+
+    #[test]
+    fn maraca_home_honors_maraca_home_then_user_home() {
+        let _g = env_lock().lock().unwrap();
+        let dir = std::env::temp_dir().join("maraca-test-home-honor");
+        std::env::set_var("MARACA_HOME", &dir);
+        assert_eq!(maraca_home(), dir);
+        std::env::remove_var("MARACA_HOME");
+        if let Some(home) = user_home_dir() {
+            assert_eq!(maraca_home(), home.join(".maraca"));
+        }
     }
 
     #[test]

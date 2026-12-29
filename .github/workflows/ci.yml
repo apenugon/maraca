@@ -28,3 +28,29 @@ jobs:
 
       - name: Build release binary
         run: cargo build --release --locked
+
+  windows-test:
+    name: Test & Build (Windows x86_64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run unit & integration tests
+        run: cargo test --locked
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Smoke-test windows binary
+        shell: pwsh
+        run: |
+          ./target/release/maraca.exe --version
+          ./target/release/maraca.exe audit --help | Out-Null
+          ./target/release/maraca.exe mcp --help | Out-Null

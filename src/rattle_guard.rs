@@ -74,8 +74,8 @@ pub fn find_rattle_guard_bin() -> Option<PathBuf> {
             return Some(pb);
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let local = PathBuf::from(home).join(".local/bin/rattle-guard");
+    if let Some(home) = crate::registry::user_home_dir() {
+        let local = home.join(".local/bin/rattle-guard");
         if local.is_file() {
             return Some(local);
         }

@@ -2021,7 +2021,10 @@ fn cmd_install(
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
+                let home = registry::user_home_dir()
+                    .unwrap_or_else(|| PathBuf::from("."))
+                    .to_string_lossy()
+                    .to_string();
                 PathBuf::from(home).join(".local/bin")
             }),
     };
@@ -3782,8 +3785,8 @@ fn cmd_verify(
         let bazel_str = bazel_bin.to_string_lossy().to_string();
         let extra_env = bazel::bazel_extra_env();
         if !json && !brief {
-            if let Ok(home) = std::env::var("HOME") {
-                let cache = PathBuf::from(home).join(".cache/maraca-bazel");
+            if let Some(home) = registry::user_home_dir() {
+                let cache = home.join(".cache/maraca-bazel");
                 if !cache.exists() {
                     eprintln!("note: first build warms ~/.cache/maraca-bazel (subsequent runs take ~1-2s)...");
                 }

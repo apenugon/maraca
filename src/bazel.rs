@@ -409,8 +409,8 @@ fn find_in_nix_bazel_link(link: &Path) -> Option<PathBuf> {
 /// Install native NixOS Bazel 9 (`nixpkgs#bazel_9.out`) into `~/.maraca/nix-bazel`
 /// (creating a proper Nix GC root that never conflicts with `nix-env`/`nix profile`).
 fn install_nixos_bazel() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME not set")?;
-    let maraca_dir = PathBuf::from(&home).join(".maraca");
+    let home = crate::registry::user_home_dir().context("could not determine home directory")?;
+    let maraca_dir = home.join(".maraca");
     fs::create_dir_all(&maraca_dir)
         .with_context(|| format!("creating {}", maraca_dir.display()))?;
     let link = maraca_dir.join("nix-bazel");
@@ -488,8 +488,8 @@ pub fn bazel_extra_env() -> Vec<(String, String)> {
     if !is_nixos() || has_cc_in_path() {
         return env;
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let nix_gcc_bin = PathBuf::from(home).join(".maraca/nix-gcc/bin");
+    if let Some(home) = crate::registry::user_home_dir() {
+        let nix_gcc_bin = home.join(".maraca/nix-gcc/bin");
         let nix_gcc = nix_gcc_bin.join("gcc");
         if nix_gcc.is_file() {
             let cur_path = std::env::var("PATH").unwrap_or_default();
@@ -526,8 +526,8 @@ pub fn find_bazel() -> Result<PathBuf> {
     let stub_ld = nixos_uses_stub_ld();
 
     if is_nixos() {
-        if let Ok(home) = std::env::var("HOME") {
-            let link = PathBuf::from(home).join(".maraca/nix-bazel");
+        if let Some(home) = crate::registry::user_home_dir() {
+            let link = home.join(".maraca/nix-bazel");
             if let Some(bin) = find_in_nix_bazel_link(&link) {
                 return Ok(bin);
             }
@@ -559,8 +559,7 @@ pub fn find_bazel() -> Result<PathBuf> {
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let h = PathBuf::from(home);
+    if let Some(h) = crate::registry::user_home_dir() {
         let rels: &[&str] = if stub_ld {
             &[".local/bin/bazel", ".maraca/bin/bazel"]
         } else {
@@ -625,10 +624,9 @@ pub fn render_bazelrc(rattle_dir: &Path) -> String {
         out.push_str("run --define=checked=take\n");
     }
     let cache_dir = std::env::var("MARACA_BAZEL_CACHE").unwrap_or_else(|_| {
-        if let Ok(home) = std::env::var("HOME") {
-            format!("{}/.cache/maraca-bazel", home.trim_end_matches('/'))
-        } else {
-            "/tmp/maraca-bazel-cache".to_string()
+        match crate::registry::user_home_dir() {
+            Some(home) => home.join(".cache/maraca-bazel").to_string_lossy().to_string(),
+            None => std::env::temp_dir().join("maraca-bazel-cache").to_string_lossy().to_string(),
         }
     });
     out.push_str(&format!("build --disk_cache={}\n", cache_dir));
@@ -639,8 +637,8 @@ pub fn render_bazelrc(rattle_dir: &Path) -> String {
         out.push_str("run --shell_executable=/run/current-system/sw/bin/bash\n");
     }
     if is_nixos() && !has_cc_in_path() {
-        if let Ok(home) = std::env::var("HOME") {
-            let nix_gcc = PathBuf::from(home).join(".maraca/nix-gcc/bin/gcc");
+        if let Some(home) = crate::registry::user_home_dir() {
+            let nix_gcc = home.join(".maraca/nix-gcc/bin/gcc");
             if nix_gcc.is_file() {
                 let cc = display_path(&nix_gcc);
                 out.push_str(&format!("build --repo_env=CC={}\n", cc));

@@ -46,8 +46,7 @@ fn now_unix() -> u64 {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    let home = std::env::var("HOME").ok()?;
-    Some(PathBuf::from(home).join(".maraca/update_check.json"))
+    Some(crate::registry::user_home_dir()?.join(".maraca/update_check.json"))
 }
 
 pub fn is_disabled_by_env() -> bool {

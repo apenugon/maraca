@@ -24,8 +24,28 @@ use serde::Serialize;
 use crate::diff;
 use crate::lockfile::Resolution;
 use crate::manifest::{AuditPolicy, Manifest, SeedKind, TrustLevel};
-use crate::registry::Registry;
+use crate::registry::{Registry, SeedAdvisory};
 use crate::verify;
+
+/// One security advisory matched against an audited dependency's locked version.
+///
+/// Populated by `maraca audit --online` from the registry's OSV-style
+/// `GET /api/v1/seeds/{name}/advisories` endpoint. Surfaced in both the
+/// human-readable report and `--json` output under `dependencies[].advisories`.
+#[derive(Debug, Clone, Serialize)]
+pub struct DepAdvisory {
+    pub id: String,
+    pub severity: String,
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cve_id: Option<String>,
+    pub affected_versions: String,
+    pub patched_versions: String,
+    pub summary: String,
+    /// True when this advisory actively gates the audit result (active + severity
+    /// high/critical, or any active advisory under the strict policy).
+    pub blocking: bool,
+}
 
 /// A single function call site inside the root crate targeting a dependency function.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -59,6 +79,9 @@ pub struct DepAuditFacts {
     pub vacuous_contracts: Vec<diff::VacuousFinding>,
     pub online_notes: Vec<String>,
     pub violations: Vec<String>,
+    /// Active security advisories matched against the locked version
+    /// (only populated by `--online` runs; see [`apply_online_checks`]).
+    pub advisories: Vec<DepAdvisory>,
 }
 
 /// Full zero-trust audit report for a workspace.
@@ -436,6 +459,7 @@ pub fn inspect_dep_dir(
         vacuous_contracts,
         online_notes: Vec::new(),
         violations: Vec::new(),
+        advisories: Vec::new(),
     })
 }
 
@@ -448,7 +472,10 @@ pub fn apply_online_checks(
     default_registry: &str,
     token: Option<&str>,
 ) {
-    for dep in &mut report.dependencies {
+    let strict = report.policy_level == "strict";
+    for dep_idx in 0..report.dependencies.len() {
+        let dep = &mut report.dependencies[dep_idx];
+        let dep_name = dep.name.clone();
         let Some(entry) = resolved.entries.get(&dep.name) else {
             continue;
         };
@@ -457,6 +484,7 @@ pub fn apply_online_checks(
         };
         let url = if reg_url.is_empty() { default_registry } else { reg_url };
         let reg = Registry::new(url, token.map(|s| s.to_string()));
+        check_advisories(&reg, dep, strict);
         match reg.seed_detail(&dep.name) {
             Err(e) => {
                 let msg = format!("online lookup failed ({}): {}", url, e);
@@ -521,6 +549,124 @@ pub fn apply_online_checks(
                 }
             }
         }
+        // Fold this dependency's violations into the top-level report.
+        for v in &report.dependencies[dep_idx].violations {
+            let full = format!("{}: {}", dep_name, v);
+            if !report.violations.contains(&full) {
+                report.violations.push(full);
+            }
+        }
+        if !report.dependencies[dep_idx].violations.is_empty() {
+            report.passed = false;
+        }
+    }
+}
+
+/// Query the registry's OSV-style advisory endpoint for one dependency and
+/// record every active advisory whose `affected_versions` clauses match the
+/// locked version.
+///
+/// Failure modes degrade gracefully so older registries (and flaky networks)
+/// never crash the audit:
+/// - HTTP 404 (endpoint not implemented) -> no note, no advisories.
+/// - Network error -> a single `online_notes` warning, no advisories.
+fn check_advisories(reg: &Registry, dep: &mut DepAuditFacts, strict: bool) {
+    match reg.seed_advisories(&dep.name) {
+        Err(e) if Registry::is_not_found(&e) => {
+            // Registry predates the advisories API: silently skip.
+        }
+        Err(e) => {
+            dep.online_notes.push(format!("advisory lookup skipped (network/registry error): {:#}", e));
+        }
+        Ok(resp) => {
+            let matching: Vec<SeedAdvisory> = resp
+                .advisories
+                .into_iter()
+                .filter(|a| a.status.trim() == "active" && version_matches_clauses(&dep.version, &a.affected_versions))
+                .collect();
+            for a in matching {
+                let sev = a.severity.trim().to_ascii_lowercase();
+                let blocking = strict || matches!(sev.as_str(), "high" | "critical");
+                let cve = a.cve_id.clone().filter(|s| !s.is_empty());
+                let msg = format!(
+                    "security advisory {} [{}]{}: {} (affected: {}, patched: {}){}",
+                    a.id,
+                    sev,
+                    cve.as_ref().map(|c| format!(", {}", c)).unwrap_or_default(),
+                    if a.summary.is_empty() { "no summary".to_string() } else { a.summary.clone() },
+                    if a.affected_versions.is_empty() { "*".to_string() } else { a.affected_versions.clone() },
+                    a.patched_versions.as_deref().filter(|s| !s.is_empty()).unwrap_or("?"),
+                    if blocking { String::new() } else { " (non-blocking)".to_string() },
+                );
+                dep.online_notes.push(format!("advisory {}: {}", a.id, msg));
+                if blocking {
+                    dep.violations.push(msg);
+                }
+                dep.advisories.push(DepAdvisory {
+                    id: a.id,
+                    severity: sev,
+                    status: a.status,
+                    cve_id: cve,
+                    affected_versions: a.affected_versions,
+                    patched_versions: a.patched_versions.unwrap_or_default(),
+                    summary: a.summary,
+                    blocking,
+                });
+            }
+        }
+    }
+}
+
+/// Match `version` against a comma-separated list of semver comparator clauses
+/// (`<`, `<=`, `>`, `>=`, `=`, bare exact, or `*`). Every clause must match.
+/// `*`, empty, or whitespace-only clause lists mean "all versions".
+///
+/// Unparseable versions/clauses fall back to exact string comparison so a
+/// malformed advisory never crashes the audit.
+pub fn version_matches_clauses(version: &str, clauses: &str) -> bool {
+    let trimmed = clauses.trim();
+    if trimmed.is_empty() || trimmed == "*" {
+        return true;
+    }
+    let v = match semver::Version::parse(version.trim()) {
+        Ok(v) => v,
+        Err(_) => return trimmed.split(',').all(|c| c.trim() == version.trim()),
+    };
+    trimmed
+        .split(',')
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty() && *c != "*")
+        .all(|clause| clause_matches(&v, clause))
+}
+
+fn clause_matches(v: &semver::Version, clause: &str) -> bool {
+    if clause == "*" {
+        return true;
+    }
+    // Split the leading comparator operator from the version.
+    let (op, rest) = if let Some(rest) = clause.strip_prefix(">=") {
+        (">=", rest)
+    } else if let Some(rest) = clause.strip_prefix("<=") {
+        ("<=", rest)
+    } else if let Some(rest) = clause.strip_prefix('>') {
+        (">", rest)
+    } else if let Some(rest) = clause.strip_prefix('<') {
+        ("<", rest)
+    } else if let Some(rest) = clause.strip_prefix('=') {
+        ("=", rest)
+    } else {
+        ("=", clause)
+    };
+    let target = match semver::Version::parse(rest.trim()) {
+        Ok(t) => t,
+        Err(_) => return rest.trim() == v.to_string(),
+    };
+    match op {
+        ">=" => v >= &target,
+        "<=" => v <= &target,
+        ">" => v > &target,
+        "<" => v < &target,
+        _ => v == &target,
     }
 }
 
@@ -590,6 +736,18 @@ pub fn print_report(report: &AuditReport) {
             }
             for note in &dep.online_notes {
                 println!("           @ online: {}", note);
+            }
+            for adv in &dep.advisories {
+                let mark = if adv.blocking { "\u{2718}" } else { "!" };
+                println!(
+                    "           {} advisory {} [{}]: {} (affected: {}, patched: {})",
+                    mark,
+                    adv.id,
+                    adv.severity,
+                    if adv.summary.is_empty() { "(no summary)" } else { adv.summary.as_str() },
+                    if adv.affected_versions.is_empty() { "*" } else { adv.affected_versions.as_str() },
+                    if adv.patched_versions.is_empty() { "?" } else { adv.patched_versions.as_str() },
+                );
             }
             for v in &dep.violations {
                 println!("           ✘ {}", v);
@@ -1381,6 +1539,80 @@ allow-unconfined = ["risky_lib"]
             let _ = fs::remove_dir_all(&root);
             let _ = fs::remove_dir_all(&dep);
         }
+    }
+
+    // ---------------------------------------------------------------
+    // Advisory version-clause matching tests (maraca audit --online)
+    // ---------------------------------------------------------------
+
+    #[test]
+    fn advisory_clause_upper_bound_lt() {
+        assert!(version_matches_clauses("0.1.9", "<0.2.0"));
+        assert!(!version_matches_clauses("0.2.0", "<0.2.0"));
+        assert!(!version_matches_clauses("0.2.1", "<0.2.0"));
+    }
+
+    #[test]
+    fn advisory_clause_range_comma_separated() {
+        assert!(version_matches_clauses("0.1.2", ">=0.1.0, <0.1.5"));
+        assert!(!version_matches_clauses("0.1.5", ">=0.1.0, <0.1.5"));
+        assert!(!version_matches_clauses("0.0.9", ">=0.1.0, <0.1.5"));
+        // Whitespace tolerance around commas.
+        assert!(version_matches_clauses("0.1.4", ">=0.1.0,<0.1.5"));
+    }
+
+    #[test]
+    fn advisory_clause_star_and_empty_match_all() {
+        assert!(version_matches_clauses("9.9.9", "*"));
+        assert!(version_matches_clauses("0.0.1", ""));
+        assert!(version_matches_clauses("0.0.1", "   "));
+    }
+
+    #[test]
+    fn advisory_clause_exact_and_operators() {
+        assert!(version_matches_clauses("0.1.2", "=0.1.2"));
+        assert!(!version_matches_clauses("0.1.3", "=0.1.2"));
+        // Bare version is an exact match.
+        assert!(version_matches_clauses("0.1.2", "0.1.2"));
+        assert!(version_matches_clauses("0.1.2", "<=0.1.2"));
+        assert!(version_matches_clauses("0.1.3", ">0.1.2"));
+        assert!(!version_matches_clauses("0.1.2", ">0.1.2"));
+        assert!(version_matches_clauses("2.0.0", ">=1.0.0, <3.0.0"));
+    }
+
+    #[test]
+    fn advisory_clause_withdrawn_and_malformed_safety() {
+        // Withdrawn advisories are filtered out by status before matching;
+        // the matcher itself must never panic on junk input.
+        assert!(!version_matches_clauses("0.1.0", "garbage<>"));
+        assert!(version_matches_clauses("garbage", "garbage"));
+        assert!(version_matches_clauses("0.1.0", "*, <9.0.0"));
+        assert!(!version_matches_clauses("0.1.0", "<9.0.0, junk"));
+    }
+
+    #[test]
+    fn advisory_json_shape_matches_registry_response() {
+        // Mirrors maraca-registry's OSV-compatible GET /api/v1/seeds/{name}/advisories body.
+        let body = r#"{
+  "advisories": [{
+    "id": "MARACA-2026-0001",
+    "seed_name": "fin_money",
+    "affected_versions": "<0.2.0",
+    "patched_versions": ">=0.2.0",
+    "severity": "high",
+    "summary": "Unchecked overflow in interest calc",
+    "status": "active",
+    "cve_id": null
+  }]
+}"#;
+        let resp: crate::registry::SeedAdvisoryResponse = serde_json::from_str(body).unwrap();
+        assert_eq!(resp.advisories.len(), 1);
+        let a = &resp.advisories[0];
+        assert_eq!(a.id, "MARACA-2026-0001");
+        assert_eq!(a.status, "active");
+        assert!(a.cve_id.is_none());
+        assert!(version_matches_clauses("0.1.9", &a.affected_versions));
+        assert!(!version_matches_clauses("0.2.0", &a.affected_versions));
     }
 }
 

@@ -31,8 +31,8 @@ pub fn find_verified_planner() -> Option<PathBuf> {
             }
         }
     }
-    if let Ok(home) = std::env::var("HOME") {
-        let local_bin = PathBuf::from(home).join(".local/bin/maraca_planner");
+    if let Some(home) = crate::registry::user_home_dir() {
+        let local_bin = home.join(".local/bin/maraca_planner");
         if local_bin.is_file() {
             return Some(local_bin);
         }
