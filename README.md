@@ -10,7 +10,7 @@
 [![Live Registry](https://img.shields.io/badge/registry-maraca.dev%20%E2%80%94%203%2C525%2B%20verified%20seeds-1d3c27)](https://maraca.dev)
 [![Release](https://img.shields.io/github/v/release/apenugon/maraca?color=f7ca48&label=release)](https://github.com/apenugon/maraca/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-334155)](docs/REFERENCE.md#platform-support)
-[![MCP Tools](https://img.shields.io/badge/MCP-15%20stdio%20%2B%2011%20HTTP%20tools-10b981)](https://maraca.dev/mcp)
+[![MCP Tools](https://img.shields.io/badge/MCP-15%20stdio%20%2B%2013%20HTTP%20tools-10b981)](https://maraca.dev/mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/apenugon/maraca?style=social)](https://github.com/apenugon/maraca/stargazers)
 [![CI](https://github.com/apenugon/maraca/actions/workflows/ci.yml/badge.svg)](https://github.com/apenugon/maraca/actions/workflows/ci.yml)
@@ -95,6 +95,15 @@ maraca install rattle_frost
 # 6. Publish your verified package to maraca.dev
 maraca login --token <TOKEN>    # mint a token at https://maraca.dev/#/tokens
 maraca publish
+
+# 7. Inspect remote seed capabilities (zero download)
+maraca capabilities --remote sha256
+
+# 8. Zero-download server-side version diff
+maraca diff --remote rattle_async_core --fail-on-escalation --json
+
+# 9. Per-version Contracts Document inspection
+maraca inspect sha256 --contracts --json
 ```
 
 ### Example `maraca shake` Verification Certificate
@@ -129,6 +138,41 @@ maraca publish
 
 ---
 
+## What's New (v0.1.26 – v0.1.28)
+
+### Zero-Download Server-Side Version Diff
+Compare two versions entirely in the cloud—no tarball downloads. Returns `maraca-version-diff-v1` JSON covering capability escalation, contract strengthening/weakening, dependency changes, and verification delta.
+
+```sh
+maraca diff --remote <seed> [<from>] [<to>] [--fail-on-weakening] [--fail-on-escalation] [--json]
+```
+
+### Remote & Local Capability Inspection
+Inspect IO/FFI surface with zero download. `maraca capabilities --remote <seed>[@version]` fetches the registry's `maraca-capabilities-v1` document (BFS rollup of transitive capabilities); local `maraca capabilities [path]` scans your workspace.
+
+```sh
+maraca capabilities [--remote <seed>[@version]] [--json]
+```
+
+### Machine-Readable Per-Version Contracts Document
+Fetch the `maraca-contracts-v1` Contracts Document for a specific version. Lists all exported functions with their `requires` and `ensures` contracts.
+
+```sh
+maraca inspect <seed>[@version] --contracts [--json]
+```
+
+### OSV Advisory-Driven Security Gating & Auto-Upgrade
+Audit your locked dependencies against OSV 1.6.0 advisories online. `maraca audit --online --severity <LVL> --fix [--dry-run]` gates on severity and plans (or applies) the lowest safe upgrades. Add `[policy].allowed_licenses` SPDX allowlist to `maraca.toml`.
+
+```sh
+maraca audit --online --severity high --fix
+```
+
+### Hosted MCP Server: 13 Read-Only Tools
+The hosted remote MCP server at `https://maraca.dev/mcp` now exposes 13 read-only tools, including `get_contracts`, `get_capabilities`, and `diff_versions`. Interactive Verified Stack Builder at `https://maraca.dev/#/builder` and static audit via [`rattle-guard 0.15.1`](https://github.com/Krshs90/rattle-guard).
+
+---
+
 ## Why maraca?
 
 | Capability | What maraca gives you |
@@ -136,9 +180,9 @@ maraca publish
 | **Zero-Bazel native speed** | Drives `rattle` and `antt` directly on Linux x86-64, Apple Silicon macOS, and native Windows x86-64 — no Bazel, Homebrew, Rust, or Python required (~2s incremental builds), with Bazel-compatible `TEST_TMPDIR` and lazy `with_io_tests` harness fallback. |
 | **Only formally proved build planner** | Replaces Bazel completely. [`maraca_core`](https://maraca.dev/#/seeds/maraca_core) (18/18 `#[total]` public functions, 0 axioms, 0 holes) and whole-program-verified x86-64 ELF [`maraca_planner`](https://maraca.dev/#/seeds/maraca_planner) prove subcommand routing, DAG waves, lockfile drift gates, and contract-weakening diffs. |
 | **Zero-trust 6-stage sandbox** | Every publish recompiled, proved, and tested from source in offline sandbox with full transitive closure — Couplet `0.8.0` contract-uniqueness checks, [`rattle-guard 0.15.1`](https://github.com/Krshs90/rattle-guard) TCB/Trojan-source/coverage audits, `[policy].allowed_licenses`, and [OSV 1.6.0 Security Advisories](https://maraca.dev/#/advisories) (`maraca audit --online --severity --fix`). |
-| **Proof-Checked SemVer & Capabilities** | `maraca capabilities [--remote <seed>[@ver]]` for local & remote IO/FFI + transitive capability inspection, `maraca inspect <seed>[@ver] --contracts`, `maraca diff --prove` for live AnTT refinement checking, and per-version Contracts & Capabilities REST APIs. |
+| **Proof-Checked SemVer & Capabilities** | `maraca capabilities [--remote <seed>[@ver]]` for local & remote IO/FFI + transitive capability inspection (BFS rollup), `maraca inspect <seed>[@ver] --contracts` for machine-readable per-version Contracts Document (`maraca-contracts-v1`), `maraca diff --remote <seed> [<from>] [<to>]` for zero-download server-side version diffs (capability escalation, contract weakening/strengthening, verification delta), and `maraca diff --prove` for live AnTT refinement checking. |
 | **Built-in RFC 0000 `cargo rattle` index** | `https://maraca.dev/rattle-index/` — `3,528+` packages, `31` merged upstream PRs, Compiler-Neutral Crater (`600` packages, 92.0% proved), Gold Standard Top 50, Interactive [Stack Builder](https://maraca.dev/#/builder), and live BCR (`https://maraca.dev/bcr`). |
-| **AI Agent & Swarm Native** | 15 local stdio MCP tools + 12 hosted HTTP MCP tools at `https://maraca.dev/mcp` (incl. `get_contracts` & `get_capabilities`) + `maraca init --from` (converts `Rattle.json`, `rattlebell.json`, `rtly.toml`, `Seed.toml`, `BUILD.bazel`) + Claude Code Plugin + `/llms.txt` + `/skill.md`. |
+| **AI Agent & Swarm Native** | 15 local stdio MCP tools + 13 hosted HTTP MCP tools at `https://maraca.dev/mcp` (incl. `get_contracts`, `get_capabilities`, `diff_versions`) + `maraca init --from` (converts `Rattle.json`, `rattlebell.json`, `rtly.toml`, `Seed.toml`, `BUILD.bazel`) + Claude Code Plugin + `/llms.txt` + `/skill.md`. |
 
 ---
 
