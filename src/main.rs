@@ -385,6 +385,12 @@ enum Command {
         /// Prove upgrade refinement obligations (`old_requires -> new_requires` and `old_requires /\ new_ensures -> old_ensures`) in the AnTT kernel (credit: Zdgsd/rattle-pm, dhruvildarji/rattle-audit)
         #[arg(long)]
         prove: bool,
+        /// Fetch server-side `maraca-version-diff-v1` diff without downloading tarballs; allows omitting `old_version` and/or `new_version` so the registry compares the two latest versions!
+        #[arg(long)]
+        remote: bool,
+        /// Exit with status 1 if `capability_escalated` or `transitive_capability_escalated` is true (only with `--remote`)
+        #[arg(long)]
+        fail_on_escalation: bool,
         /// Emit machine-readable JSON diff report
         #[arg(long)]
         json: bool,
@@ -1040,7 +1046,7 @@ fn run_cli() -> Result<()> {
                 cmd_audit(level.as_deref(), online, &registry, severity.as_deref(), fix, dry_run, mutate, max_mutants, reprove, couplet, protect_specs.as_deref(), sarif, json)
             }
         }
-        Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, prove, json } => {
+        Command::Diff { name, old_version, new_version, old_dir, new_dir, registry, fail_on_weakening, prove, remote, fail_on_escalation, json } => {
             cmd_diff(
                 name.as_deref(),
                 old_version.as_deref(),
@@ -1050,6 +1056,8 @@ fn run_cli() -> Result<()> {
                 &registry,
                 fail_on_weakening,
                 prove,
+                remote,
+                fail_on_escalation,
                 json,
             )
         }
@@ -3335,8 +3343,28 @@ fn cmd_diff(
     registry_flag: &Option<String>,
     fail_on_weakening: bool,
     prove: bool,
+    remote: bool,
+    fail_on_escalation: bool,
     json: bool,
 ) -> Result<()> {
+    if remote {
+        return cmd_diff_remote(
+            name,
+            old_version,
+            new_version,
+            old_dir,
+            new_dir,
+            registry_flag,
+            fail_on_weakening,
+            prove,
+            fail_on_escalation,
+            json,
+        );
+    }
+    if fail_on_escalation {
+        bail!("`--fail-on-escalation` requires `--remote`");
+    }
+
     let (pkg_name, old_label, new_label, old_snap, new_snap) =
         if let (Some(od), Some(nd)) = (old_dir, new_dir) {
             let m_new = Manifest::load(nd).ok();
@@ -6611,6 +6639,308 @@ fn cmd_trust_remove(
     Ok(())
 }
 
+/// Handle `maraca diff --remote` (zero-download server-side version diff).
+fn cmd_diff_remote(
+    name: Option<&str>,
+    old_version: Option<&str>,
+    new_version: Option<&str>,
+    old_dir: Option<&Path>,
+    new_dir: Option<&Path>,
+    registry_flag: &Option<String>,
+    fail_on_weakening: bool,
+    prove: bool,
+    fail_on_escalation: bool,
+    json: bool,
+) -> Result<()> {
+    // Reject --remote combined with --old-dir, --new-dir, or --prove
+    if let Some(od) = old_dir {
+        bail!("`--remote` cannot be combined with `--old-dir` (got `{}`)", od.display());
+    }
+    if let Some(nd) = new_dir {
+        bail!("`--remote` cannot be combined with `--new-dir` (got `{}`)", nd.display());
+    }
+    if prove {
+        bail!("`--remote` cannot be combined with `--prove` (refinement proofs require local snapshots)");
+    }
+
+    // Require name
+    let pkg = name.context("`maraca diff --remote <name> [<from_ver>] [<to_ver>]`")?;
+
+    // If only one positional version is given (`old_version = Some(v), new_version = None`),
+    // it is sent as `from=v` with `to` omitted so the registry compares `v` against latest.
+    let (from, to) = (old_version, new_version);
+
+    let config = registry::Config::load();
+    let reg_url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&reg_url, config.token);
+
+    let doc = reg.get_version_diff(pkg, from, to)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&doc)?);
+    } else {
+        println!("{}", format_remote_version_diff(&doc));
+    }
+
+    // Enforce exit codes
+    if fail_on_weakening {
+        if doc["contract_diff"]["contracts_weakened"].as_bool() == Some(true) {
+            std::process::exit(1);
+        }
+    }
+    if fail_on_escalation {
+        let escalated = doc["capability_diff"]["capability_escalated"].as_bool() == Some(true)
+            || doc["capability_diff"]["transitive_capability_escalated"].as_bool() == Some(true);
+        if escalated {
+            std::process::exit(1);
+        }
+    }
+
+    Ok(())
+}
+
+/// Format a `maraca-version-diff-v1` JSON document as a concise human report.
+fn format_remote_version_diff(doc: &serde_json::Value) -> String {
+    let seed = doc["seed"].as_str().unwrap_or("?");
+    let from_version = doc["from_version"].as_str().unwrap_or("?");
+    let to_version = doc["to_version"].as_str().unwrap_or("?");
+    let upgrade_safe = doc["upgrade_safe"].as_bool().unwrap_or(false);
+    let risk_reasons = doc["risk_reasons"].as_array();
+
+    let mut out = String::new();
+
+    // Header
+    out.push_str(&format!("Diff {} {} -> {}\n", seed, from_version, to_version));
+    if upgrade_safe {
+        out.push_str("✓ upgrade safe\n");
+    } else {
+        let reasons = risk_reasons
+            .map(|r| {
+                r.iter()
+                    .filter_map(|v| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        if reasons.is_empty() {
+            out.push_str("⚠ upgrade has risks\n");
+        } else {
+            out.push_str(&format!("⚠ upgrade has risks: {}\n", reasons));
+        }
+    }
+
+    // Capability diff
+    let cap = &doc["capability_diff"];
+    let added_unconfined = cap["added_unconfined_fns"].as_array();
+    let removed_unconfined = cap["removed_unconfined_fns"].as_array();
+    let unconfined_delta = cap["unconfined_delta"].as_i64().unwrap_or(0);
+    let unsafe_delta = cap["unsafe_delta"].as_i64().unwrap_or(0);
+    let extern_delta = cap["extern_delta"].as_i64().unwrap_or(0);
+    let foreign_files_delta = cap["foreign_files_delta"].as_i64().unwrap_or(0);
+    let from_pure = cap["from_pure_confined"].as_bool().unwrap_or(false);
+    let to_pure = cap["to_pure_confined"].as_bool().unwrap_or(false);
+    let from_trans_pure = cap["from_transitive_pure_confined"].as_bool().unwrap_or(false);
+    let to_trans_pure = cap["to_transitive_pure_confined"].as_bool().unwrap_or(false);
+    let cap_escalated = cap["capability_escalated"].as_bool().unwrap_or(false);
+    let trans_escalated = cap["transitive_capability_escalated"].as_bool().unwrap_or(false);
+
+    out.push_str("\nCapabilities:\n");
+    out.push_str(&format!(
+        "  pure/confined: {} -> {}\n",
+        if from_pure { "yes" } else { "no" },
+        if to_pure { "yes" } else { "no" }
+    ));
+    out.push_str(&format!(
+        "  transitive pure/confined: {} -> {}\n",
+        if from_trans_pure { "yes" } else { "no" },
+        if to_trans_pure { "yes" } else { "no" }
+    ));
+    if let Some(arr) = added_unconfined {
+        if !arr.is_empty() {
+            let fns = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  added #[unconfined] fns: {}\n", fns));
+        }
+    }
+    if let Some(arr) = removed_unconfined {
+        if !arr.is_empty() {
+            let fns = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  removed #[unconfined] fns: {}\n", fns));
+        }
+    }
+    if unconfined_delta != 0 {
+        out.push_str(&format!("  unconfined delta: {:+}\n", unconfined_delta));
+    }
+    if unsafe_delta != 0 {
+        out.push_str(&format!("  unsafe delta: {:+}\n", unsafe_delta));
+    }
+    if extern_delta != 0 {
+        out.push_str(&format!("  extern delta: {:+}\n", extern_delta));
+    }
+    if foreign_files_delta != 0 {
+        out.push_str(&format!("  foreign files delta: {:+}\n", foreign_files_delta));
+    }
+    if cap_escalated {
+        out.push_str("  ⚠ capability escalated\n");
+    }
+    if trans_escalated {
+        out.push_str("  ⚠ transitive capability escalated\n");
+    }
+
+    // Contract diff
+    let contracts = &doc["contract_diff"];
+    let contracts_weakened = contracts["contracts_weakened"].as_bool().unwrap_or(false);
+    let added_functions = contracts["added_functions"].as_array();
+    let removed_functions = contracts["removed_functions"].as_array();
+    let weakened_functions = contracts["weakened_functions"].as_array();
+    let strengthened_functions = contracts["strengthened_functions"].as_array();
+    let unchanged_functions = contracts["unchanged_functions"].as_u64().unwrap_or(0);
+
+    out.push_str("\nContracts:\n");
+    out.push_str(&format!(
+        "  weakened: {}\n",
+        if contracts_weakened { "yes" } else { "no" }
+    ));
+    if let Some(arr) = added_functions {
+        if !arr.is_empty() {
+            let fns = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  added functions: {}\n", fns));
+        }
+    }
+    if let Some(arr) = removed_functions {
+        if !arr.is_empty() {
+            let fns = arr
+                .iter()
+                .filter_map(|v| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push_str(&format!("  removed functions: {}\n", fns));
+        }
+    }
+    if let Some(arr) = weakened_functions {
+        if !arr.is_empty() {
+            out.push_str("  weakened functions:\n");
+            for item in arr {
+                let name = item["name"].as_str().unwrap_or("?");
+                let reasons = item["reasons"]
+                    .as_array()
+                    .map(|r| {
+                        r.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!("    {} ({})\n", name, reasons));
+            }
+        }
+    }
+    if let Some(arr) = strengthened_functions {
+        if !arr.is_empty() {
+            out.push_str("  strengthened functions:\n");
+            for item in arr {
+                let name = item["name"].as_str().unwrap_or("?");
+                let reasons = item["reasons"]
+                    .as_array()
+                    .map(|r| {
+                        r.iter()
+                            .filter_map(|v| v.as_str())
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    })
+                    .unwrap_or_default();
+                out.push_str(&format!("    {} ({})\n", name, reasons));
+            }
+        }
+    }
+    if unchanged_functions > 0 {
+        out.push_str(&format!("  unchanged functions: {}\n", unchanged_functions));
+    }
+
+    // Dependency diff
+    let deps = &doc["dependency_diff"];
+    let added_deps = deps["added"].as_array();
+    let removed_deps = deps["removed"].as_array();
+    let changed_deps = deps["changed"].as_array();
+
+    if !added_deps.unwrap_or(&Vec::new()).is_empty()
+        || !removed_deps.unwrap_or(&Vec::new()).is_empty()
+        || !changed_deps.unwrap_or(&Vec::new()).is_empty()
+    {
+        out.push_str("\nDependencies:\n");
+        if let Some(arr) = added_deps {
+            if !arr.is_empty() {
+                for item in arr {
+                    let name = item["name"].as_str().unwrap_or("?");
+                    let version_req = item["version_req"].as_str().unwrap_or("?");
+                    out.push_str(&format!("  + {} {}\n", name, version_req));
+                }
+            }
+        }
+        if let Some(arr) = removed_deps {
+            if !arr.is_empty() {
+                for item in arr {
+                    let name = item["name"].as_str().unwrap_or("?");
+                    let version_req = item["version_req"].as_str().unwrap_or("?");
+                    out.push_str(&format!("  - {} {}\n", name, version_req));
+                }
+            }
+        }
+        if let Some(arr) = changed_deps {
+            if !arr.is_empty() {
+                for item in arr {
+                    let name = item["name"].as_str().unwrap_or("?");
+                    let from_req = item["from_req"].as_str().unwrap_or("?");
+                    let to_req = item["to_req"].as_str().unwrap_or("?");
+                    out.push_str(&format!("  ~ {} {} -> {}\n", name, from_req, to_req));
+                }
+            }
+        }
+    }
+
+    // Metadata diff
+    let meta = &doc["metadata_diff"];
+    let from_verif = meta["from_verification_status"].as_str().unwrap_or("?");
+    let to_verif = meta["to_verification_status"].as_str().unwrap_or("?");
+    let verif_regressed = meta["verification_regressed"].as_bool().unwrap_or(false);
+    let from_couplet = meta["from_couplet_status"].as_str().unwrap_or("?");
+    let to_couplet = meta["to_couplet_status"].as_str().unwrap_or("?");
+    let from_rattle = meta["from_rattle_guard_status"].as_str().unwrap_or("?");
+    let to_rattle = meta["to_rattle_guard_status"].as_str().unwrap_or("?");
+    let from_license = meta["from_license"].as_str().unwrap_or("?");
+    let to_license = meta["to_license"].as_str().unwrap_or("?");
+    let license_changed = meta["license_changed"].as_bool().unwrap_or(false);
+    let size_delta = meta["size_bytes_delta"].as_i64().unwrap_or(0);
+
+    out.push_str("\nMetadata:\n");
+    out.push_str(&format!("  verification: {} -> {}\n", from_verif, to_verif));
+    if verif_regressed {
+        out.push_str("  ⚠ verification regressed\n");
+    }
+    out.push_str(&format!("  couplet: {} -> {}\n", from_couplet, to_couplet));
+    out.push_str(&format!("  rattle guard: {} -> {}\n", from_rattle, to_rattle));
+    out.push_str(&format!("  license: {} -> {}\n", from_license, to_license));
+    if license_changed {
+        out.push_str("  ⚠ license changed\n");
+    }
+    if size_delta != 0 {
+        out.push_str(&format!("  size delta: {:+} bytes\n", size_delta));
+    }
+
+    out
+}
+
 
 #[cfg(test)]
 mod tests {
@@ -6705,5 +7035,178 @@ mod tests {
         assert!(rendered.contains("23 pub fns (23 full_spec, 0 bounds_only, 0 vacuous, 0 unannotated)"), "{rendered}");
         assert!(rendered.contains("ch — full_spec (total)"), "{rendered}");
         assert!(rendered.contains("result ≡ ch x y z"), "{rendered}");
+    }
+
+    /// Test format_remote_version_diff with safe upgrade.
+    #[test]
+    fn format_version_diff_safe_upgrade() {
+        let doc = serde_json::json!({
+            "schema": "maraca-version-diff-v1",
+            "seed": "sha256",
+            "from_version": "0.1.0",
+            "to_version": "0.2.0",
+            "upgrade_safe": true,
+            "risk_reasons": [],
+            "capability_diff": {
+                "capability_escalated": false,
+                "transitive_capability_escalated": false,
+                "from_pure_confined": true,
+                "to_pure_confined": true,
+                "from_transitive_pure_confined": true,
+                "to_transitive_pure_confined": true,
+                "added_unconfined_fns": [],
+                "removed_unconfined_fns": [],
+                "unconfined_delta": 0,
+                "unsafe_delta": 0,
+                "extern_delta": 0,
+                "foreign_files_delta": 0
+            },
+            "contract_diff": {
+                "contracts_weakened": false,
+                "added_functions": [],
+                "removed_functions": [],
+                "weakened_functions": [],
+                "strengthened_functions": [],
+                "unchanged_functions": 5
+            },
+            "dependency_diff": {
+                "added": [],
+                "removed": [],
+                "changed": []
+            },
+            "metadata_diff": {
+                "from_verification_status": "verified",
+                "to_verification_status": "verified",
+                "verification_regressed": false,
+                "from_couplet_status": "unique",
+                "to_couplet_status": "unique",
+                "from_rattle_guard_status": "clean",
+                "to_rattle_guard_status": "clean",
+                "from_license": "MIT",
+                "to_license": "MIT",
+                "license_changed": false,
+                "size_bytes_delta": 128
+            }
+        });
+        let rendered = format_remote_version_diff(&doc);
+        assert!(rendered.contains("Diff sha256 0.1.0 -> 0.2.0"), "{rendered}");
+        assert!(rendered.contains("✓ upgrade safe"), "{rendered}");
+        assert!(rendered.contains("unchanged functions: 5"), "{rendered}");
+    }
+
+    /// Test format_remote_version_diff with escalated capabilities.
+    #[test]
+    fn format_version_diff_escalated() {
+        let doc = serde_json::json!({
+            "schema": "maraca-version-diff-v1",
+            "seed": "io_lib",
+            "from_version": "0.1.0",
+            "to_version": "0.2.0",
+            "upgrade_safe": false,
+            "risk_reasons": ["capability escalated"],
+            "capability_diff": {
+                "capability_escalated": true,
+                "transitive_capability_escalated": false,
+                "from_pure_confined": true,
+                "to_pure_confined": false,
+                "from_transitive_pure_confined": true,
+                "to_transitive_pure_confined": true,
+                "added_unconfined_fns": ["read_file", "write_socket"],
+                "removed_unconfined_fns": [],
+                "unconfined_delta": 2,
+                "unsafe_delta": 0,
+                "extern_delta": 0,
+                "foreign_files_delta": 0
+            },
+            "contract_diff": {
+                "contracts_weakened": false,
+                "added_functions": [],
+                "removed_functions": [],
+                "weakened_functions": [],
+                "strengthened_functions": [],
+                "unchanged_functions": 0
+            },
+            "dependency_diff": {
+                "added": [],
+                "removed": [],
+                "changed": []
+            },
+            "metadata_diff": {
+                "from_verification_status": "verified",
+                "to_verification_status": "verified",
+                "verification_regressed": false,
+                "from_couplet_status": "unique",
+                "to_couplet_status": "unique",
+                "from_rattle_guard_status": "clean",
+                "to_rattle_guard_status": "clean",
+                "from_license": "MIT",
+                "to_license": "MIT",
+                "license_changed": false,
+                "size_bytes_delta": 0
+            }
+        });
+        let rendered = format_remote_version_diff(&doc);
+        assert!(rendered.contains("⚠ upgrade has risks"), "{rendered}");
+        assert!(rendered.contains("capability escalated"), "{rendered}");
+        assert!(rendered.contains("read_file, write_socket"), "{rendered}");
+    }
+
+    /// Test format_remote_version_diff with weakened contracts.
+    #[test]
+    fn format_version_diff_weakened() {
+        let doc = serde_json::json!({
+            "schema": "maraca-version-diff-v1",
+            "seed": "my_lib",
+            "from_version": "0.1.0",
+            "to_version": "0.2.0",
+            "upgrade_safe": false,
+            "risk_reasons": ["contracts weakened"],
+            "capability_diff": {
+                "capability_escalated": false,
+                "transitive_capability_escalated": false,
+                "from_pure_confined": true,
+                "to_pure_confined": true,
+                "from_transitive_pure_confined": true,
+                "to_transitive_pure_confined": true,
+                "added_unconfined_fns": [],
+                "removed_unconfined_fns": [],
+                "unconfined_delta": 0,
+                "unsafe_delta": 0,
+                "extern_delta": 0,
+                "foreign_files_delta": 0
+            },
+            "contract_diff": {
+                "contracts_weakened": true,
+                "added_functions": [],
+                "removed_functions": ["old_fn"],
+                "weakened_functions": [
+                    { "name": "foo", "reasons": ["removed ensures"] }
+                ],
+                "strengthened_functions": [],
+                "unchanged_functions": 3
+            },
+            "dependency_diff": {
+                "added": [],
+                "removed": [],
+                "changed": []
+            },
+            "metadata_diff": {
+                "from_verification_status": "verified",
+                "to_verification_status": "verified",
+                "verification_regressed": false,
+                "from_couplet_status": "unique",
+                "to_couplet_status": "unique",
+                "from_rattle_guard_status": "clean",
+                "to_rattle_guard_status": "clean",
+                "from_license": "MIT",
+                "to_license": "MIT",
+                "license_changed": false,
+                "size_bytes_delta": 0
+            }
+        });
+        let rendered = format_remote_version_diff(&doc);
+        assert!(rendered.contains("weakened: yes"), "{rendered}");
+        assert!(rendered.contains("removed functions: old_fn"), "{rendered}");
+        assert!(rendered.contains("foo (removed ensures)"), "{rendered}");
     }
 }

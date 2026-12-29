@@ -701,3 +701,418 @@ fn capabilities_remote_conflict_with_path() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&app);
 }
+
+// ---------------------------------------------------------------------------
+// maraca diff --remote tests with mock HTTP server
+// ---------------------------------------------------------------------------
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::thread;
+
+/// Spawn a tiny mock HTTP server that serves a version diff JSON document.
+/// Returns the address it's listening on and a thread handle to join it.
+fn spawn_mock_diff_server(response: &str) -> (String, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = format!("http://{}", listener.local_addr().unwrap());
+    let response = response.to_string();
+
+    let handle = thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            let mut reader = BufReader::new(&stream);
+            // Read request line
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            // Read headers
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                if line.trim().is_empty() {
+                    break;
+                }
+            }
+            // Send response
+            let mut writer = &stream;
+            let _ = writeln!(writer, "HTTP/1.1 200 OK");
+            let _ = writeln!(writer, "Content-Type: application/json");
+            let _ = writeln!(writer, "Content-Length: {}", response.len());
+            let _ = writeln!(writer);
+            let _ = writer.write_all(response.as_bytes());
+            let _ = writer.flush();
+        }
+    });
+
+    (addr, handle)
+}
+
+/// Test `maraca diff --remote <name> --json` against mock server.
+#[test]
+fn diff_remote_json_basic() {
+    let home = mk_tmp("diff-remote-json-home");
+    let app = mk_tmp("diff-remote-json-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let response = serde_json::json!({
+        "schema": "maraca-version-diff-v1",
+        "seed": "sha256",
+        "from_version": "0.1.0",
+        "to_version": "0.2.0",
+        "upgrade_safe": true,
+        "risk_reasons": [],
+        "capability_diff": {
+            "capability_escalated": false,
+            "transitive_capability_escalated": false,
+            "from_pure_confined": true,
+            "to_pure_confined": true,
+            "from_transitive_pure_confined": true,
+            "to_transitive_pure_confined": true,
+            "added_unconfined_fns": [],
+            "removed_unconfined_fns": [],
+            "unconfined_delta": 0,
+            "unsafe_delta": 0,
+            "extern_delta": 0,
+            "foreign_files_delta": 0
+        },
+        "contract_diff": {
+            "contracts_weakened": false,
+            "added_functions": [],
+            "removed_functions": [],
+            "weakened_functions": [],
+            "strengthened_functions": [],
+            "unchanged_functions": 5
+        },
+        "dependency_diff": {
+            "added": [],
+            "removed": [],
+            "changed": []
+        },
+        "metadata_diff": {
+            "from_verification_status": "verified",
+            "to_verification_status": "verified",
+            "verification_regressed": false,
+            "from_couplet_status": "unique",
+            "to_couplet_status": "unique",
+            "from_rattle_guard_status": "clean",
+            "to_rattle_guard_status": "clean",
+            "from_license": "MIT",
+            "to_license": "MIT",
+            "license_changed": false,
+            "size_bytes_delta": 128
+        }
+    });
+
+    let (addr, server_handle) = spawn_mock_diff_server(&serde_json::to_string(&response).unwrap());
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "--json", "--registry", &addr])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    server_handle.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "expected diff --remote to succeed, got stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("maraca-version-diff-v1"), "expected schema in output");
+    // When --json is set, output is JSON, not human-readable, so check for JSON fields
+    assert!(stdout.contains("\"upgrade_safe\": true"), "expected upgrade_safe in JSON");
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+/// Test `maraca diff --remote <name> 0.1.0 0.2.0` against mock server.
+#[test]
+fn diff_remote_with_versions() {
+    let home = mk_tmp("diff-remote-versions-home");
+    let app = mk_tmp("diff-remote-versions-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let response = serde_json::json!({
+        "schema": "maraca-version-diff-v1",
+        "seed": "sha256",
+        "from_version": "0.1.0",
+        "to_version": "0.2.0",
+        "upgrade_safe": true,
+        "risk_reasons": [],
+        "capability_diff": {
+            "capability_escalated": false,
+            "transitive_capability_escalated": false,
+            "from_pure_confined": true,
+            "to_pure_confined": true,
+            "from_transitive_pure_confined": true,
+            "to_transitive_pure_confined": true,
+            "added_unconfined_fns": [],
+            "removed_unconfined_fns": [],
+            "unconfined_delta": 0,
+            "unsafe_delta": 0,
+            "extern_delta": 0,
+            "foreign_files_delta": 0
+        },
+        "contract_diff": {
+            "contracts_weakened": false,
+            "added_functions": [],
+            "removed_functions": [],
+            "weakened_functions": [],
+            "strengthened_functions": [],
+            "unchanged_functions": 5
+        },
+        "dependency_diff": {
+            "added": [],
+            "removed": [],
+            "changed": []
+        },
+        "metadata_diff": {
+            "from_verification_status": "verified",
+            "to_verification_status": "verified",
+            "verification_regressed": false,
+            "from_couplet_status": "unique",
+            "to_couplet_status": "unique",
+            "from_rattle_guard_status": "clean",
+            "to_rattle_guard_status": "clean",
+            "from_license": "MIT",
+            "to_license": "MIT",
+            "license_changed": false,
+            "size_bytes_delta": 128
+        }
+    });
+
+    let (addr, server_handle) = spawn_mock_diff_server(&serde_json::to_string(&response).unwrap());
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "0.1.0", "0.2.0", "--registry", &addr])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    server_handle.join().unwrap();
+
+    assert!(
+        out.status.success(),
+        "expected diff --remote with versions to succeed, got stderr:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("Diff sha256 0.1.0 -> 0.2.0"), "expected header in output");
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+/// Test `--fail-on-weakening` returns non-zero when `contracts_weakened == true`.
+#[test]
+fn diff_remote_fail_on_weakening() {
+    let home = mk_tmp("diff-remote-weaken-home");
+    let app = mk_tmp("diff-remote-weaken-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let response = serde_json::json!({
+        "schema": "maraca-version-diff-v1",
+        "seed": "sha256",
+        "from_version": "0.1.0",
+        "to_version": "0.2.0",
+        "upgrade_safe": false,
+        "risk_reasons": ["contracts weakened"],
+        "capability_diff": {
+            "capability_escalated": false,
+            "transitive_capability_escalated": false,
+            "from_pure_confined": true,
+            "to_pure_confined": true,
+            "from_transitive_pure_confined": true,
+            "to_transitive_pure_confined": true,
+            "added_unconfined_fns": [],
+            "removed_unconfined_fns": [],
+            "unconfined_delta": 0,
+            "unsafe_delta": 0,
+            "extern_delta": 0,
+            "foreign_files_delta": 0
+        },
+        "contract_diff": {
+            "contracts_weakened": true,
+            "added_functions": [],
+            "removed_functions": [],
+            "weakened_functions": [
+                { "name": "foo", "reasons": ["removed ensures"] }
+            ],
+            "strengthened_functions": [],
+            "unchanged_functions": 3
+        },
+        "dependency_diff": {
+            "added": [],
+            "removed": [],
+            "changed": []
+        },
+        "metadata_diff": {
+            "from_verification_status": "verified",
+            "to_verification_status": "verified",
+            "verification_regressed": false,
+            "from_couplet_status": "unique",
+            "to_couplet_status": "unique",
+            "from_rattle_guard_status": "clean",
+            "to_rattle_guard_status": "clean",
+            "from_license": "MIT",
+            "to_license": "MIT",
+            "license_changed": false,
+            "size_bytes_delta": 0
+        }
+    });
+
+    let (addr, server_handle) = spawn_mock_diff_server(&serde_json::to_string(&response).unwrap());
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "--fail-on-weakening", "--registry", &addr])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    server_handle.join().unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected --fail-on-weakening to exit non-zero when contracts weakened"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+/// Test `--fail-on-escalation` returns non-zero when `capability_escalated == true`.
+#[test]
+fn diff_remote_fail_on_escalation() {
+    let home = mk_tmp("diff-remote-escalation-home");
+    let app = mk_tmp("diff-remote-escalation-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let response = serde_json::json!({
+        "schema": "maraca-version-diff-v1",
+        "seed": "sha256",
+        "from_version": "0.1.0",
+        "to_version": "0.2.0",
+        "upgrade_safe": false,
+        "risk_reasons": ["capability escalated"],
+        "capability_diff": {
+            "capability_escalated": true,
+            "transitive_capability_escalated": false,
+            "from_pure_confined": true,
+            "to_pure_confined": false,
+            "from_transitive_pure_confined": true,
+            "to_transitive_pure_confined": true,
+            "added_unconfined_fns": ["read_file"],
+            "removed_unconfined_fns": [],
+            "unconfined_delta": 1,
+            "unsafe_delta": 0,
+            "extern_delta": 0,
+            "foreign_files_delta": 0
+        },
+        "contract_diff": {
+            "contracts_weakened": false,
+            "added_functions": [],
+            "removed_functions": [],
+            "weakened_functions": [],
+            "strengthened_functions": [],
+            "unchanged_functions": 5
+        },
+        "dependency_diff": {
+            "added": [],
+            "removed": [],
+            "changed": []
+        },
+        "metadata_diff": {
+            "from_verification_status": "verified",
+            "to_verification_status": "verified",
+            "verification_regressed": false,
+            "from_couplet_status": "unique",
+            "to_couplet_status": "unique",
+            "from_rattle_guard_status": "clean",
+            "to_rattle_guard_status": "clean",
+            "from_license": "MIT",
+            "to_license": "MIT",
+            "license_changed": false,
+            "size_bytes_delta": 0
+        }
+    });
+
+    let (addr, server_handle) = spawn_mock_diff_server(&serde_json::to_string(&response).unwrap());
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "--fail-on-escalation", "--registry", &addr])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    server_handle.join().unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected --fail-on-escalation to exit non-zero when capability escalated"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+/// Test `--remote` with `--old-dir` returns a clear error.
+#[test]
+fn diff_remote_conflicts_with_old_dir() {
+    let home = mk_tmp("diff-remote-old-dir-home");
+    let app = mk_tmp("diff-remote-old-dir-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "--old-dir", "/some/path"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected --remote with --old-dir to fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote") && stderr.contains("old-dir"),
+        "expected clear error about remote + old-dir conflict, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}
+
+/// Test `--remote` with `--prove` returns a clear error.
+#[test]
+fn diff_remote_conflicts_with_prove() {
+    let home = mk_tmp("diff-remote-prove-home");
+    let app = mk_tmp("diff-remote-prove-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let out = Command::new(maraca_bin())
+        .args(["diff", "--remote", "sha256", "--prove"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected --remote with --prove to fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("remote") && stderr.contains("prove"),
+        "expected clear error about remote + prove conflict, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}

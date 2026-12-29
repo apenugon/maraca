@@ -1237,6 +1237,37 @@ impl Registry {
         };
         self.get_json(&path)
     }
+
+    /// Fetch remote version diff between two versions (or against latest).
+    ///
+    /// Calls `GET /api/v1/seeds/{name}/diff[?from=<v1>&to=<v2>]` where optional
+    /// query parameters allow comparing arbitrary versions. When `to` is omitted,
+    /// the registry compares `from` against the latest version. When both are omitted,
+    /// the registry compares the two latest versions.
+    pub fn get_version_diff(
+        &self,
+        name: &str,
+        from: Option<&str>,
+        to: Option<&str>,
+    ) -> Result<serde_json::Value> {
+        let path = version_diff_path(name, from, to);
+        self.get_json(&path)
+    }
+}
+
+pub(crate) fn version_diff_path(name: &str, from: Option<&str>, to: Option<&str>) -> String {
+    let mut params = Vec::new();
+    if let Some(f) = from.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("from={}", urlencode(f)));
+    }
+    if let Some(t) = to.map(str::trim).filter(|s| !s.is_empty()) {
+        params.push(format!("to={}", urlencode(t)));
+    }
+    if params.is_empty() {
+        format!("/api/v1/seeds/{}/diff", urlencode(name))
+    } else {
+        format!("/api/v1/seeds/{}/diff?{}", urlencode(name), params.join("&"))
+    }
 }
 
 /// Request a fresh GitHub Actions OIDC JWT from the Actions runtime environment.
@@ -1673,5 +1704,34 @@ pub(crate) mod tests {
         assert_eq!(super::urlencode("test~"), "test~");
         assert_eq!(super::urlencode("a/b"), "a%2Fb");
         assert_eq!(super::urlencode("a b"), "a%20b");
+    }
+
+    /// Test version_diff_path URL construction across parameter combinations.
+    #[test]
+    fn version_diff_url_no_params() {
+        assert_eq!(
+            super::version_diff_path("sha256", None, None),
+            "/api/v1/seeds/sha256/diff"
+        );
+    }
+
+    #[test]
+    fn version_diff_url_with_params() {
+        assert_eq!(
+            super::version_diff_path("sha256", Some("0.1.0"), Some("0.2.0")),
+            "/api/v1/seeds/sha256/diff?from=0.1.0&to=0.2.0"
+        );
+        assert_eq!(
+            super::version_diff_path("sha256", Some("0.1.0"), None),
+            "/api/v1/seeds/sha256/diff?from=0.1.0"
+        );
+    }
+
+    #[test]
+    fn version_diff_url_encoding() {
+        assert_eq!(
+            super::version_diff_path("a/b", Some("0.1.0+meta"), Some("0.2.0")),
+            "/api/v1/seeds/a%2Fb/diff?from=0.1.0%2Bmeta&to=0.2.0"
+        );
     }
 }
