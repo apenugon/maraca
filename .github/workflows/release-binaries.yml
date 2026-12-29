@@ -114,15 +114,21 @@ jobs:
       - name: Test & build native windows binary
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
           cargo test --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cargo build --release --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Copy-Item target/release/maraca.exe maraca-x86_64-windows.exe
           $hash = (Get-FileHash maraca-x86_64-windows.exe -Algorithm SHA256).Hash.ToLowerInvariant()
           "$hash  maraca-x86_64-windows.exe" | Out-File -Encoding ascii -NoNewline maraca-x86_64-windows.exe.sha256
           Get-Content maraca-x86_64-windows.exe.sha256
           ./maraca-x86_64-windows.exe --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./maraca-x86_64-windows.exe audit --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./maraca-x86_64-windows.exe mcp --help | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Upload maraca-x86_64-windows to release
         env:

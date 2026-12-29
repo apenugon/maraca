@@ -804,7 +804,7 @@ dep_seed = { path = "../dep" }
         let mut root_manifest = ROOT_SEED.to_string();
         root_manifest = root_manifest.replace(
             r#"path = "../dep""#,
-            &format!(r#"path = "{}""#, dep.display()),
+            &format!(r#"path = "{}""#, dep.display().to_string().replace('\\', "/")),
         );
         fs::write(root.join("Seed.toml"), root_manifest).unwrap();
         fs::write(dep.join("Seed.toml"), DEP_SEED).unwrap();
@@ -910,7 +910,7 @@ dep_seed = { path = "../dep" }
             root.join("maraca.toml"),
             format!(
                 "[package]\nname = \"app\"\nversion = \"0.1.0\"\nkind = \"bin\"\n\n[dependencies]\ndep_a = {{ path = \"{}\" }}\n",
-                dep.display()
+                dep.display().to_string().replace('\\', "/")
             ),
         )
         .unwrap();

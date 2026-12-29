@@ -36,6 +36,8 @@ pub fn default_target() -> String {
         "x86_64-linux".to_string()
     } else if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
         "aarch64-darwin".to_string()
+    } else if cfg!(target_os = "windows") && cfg!(target_arch = "x86_64") {
+        "x86_64-windows".to_string()
     } else {
         // Best effort via rustc's host triple.
         match std::process::Command::new("rustc")
@@ -795,6 +797,6 @@ mod tests {
     #[test]
     fn default_target_is_sane() {
         let t = default_target();
-        assert!(t.contains("linux") || t.contains("darwin"));
+        assert!(t.contains("linux") || t.contains("darwin") || t.contains("windows"));
     }
 }
