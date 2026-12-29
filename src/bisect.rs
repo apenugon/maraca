@@ -551,6 +551,45 @@ fn apply_overrides_to_temp_manifest(
     Ok(())
 }
 
+/// Distinguish transient registry/network outages (`Inconclusive`) from missing
+/// or yanked versions (`Unreachable`) and real compile/proof failures (`Fail`).
+pub fn classify_probe_failure(snippet: &str) -> ProbeVerdict {
+    let lower = snippet.to_ascii_lowercase();
+    let is_outage = lower.contains("connection refused")
+        || lower.contains("connection reset")
+        || lower.contains("failed to connect")
+        || lower.contains("network is unreachable")
+        || lower.contains("dns error")
+        || lower.contains("timed out")
+        || lower.contains("service unavailable")
+        || lower.contains("bad gateway")
+        || lower.contains("gateway timeout")
+        || lower.contains("status 500")
+        || lower.contains("status 502")
+        || lower.contains("status 503")
+        || lower.contains("status 504")
+        || lower.contains("http 502")
+        || lower.contains("http 503")
+        || lower.contains("http 504");
+    if is_outage {
+        return ProbeVerdict::Inconclusive {
+            reason: format!("registry outage / network error: {snippet}"),
+        };
+    }
+    if lower.contains("not found")
+        || lower.contains("404")
+        || lower.contains("no version")
+        || lower.contains("yanked")
+    {
+        return ProbeVerdict::Unreachable {
+            reason: snippet.to_string(),
+        };
+    }
+    ProbeVerdict::Fail {
+        reason: snippet.to_string(),
+    }
+}
+
 /// Run `maraca shake --json` in a fresh isolated copy of `project_root` with
 /// `overrides` pinned, enforcing `timeout_secs`. Never modifies `project_root`.
 pub fn probe_project_isolated(
@@ -646,11 +685,7 @@ pub fn probe_project_isolated(
                 } else {
                     format!("exited with status {}", output.status)
                 };
-                let lower = snippet.to_ascii_lowercase();
-                if lower.contains("not found") || lower.contains("404") || lower.contains("no version") {
-                    return (ProbeVerdict::Unreachable { reason: snippet }, elapsed);
-                }
-                return (ProbeVerdict::Fail { reason: snippet }, elapsed);
+                return (classify_probe_failure(&snippet), elapsed);
             }
             Ok(None) => {
                 if started.elapsed() >= deadline {
@@ -1060,6 +1095,26 @@ mod tests {
         assert!(matches!(
             updated.dependencies.get("sha256"),
             Some(Dependency::Simple(s)) if s == "=0.2.0"
+        ));
+    }
+
+    #[test]
+    fn classify_probe_failure_distinguishes_outage_from_missing_and_proof_fail() {
+        assert!(matches!(
+            classify_probe_failure("HTTP 503 Service Unavailable from maraca.dev"),
+            ProbeVerdict::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            classify_probe_failure("connection refused talking to registry"),
+            ProbeVerdict::Inconclusive { .. }
+        ));
+        assert!(matches!(
+            classify_probe_failure("404 not found: foo@0.1.2"),
+            ProbeVerdict::Unreachable { .. }
+        ));
+        assert!(matches!(
+            classify_probe_failure("error[E3001]: proof obligation failed in proofs/Lib.antt:42"),
+            ProbeVerdict::Fail { .. }
         ));
     }
 }
