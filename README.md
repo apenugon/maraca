@@ -8,7 +8,7 @@
 <br />
 
 [![Live Registry](https://img.shields.io/badge/registry-maraca.dev%20%E2%80%94%203%2C525%2B%20verified%20seeds-1d3c27)](https://maraca.dev)
-[![Release](https://img.shields.io/badge/release-v0.1.25-f7ca48)](https://github.com/apenugon/maraca/releases/latest)
+[![Release](https://img.shields.io/github/v/release/apenugon/maraca?color=f7ca48&label=release)](https://github.com/apenugon/maraca/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-334155)](docs/REFERENCE.md#platform-support)
 [![MCP Tools](https://img.shields.io/badge/MCP-15%20stdio%20%2B%2011%20HTTP%20tools-10b981)](https://maraca.dev/mcp)
 [![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)

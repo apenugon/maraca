@@ -125,7 +125,7 @@ If that fails, sync from the network: `sudo ntpdate pool.ntp.org`.
 After installing on either platform, run:
 
 ```sh
-maraca --version       # prints e.g. "maraca 0.1.25"
+maraca --version       # prints e.g. "maraca 0.1.27"
 maraca doctor          # toolchain, planner, manifest, lockfile, registry auth
 maraca capabilities    # per-crate IO/FFI inspection (run inside a project)
 maraca advisories      # OSV 1.6.0 security advisories from the registry
