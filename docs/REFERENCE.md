@@ -124,7 +124,7 @@ See [Windows & WSL2 Guide](WINDOWS.md) for native Windows x86-64 and Ubuntu WSL2
 | `maraca test [--workspace]` | — | Compile and execute the test suite (or entire workspace) |
 | `maraca run [-- <args>]` | — | Build and run the binary program (prints program output only unless `-v`) |
 | `maraca verify [--workspace] [--brief] [--recheck-core] [--mutate] [--no-couplet]` | `shake` | Check proofs (with smart AnTT diagnostics in `--brief`), audit axioms/holes, run [Couplet](https://github.com/notrabbits/rattle-couplet) contract-uniqueness + [rattle-guard](https://github.com/Krshs90/rattle-guard) Trojan/threat-model checks automatically when installed, optional `antt-core` recheck & mutation testing, run tests, print Certificate |
-| `maraca audit [--online] [--reprove] [--couplet] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength, `rattle-guard`, Couplet uniqueness & mutation guard + optional local dependency re-proving (`--reprove`) + online OSV advisory/yank/SHA provenance check |
+| `maraca audit [--online] [--severity <LVL>] [--fix [--dry-run]] [--reprove] [--couplet] [--workspace] [--level <LVL>] [--mutate] [--json]` | — | Zero-trust dependency audit + contract-strength, `rattle-guard`, Couplet uniqueness & mutation guard + `[policy].allowed_licenses` enforcement + online OSV advisory severity threshold (`--severity`) & safe auto-upgrade (`--fix [--dry-run]`) |
 | `maraca advisories [seed] [--severity <LVL>] [--json]` | — | Query public OSV 1.6.0-compatible Security Advisories from `maraca.dev` for all seeds or a specific seed |
 | `maraca witness [--state <FILE>] [--init-key <KEY>] [--cosign-key <KEY>] [--json]` | — | Independent transparency-log witness: verify monotonic checkpoint growth, reject rollback/equivocation/key-swap, and optionally sign portable Ed25519 cosignatures |
 | `maraca import-bazel [--dir <DIR>] [--dry-run] [--force]` | — | Generate `maraca.toml` from an existing Bazel `BUILD.bazel`/`MODULE.bazel` Rattle workspace without touching Bazel files |
@@ -234,6 +234,7 @@ allow_foreign = []         # packages allowed to use `extern` FFI
 allow_unproved = []        # packages allowed to skip proofs
 allow_unsafe = []          # packages allowed to contain `unsafe` blocks
 allow_unconfined = []      # packages allowed to declare `#[unconfined]` IO functions
+allowed_licenses = ["MIT", "Apache-2.0"]  # SPDX allowlist (supports `" OR "` expressions; enforced at every trust level)
 require_same_compiler = true
 ```
 
