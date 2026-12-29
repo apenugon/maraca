@@ -14,6 +14,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-2f6f44)](LICENSE)
 [![GitHub Stars](https://img.shields.io/github/stars/apenugon/maraca?style=social)](https://github.com/apenugon/maraca/stargazers)
 [![CI](https://github.com/apenugon/maraca/actions/workflows/ci.yml/badge.svg)](https://github.com/apenugon/maraca/actions/workflows/ci.yml)
+[![Indexed on TensorBlock MCP Index](https://mcp-index.tensorblock.co/v1/servers/github-apenugon-maraca-80750ae5/badge.svg)](https://www.tensorblock.co/mcp/servers/github-apenugon-maraca-80750ae5)
 
 <p>
   <strong>The Cargo + rustup toolchain and package manager for the formally verified <a href="https://github.com/rattle-foundation/rattle">Rattle</a> language and AnTT proof assistant.</strong>
@@ -69,12 +70,26 @@ This downloads the native `maraca` binary (SHA-256 verified) into `~/.local/bin/
 
 See [Windows & WSL2 Guide](docs/WINDOWS.md) for native Windows and Ubuntu WSL2 setup.
 
-### Option 3: Bring your own locally bootstrapped compiler (recommended for maximum trust)
+### Option 3: Nix Flakes
+
+```sh
+nix run github:apenugon/maraca -- --version
+# or install to your profile:
+nix profile install github:apenugon/maraca
+```
+
+### Option 4: Bring your own locally bootstrapped compiler (recommended for maximum trust)
 
 ```sh
 cargo install --git https://github.com/apenugon/maraca
 export MARACA_RATTLE_DIR=/path/to/rattle/rattle
 maraca toolchain active
+```
+
+Shell tab completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`):
+
+```sh
+maraca completions zsh > ~/.zfunc/_maraca
 ```
 
 ---

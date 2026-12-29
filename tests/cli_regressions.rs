@@ -1528,3 +1528,54 @@ fn install_export_and_restore_dry_run_roundtrip() {
     let _ = fs::remove_dir_all(&home_a);
     let _ = fs::remove_dir_all(&home_b);
 }
+
+#[test]
+fn completions_generate_for_major_shells() {
+    for (shell, expected_marker) in [
+        ("bash", "_maraca()"),
+        ("zsh", "#compdef maraca"),
+        ("fish", "complete -c maraca"),
+        ("powershell", "Register-ArgumentCompleter"),
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_maraca"))
+            .args(["completions", shell])
+            .output()
+            .expect("run maraca completions");
+        assert!(
+            out.status.success(),
+            "maraca completions {shell} failed:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected_marker),
+            "expected `{expected_marker}` in `{shell}` completions, got:\n{}",
+            &stdout[..stdout.len().min(300)]
+        );
+    }
+}
+
+#[test]
+fn new_lib_template_uses_exact_some_if_contract() {
+    let dir = std::env::temp_dir().join(format!("maraca-new-tpl-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_maraca"))
+        .args(["new", "sample_lib", "--lib"])
+        .current_dir(&dir)
+        .output()
+        .expect("run maraca new");
+    assert!(
+        out.status.success(),
+        "maraca new failed:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lib_rt = fs::read_to_string(dir.join("sample_lib/src/lib.rt")).unwrap();
+    let spec_antt = fs::read_to_string(dir.join("sample_lib/specs/Lib.antt")).unwrap();
+    assert!(lib_rt.contains("specs.SomeIf result (specs.Fits 64 (a +ℤ b)) (a +ℤ b)"));
+    assert!(lib_rt.contains("#[test]\nfn test_checked_add()"));
+    assert!(spec_antt.contains("pub from Rattle.core.specs.int use SomeIf, Fits"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

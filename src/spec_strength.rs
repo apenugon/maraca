@@ -1240,6 +1240,15 @@ fn classify_single_clause(
     takes_mut_self: bool,
     shape_only_specs: &BTreeSet<String>,
 ) -> ClauseGrade {
+    // 0. Rattle core's canonical exact biconditional Option contract:
+    //    `SomeIf result <cond> <val>` (specifies both Some exact value and None iff ¬cond).
+    if (clause.contains("SomeIf result ") || clause.contains("SomeIf (result)"))
+        && !clause.contains("SomeIf result ⊤")
+        && !clause.contains("SomeIf result ⊥")
+    {
+        return ClauseGrade::FullSpec;
+    }
+
     // 1. Check top-level propositional `elim ... [ ... ]` clauses.
     // Value-level equalities like `result ≡ elim level [ | Permissive ↦ true | ... ]`
     // return a Bool/value (not vacuous `⊤`) and fall through to equality grading below.

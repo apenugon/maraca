@@ -17,7 +17,7 @@ use std::process::Command as ProcCommand;
 use anyhow::{bail, Context, Result};
 use base64::Engine;
 use jiff::Timestamp;
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand};
 
 mod archive;
 mod audit;
@@ -763,6 +763,12 @@ enum Command {
         #[command(subcommand)]
         command: TrustCommand,
     },
+    /// Generate shell tab-completion scripts (bash, zsh, fish, powershell, elvish)
+    Completions {
+        /// Target shell to generate completions for
+        #[arg(value_enum)]
+        shell: clap_complete::Shell,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1217,6 +1223,11 @@ fn run_cli() -> Result<()> {
                 cmd_trust_remove(&seed, id, &registry, &token)
             }
         },
+        Command::Completions { shell } => {
+            let mut cmd = Cli::command();
+            clap_complete::generate(shell, &mut cmd, "maraca", &mut std::io::stdout());
+            Ok(())
+        }
     };
     if result.is_ok() && should_check_updates {
         let cfg = registry::Config::load();
@@ -1261,6 +1272,7 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         } => !*json,
         // Suppress update notice when `maraca install` is used with `--json`
         Command::Install { json, .. } => !*json,
+        Command::Completions { .. } => false,
         _ => true,
     }
 }
@@ -1290,18 +1302,17 @@ fn lib_template(name: &str) -> String {
 
 //! {name} — a formally verified Rattle library seed.
 
-/// Checked addition with a machine-checked functional contract:
-/// whenever `checked_add(a, b)` returns `Some(sum)`, `sum` is proved equal
-/// to the exact mathematical integer sum `a +ℤ b` (no silent wraparound).
+/// Exact checked addition: returns `Some(a + b)` if and only if the
+/// mathematical integer sum `a +ℤ b` fits in `i64`, and `None` otherwise.
 #[total]
 pub fn checked_add(a: i64, b: i64) -> Option<i64>
-    ensures {{ (s : ℤ) → result ≡ Some s → s ≡ a +ℤ b }}
+    ensures {{ specs.SomeIf result (specs.Fits 64 (a +ℤ b)) (a +ℤ b) }}
 {{
     a.checked_add(b)
 }}
 
 #[test]
-pub fn test_checked_add() {{
+fn test_checked_add() {{
     assert_eq!(checked_add(2, 3), Some(5));
     assert_eq!(checked_add(0, 5), Some(5));
     assert_eq!(checked_add(i64::MAX, 1), None);
@@ -1336,12 +1347,11 @@ fn bin_template(name: &str) -> String {
 
 //! {name} — a formally verified Rattle binary seed.
 
-/// Checked addition with a machine-checked functional contract:
-/// whenever `checked_add(a, b)` returns `Some(sum)`, `sum` is proved equal
-/// to the exact mathematical integer sum `a +ℤ b` (no silent wraparound).
+/// Exact checked addition: returns `Some(a + b)` if and only if the
+/// mathematical integer sum `a +ℤ b` fits in `i64`, and `None` otherwise.
 #[total]
 pub fn checked_add(a: i64, b: i64) -> Option<i64>
-    ensures {{ (s : ℤ) → result ≡ Some s → s ≡ a +ℤ b }}
+    ensures {{ specs.SomeIf result (specs.Fits 64 (a +ℤ b)) (a +ℤ b) }}
 {{
     a.checked_add(b)
 }}
@@ -1355,7 +1365,7 @@ pub fn main() {{
 }}
 
 #[test]
-pub fn test_checked_add() {{
+fn test_checked_add() {{
     assert_eq!(checked_add(2, 3), Some(5));
     assert_eq!(checked_add(0, 5), Some(5));
     assert_eq!(checked_add(i64::MAX, 1), None);
@@ -1368,6 +1378,7 @@ const SPEC_TEMPLATE: &str = r#"-- Copyright 2026 maraca contributors
 -- SPDX-License-Identifier: Apache-2.0
 
 -- Specifications for this seed.
+pub from Rattle.core.specs.int use SomeIf, Fits
 "#;
 
 const PROOF_TEMPLATE: &str = r#"-- Copyright 2026 maraca contributors
