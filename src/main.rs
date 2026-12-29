@@ -537,6 +537,9 @@ enum Command {
     },
     /// Start built-in Model Context Protocol (MCP) JSON-RPC 2.0 stdio server, or install/remove maraca MCP in coding agents
     Mcp {
+        /// Restrict the stdio MCP server to tools with `annotations.readOnlyHint == true`
+        #[arg(long)]
+        read_only: bool,
         #[command(subcommand)]
         action: Option<McpCommand>,
     },
@@ -1102,8 +1105,14 @@ fn run_cli() -> Result<()> {
         Command::ExportBazel { out, registry, json } => {
             cmd_export_bazel(out.as_deref(), &registry, json)
         }
-        Command::Mcp { action } => match action {
-            None => mcp::run_stdio(),
+        Command::Mcp { read_only, action } => match action {
+            None => {
+                let cfg = mcp::McpServerConfig {
+                    workspace_root: std::env::current_dir()?,
+                    read_only,
+                };
+                mcp::run_stdio_with_config(&cfg)
+            }
             Some(McpCommand::Install { agent, remote, dry_run, json }) => {
                 mcp_install::cmd_mcp_install(&agent, remote, dry_run, json)
             }
@@ -1197,9 +1206,9 @@ fn run_cli() -> Result<()> {
 
 fn command_allows_update_notice(cmd: &Command) -> bool {
     match cmd {
-        Command::Mcp { action: None } => false,
-        Command::Mcp { action: Some(McpCommand::Install { json, .. }) }
-        | Command::Mcp { action: Some(McpCommand::Remove { json, .. }) } => !json,
+        Command::Mcp { action: None, .. } => false,
+        Command::Mcp { action: Some(McpCommand::Install { json, .. }), .. }
+        | Command::Mcp { action: Some(McpCommand::Remove { json, .. }), .. } => !json,
         Command::Audit { json, sarif, .. } => !json && !sarif,
         Command::Add { json, .. }
         | Command::Bench { json, .. }

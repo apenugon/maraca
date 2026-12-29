@@ -1186,3 +1186,23 @@ fn init_from_rack_toml_writes_loadable_manifest() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&app);
 }
+
+/// CLI regression: `maraca mcp --help` shows the `--read-only` flag.
+#[test]
+fn mcp_help_shows_read_only_flag() {
+    let out = Command::new(maraca_bin())
+        .args(["mcp", "--help"])
+        .output()
+        .unwrap();
+
+    assert!(
+        out.status.success(),
+        "maraca mcp --help failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("--read-only"),
+        "mcp --help should mention --read-only, got:\n{help}"
+    );
+}

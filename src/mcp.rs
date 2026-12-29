@@ -24,17 +24,38 @@ pub fn negotiate_protocol_version(client_requested: Option<&str>) -> &'static st
         .unwrap_or(SUPPORTED_PROTOCOL_VERSIONS[0])
 }
 
-/// Run the stdio MCP server loop until EOF.
-pub fn run_stdio() -> Result<()> {
+/// Server configuration for the MCP stdio loop.
+///
+/// `workspace_root` is the directory local-path MCP tool arguments are resolved
+/// against and (by default) contained within. `read_only` restricts
+/// `tools/list` and `tools/call` to tools whose `annotations.readOnlyHint`
+/// is `true`.
+#[derive(Debug, Clone)]
+pub struct McpServerConfig {
+    pub workspace_root: PathBuf,
+    pub read_only: bool,
+}
+
+impl Default for McpServerConfig {
+    fn default() -> Self {
+        Self {
+            workspace_root: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+            read_only: false,
+        }
+    }
+}
+
+/// Run the stdio MCP server loop until EOF with an explicit server config.
+pub fn run_stdio_with_config(config: &McpServerConfig) -> Result<()> {
     let stdin = std::io::stdin();
     let stdout = std::io::stdout();
     let mut reader = stdin.lock();
     let mut writer = stdout.lock();
-    serve_stream(&mut reader, &mut writer)
+    serve_stream(&mut reader, &mut writer, config)
 }
 
 /// Process newline-delimited JSON-RPC 2.0 requests from `reader` and write responses to `writer`.
-pub fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Result<()> {
+pub fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W, config: &McpServerConfig) -> Result<()> {
     let mut line = String::new();
     loop {
         line.clear();
@@ -59,7 +80,7 @@ pub fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
                 continue;
             }
         };
-        if let Some(resp) = handle_request(&req) {
+        if let Some(resp) = handle_request(&req, config) {
             writeln!(writer, "{}", serde_json::to_string(&resp)?)?;
             writer.flush()?;
         }
@@ -68,7 +89,7 @@ pub fn serve_stream<R: BufRead, W: Write>(reader: &mut R, writer: &mut W) -> Res
 }
 
 /// Handle a single JSON-RPC 2.0 message. Returns `None` for notifications.
-pub fn handle_request(req: &Value) -> Option<Value> {
+pub fn handle_request(req: &Value, config: &McpServerConfig) -> Option<Value> {
     let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
     let id = req.get("id").cloned();
 
@@ -95,12 +116,32 @@ pub fn handle_request(req: &Value) -> Option<Value> {
             }))
         }
         "ping" => Ok(json!({})),
-        "tools/list" => Ok(json!({ "tools": tool_definitions() })),
+        "tools/list" => {
+            let tools = if config.read_only {
+                filter_read_only_tools(tool_definitions())
+            } else {
+                tool_definitions()
+            };
+            Ok(json!({ "tools": tools }))
+        }
         "tools/call" => {
             let params = req.get("params").cloned().unwrap_or(Value::Null);
             let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
-            match dispatch_tool(name, &args) {
+
+            // In read-only mode, reject calls to mutating tools before dispatch.
+            if config.read_only && !tool_is_read_only(name) {
+                return Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {
+                        "code": -32601,
+                        "message": format!("tool `{}` is disabled in --read-only mode", name)
+                    }
+                }));
+            }
+
+            match dispatch_tool(name, &args, config) {
                 Ok(payload) => Ok(json!({
                     "content": [{
                         "type": "text",
@@ -434,7 +475,40 @@ fn tool_definitions() -> Value {
     ])
 }
 
-fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
+/// Return only tools whose `annotations.readOnlyHint` is `true`.
+fn filter_read_only_tools(tools: Value) -> Value {
+    tools
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|t| {
+            t.get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Return `true` when the named tool's `annotations.readOnlyHint` is `true`.
+/// Unknown tools return `false` (treated as mutating, i.e. blocked in read-only mode).
+fn tool_is_read_only(name: &str) -> bool {
+    let empty: Vec<Value> = Vec::new();
+    tool_definitions()
+        .as_array()
+        .unwrap_or(&empty)
+        .iter()
+        .find(|t| t["name"].as_str() == Some(name))
+        .and_then(|t| {
+            t.get("annotations")
+                .and_then(|a| a.get("readOnlyHint"))
+                .and_then(|v| v.as_bool())
+        })
+        .unwrap_or(false)
+}
+
+fn dispatch_tool(name: &str, args: &Value, server_cfg: &McpServerConfig) -> Result<Value> {
     let config = registry::Config::load();
     let reg_url = registry::resolve_registry(None, Some(&config));
     // Read-only tools: never send publish token to any registry.
@@ -487,7 +561,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "maraca_shake" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let exe = std::env::current_exe()?;
             let mut cmd = Command::new(exe);
             cmd.args(["verify", "--json", "--brief"]);
@@ -511,7 +585,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }
         }
         "maraca_audit" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let exe = std::env::current_exe()?;
             let mut cmd = Command::new(exe);
             cmd.args(["audit", "--json"]);
@@ -566,8 +640,10 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 args.get("old_dir").and_then(|v| v.as_str()),
                 args.get("new_dir").and_then(|v| v.as_str()),
             ) {
-                let s1 = diff::snapshot_package_dir(Path::new(od))?;
-                let s2 = diff::snapshot_package_dir(Path::new(nd))?;
+                let old_dir = resolve_contained_path(&server_cfg.workspace_root, Some(od))?;
+                let new_dir = resolve_contained_path(&server_cfg.workspace_root, Some(nd))?;
+                let s1 = diff::snapshot_package_dir(&old_dir)?;
+                let s2 = diff::snapshot_package_dir(&new_dir)?;
                 let pname = args.get("name").and_then(|v| v.as_str()).unwrap_or("package");
                 let rep = diff::diff_snapshots(pname, od, nd, &s1, &s2);
                 Ok(serde_json::to_value(rep)?)
@@ -602,14 +678,14 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }
         }
         "maraca_plan" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let root = manifest::find_manifest_dir(&dir)
                 .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
             let plan = workspace::compute_parallel_plan(&root)?;
             Ok(serde_json::to_value(plan)?)
         }
         "maraca_doc" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let root = manifest::find_manifest_dir(&dir)
                 .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
             let m = manifest::Manifest::load(&root)?;
@@ -618,7 +694,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(json!({ "generated": out_path.display().to_string() }))
         }
         "maraca_doctor" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let tc = crate::toolchain::active_toolchain_dir();
             let compiler_sha = tc
                 .as_deref()
@@ -655,7 +731,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "maraca_lock" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let root = manifest::find_manifest_dir(&dir)
                 .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
             let m = manifest::Manifest::load(&root)?;
@@ -676,7 +752,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }))
         }
         "maraca_tree" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let exe = std::env::current_exe()?;
             let mut cmd = Command::new(exe);
             cmd.args(["tree", "--json"]);
@@ -700,7 +776,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             }
         }
         "maraca_lemmas" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
             let for_goal = args.get("for_goal").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
             let scope_str = args.get("scope").and_then(|v| v.as_str()).unwrap_or("all");
@@ -715,7 +791,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             Ok(serde_json::to_value(report)?)
         }
         "maraca_impact" => {
-            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()))?;
+            let dir = resolve_dir(args.get("dir").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
             let root = manifest::find_manifest_dir(&dir)
                 .ok_or_else(|| anyhow::anyhow!("no maraca.toml found in {}", dir.display()))?;
             let members: Vec<String> = args
@@ -812,7 +888,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 }))
             } else {
                 // 100% offline: manifest discovery + source scan only, no registry.
-                let dir = resolve_dir(args.get("path").and_then(|v| v.as_str()))?;
+                let dir = resolve_dir(args.get("path").and_then(|v| v.as_str()), &server_cfg.workspace_root)?;
                 let root = manifest::find_manifest_dir(&dir).ok_or_else(|| {
                     anyhow::anyhow!(
                         "no maraca.toml (or Seed.toml) found in {} or any parent directory",
@@ -834,8 +910,7 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
             let reg_target = registry_for(args, &config);
 
             // Resolve project directory with path containment enforcement.
-            let base_cwd = std::env::current_dir()?;
-            let project_dir = resolve_contained_path(&base_cwd, path_arg)?;
+            let project_dir = resolve_contained_path(&server_cfg.workspace_root, path_arg)?;
 
             // Discover manifest root.
             let root = manifest::find_manifest_dir(&project_dir).ok_or_else(|| {
@@ -912,11 +987,13 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
     }
 }
 
-fn resolve_dir(opt: Option<&str>) -> Result<PathBuf> {
-    match opt {
-        Some(s) if !s.trim().is_empty() => Ok(PathBuf::from(s)),
-        _ => Ok(std::env::current_dir()?),
-    }
+/// Resolve a `dir`/`path` tool argument against the server workspace root.
+///
+/// Containment is enforced via [`resolve_contained_path`] unless
+/// `MARACA_MCP_ALLOW_OUTSIDE_CWD=1`; the resolved directory becomes the
+/// working directory for the tool's subprocess/scan.
+fn resolve_dir(opt: Option<&str>, workspace_root: &Path) -> Result<PathBuf> {
+    resolve_contained_path(workspace_root, opt)
 }
 
 /// Resolve a path argument within the workspace, optionally enforcing containment
@@ -925,6 +1002,22 @@ fn resolve_dir(opt: Option<&str>) -> Result<PathBuf> {
 /// When `requested` is `None` or empty, returns `base_cwd`. Otherwise, resolves
 /// relative paths against `base_cwd`, canonicalizes, and checks containment.
 fn resolve_contained_path(base_cwd: &Path, requested: Option<&str>) -> Result<PathBuf> {
+    let allow_outside = std::env::var("MARACA_MCP_ALLOW_OUTSIDE_CWD")
+        .ok()
+        .as_deref()
+        == Some("1");
+    resolve_contained_path_with_override(base_cwd, requested, allow_outside)
+}
+
+/// Pure path-containment resolver: no environment variables read.
+///
+/// `allow_outside = true` skips the containment check entirely (the effect of
+/// `MARACA_MCP_ALLOW_OUTSIDE_CWD=1`); tests use this to stay thread-safe.
+fn resolve_contained_path_with_override(
+    base_cwd: &Path,
+    requested: Option<&str>,
+    allow_outside: bool,
+) -> Result<PathBuf> {
     // No path requested: use base.
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(base_cwd.to_path_buf());
@@ -973,11 +1066,6 @@ fn resolve_contained_path(base_cwd: &Path, requested: Option<&str>) -> Result<Pa
     };
 
     // Check containment unless override is set.
-    let allow_outside = std::env::var("MARACA_MCP_ALLOW_OUTSIDE_CWD")
-        .ok()
-        .as_deref()
-        == Some("1");
-
     if !allow_outside && !canon_resolved.starts_with(&canon_base) {
         anyhow::bail!(
             "path `{}` escapes the MCP server workspace root `{}` (set MARACA_MCP_ALLOW_OUTSIDE_CWD=1 to override)",
@@ -993,6 +1081,23 @@ fn resolve_contained_path(base_cwd: &Path, requested: Option<&str>) -> Result<Pa
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// Default test config: workspace_root = temp_dir, read_only = false.
+    /// Thread-safe: no env-var mutation needed.
+    fn test_config() -> McpServerConfig {
+        McpServerConfig {
+            workspace_root: std::env::temp_dir(),
+            read_only: false,
+        }
+    }
+
+    /// Read-only test config variant.
+    fn test_config_read_only() -> McpServerConfig {
+        McpServerConfig {
+            workspace_root: std::env::temp_dir(),
+            read_only: true,
+        }
+    }
 
     /// A crate temp dir unique per test, so parallel `cargo test` threads never
     /// share a scan target.
@@ -1013,7 +1118,7 @@ mod tests {
         );
         let mut reader = Cursor::new(input.as_bytes());
         let mut output = Vec::new();
-        serve_stream(&mut reader, &mut output).unwrap();
+        serve_stream(&mut reader, &mut output, &test_config()).unwrap();
         let out_str = String::from_utf8(output).unwrap();
         let lines: Vec<&str> = out_str.lines().collect();
         assert_eq!(lines.len(), 3); // notification produces no response
@@ -1101,7 +1206,7 @@ mod tests {
                 "name": "maraca_capabilities",
                 "arguments": { "path": arg_path }
             }
-        }))
+        }), &test_config())
         .expect("response for tools/call");
         assert_eq!(resp["id"], 21);
         assert_eq!(resp["result"]["isError"], false);
@@ -1136,7 +1241,7 @@ mod tests {
                 "name": "maraca_capabilities",
                 "arguments": { "path": empty.display().to_string().replace('\\', "/") }
             }
-        }))
+        }), &test_config())
         .expect("response for missing-manifest call");
         assert_eq!(missing["result"]["isError"], true);
         assert!(missing["result"]["content"][0]["text"]
@@ -1186,7 +1291,7 @@ mod tests {
                 "name": "maraca_check_advisories",
                 "arguments": { "registry": "http://127.0.0.1:1" }
             }
-        }))
+        }), &test_config())
         .expect("response for tools/call");
         assert_eq!(resp["id"], 9);
         assert_eq!(resp["result"]["content"][0]["type"], "text");
@@ -1202,7 +1307,7 @@ mod tests {
                 "name": "maraca_check_advisories",
                 "arguments": { "severity": "apocalyptic" }
             }
-        }))
+        }), &test_config())
         .expect("response for invalid severity");
         assert_eq!(bad["result"]["isError"], true);
         assert!(bad["result"]["content"][0]["text"]
@@ -1364,7 +1469,7 @@ mod tests {
             "remote": true,
             "registry": reg_url
         });
-        let payload = dispatch_tool("maraca_diff", &args).unwrap();
+        let payload = dispatch_tool("maraca_diff", &args, &test_config()).unwrap();
         handle.join().unwrap();
         assert_eq!(payload["schema"], "maraca-version-diff-v1");
         assert_eq!(payload["_provenance"]["contains_untrusted_third_party_text"], true);
@@ -1382,7 +1487,7 @@ mod tests {
             "remote": "test-seed@0.1.0",
             "registry": reg_url
         });
-        let payload = dispatch_tool("maraca_capabilities", &args).unwrap();
+        let payload = dispatch_tool("maraca_capabilities", &args, &test_config()).unwrap();
         handle.join().unwrap();
         assert_eq!(payload["schema"], "maraca-capabilities-v1");
         assert_eq!(payload["_provenance"]["contains_untrusted_third_party_text"], true);
@@ -1402,7 +1507,7 @@ mod tests {
             "version": "0.2.0",
             "registry": reg_url
         });
-        let payload = dispatch_tool("maraca_inspect", &args).unwrap();
+        let payload = dispatch_tool("maraca_inspect", &args, &test_config()).unwrap();
         handle.join().unwrap();
         assert_eq!(payload["_provenance"]["contains_untrusted_third_party_text"], true);
         assert_eq!(payload["_provenance"]["token_sent"], false);
@@ -1420,7 +1525,7 @@ mod tests {
             "query": "sha256",
             "registry": reg_url
         });
-        let payload = dispatch_tool("maraca_search", &args).unwrap();
+        let payload = dispatch_tool("maraca_search", &args, &test_config()).unwrap();
         handle.join().unwrap();
         assert_eq!(payload["_provenance"]["contains_untrusted_third_party_text"], true);
         assert_eq!(payload["_provenance"]["token_sent"], false);
@@ -1464,7 +1569,8 @@ mod tests {
         assert_eq!(annot["openWorldHint"], true);
     }
 
-    /// Verify resolve_contained_path enforces path containment correctly.
+    /// Verify resolve_contained_path_with_override enforces path containment correctly.
+    /// Uses the pure helper — zero env-var races with parallel test threads.
     #[test]
     fn test_resolve_contained_path() {
         let base = std::env::temp_dir().join(format!("maraca-mcp-test-path-{}", std::process::id()));
@@ -1472,37 +1578,187 @@ mod tests {
         std::fs::create_dir_all(&base.join("subdir")).unwrap();
 
         // None/empty returns base.
-        let none_result = resolve_contained_path(&base, None).unwrap();
+        let none_result = resolve_contained_path_with_override(&base, None, false).unwrap();
         assert_eq!(none_result, base);
 
-        let empty_result = resolve_contained_path(&base, Some("")).unwrap();
+        let empty_result = resolve_contained_path_with_override(&base, Some(""), false).unwrap();
         assert_eq!(empty_result, base);
 
         // Subdirectory within base is allowed.
-        let subdir_result = resolve_contained_path(&base, Some("subdir")).unwrap();
+        let subdir_result = resolve_contained_path_with_override(&base, Some("subdir"), false).unwrap();
         assert!(subdir_result.starts_with(&base));
         assert!(subdir_result.ends_with("subdir"));
 
         // Relative path within base is allowed.
-        let rel_result = resolve_contained_path(&base, Some("subdir/nested/file.txt")).unwrap();
+        let rel_result = resolve_contained_path_with_override(&base, Some("subdir/nested/file.txt"), false).unwrap();
         assert!(rel_result.starts_with(&base));
 
         // Traversal outside base is rejected (both direct and nested non-existent `subdir/../../outside`).
-        std::env::remove_var("MARACA_MCP_ALLOW_OUTSIDE_CWD");
         for bad in ["../outside", "subdir/../../outside"] {
-            let outside_result = resolve_contained_path(&base, Some(bad));
+            let outside_result = resolve_contained_path_with_override(&base, Some(bad), false);
             assert!(outside_result.is_err(), "expected traversal `{bad}` to be rejected");
             let err_msg = outside_result.unwrap_err().to_string();
             assert!(err_msg.contains("escapes the MCP server workspace root"), "{err_msg}");
             assert!(err_msg.contains("MARACA_MCP_ALLOW_OUTSIDE_CWD=1"), "{err_msg}");
         }
 
-        // With override set, traversal is allowed.
-        std::env::set_var("MARACA_MCP_ALLOW_OUTSIDE_CWD", "1");
-        let override_result = resolve_contained_path(&base, Some("../outside"));
+        // With override=true, traversal is allowed.
+        let override_result = resolve_contained_path_with_override(&base, Some("../outside"), true);
         assert!(override_result.is_ok());
-        std::env::remove_var("MARACA_MCP_ALLOW_OUTSIDE_CWD");
 
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    /// In read-only mode, `tools/list` returns ONLY tools with `readOnlyHint == true`,
+    /// and `tools/call` on a mutating tool returns a clean JSON-RPC error mentioning `--read-only`.
+    #[test]
+    fn mcp_read_only_mode_filters_tools_list_and_blocks_mutating_calls() {
+        let cfg = test_config_read_only();
+
+        // tools/list in read-only mode must exclude maraca_doc and maraca_lock
+        // (the only two tools with readOnlyHint == false).
+        let list_resp = handle_request(
+            &json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}),
+            &cfg,
+        )
+        .expect("response for tools/list");
+        let tools = list_resp["result"]["tools"].as_array().unwrap();
+
+        let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert!(
+            !names.contains(&"maraca_doc"),
+            "maraca_doc should be excluded in read-only mode, got: {names:?}"
+        );
+        assert!(
+            !names.contains(&"maraca_lock"),
+            "maraca_lock should be excluded in read-only mode, got: {names:?}"
+        );
+        // All returned tools must have readOnlyHint == true.
+        for t in tools {
+            assert_eq!(
+                t["annotations"]["readOnlyHint"].as_bool().unwrap(),
+                true,
+                "tool {} must be readOnly in read-only mode",
+                t["name"]
+            );
+        }
+        // Sanity: read-only tools like maraca_shake should still be present.
+        assert!(names.contains(&"maraca_shake"), "maraca_shake should be present");
+        assert!(names.contains(&"maraca_audit"), "maraca_audit should be present");
+
+        // tools/call on a mutating tool (maraca_lock) returns a JSON-RPC error
+        // mentioning --read-only.
+        let call_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "maraca_lock",
+                    "arguments": {}
+                }
+            }),
+            &cfg,
+        )
+        .expect("response for mutating tools/call");
+
+        // Must be a JSON-RPC error (not a result with isError).
+        assert!(
+            call_resp.get("error").is_some(),
+            "expected JSON-RPC error for mutating tool call, got: {call_resp}"
+        );
+        let err_msg = call_resp["error"]["message"].as_str().unwrap();
+        assert!(
+            err_msg.contains("--read-only"),
+            "error message should mention --read-only, got: {err_msg}"
+        );
+        assert!(
+            err_msg.contains("maraca_lock"),
+            "error message should name the tool, got: {err_msg}"
+        );
+
+        // tools/call on a read-only tool should NOT be blocked (dispatches normally).
+        let ro_call = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "maraca_check_advisories",
+                    "arguments": { "registry": "http://127.0.0.1:1" }
+                }
+            }),
+            &cfg,
+        )
+        .expect("response for read-only tools/call");
+        // Should get a result (not blocked), even if the HTTP call fails.
+        assert!(
+            ro_call.get("result").is_some(),
+            "read-only tool call should not be blocked: {ro_call}"
+        );
+    }
+
+    /// Calling maraca_capabilities or maraca_bisect with `"path": "../outside"`
+    /// against a workspace root is rejected cleanly (path traversal blocked).
+    #[test]
+    fn mcp_resolve_dir_blocks_traversal_for_local_tools() {
+        // Create a workspace root with a valid crate so the tool can dispatch,
+        // but "../outside" should be rejected before any scan happens.
+        let ws = tmp_crate("traversal-ws");
+        std::fs::write(
+            ws.join("maraca.toml"),
+            "[seed]\nname = \"traversal_test\"\nversion = \"0.1.0\"\nedition = \"2026\"\nkind = \"lib\"\n",
+        )
+        .unwrap();
+
+        let cfg = McpServerConfig {
+            workspace_root: ws.clone(),
+            read_only: false,
+        };
+
+        // maraca_capabilities with path traversal outside workspace root.
+        let caps_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 30,
+                "method": "tools/call",
+                "params": {
+                    "name": "maraca_capabilities",
+                    "arguments": { "path": "../outside" }
+                }
+            }),
+            &cfg,
+        )
+        .expect("response for capabilities traversal");
+        assert_eq!(caps_resp["result"]["isError"], true);
+        let text = caps_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            text.contains("escapes the MCP server workspace root"),
+            "expected traversal error, got: {text}"
+        );
+
+        // maraca_bisect with path traversal outside workspace root.
+        let bisect_resp = handle_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 31,
+                "method": "tools/call",
+                "params": {
+                    "name": "maraca_bisect",
+                    "arguments": { "good": "HEAD~1", "path": "../outside" }
+                }
+            }),
+            &cfg,
+        )
+        .expect("response for bisect traversal");
+        assert_eq!(bisect_resp["result"]["isError"], true);
+        let btext = bisect_resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            btext.contains("escapes the MCP server workspace root"),
+            "expected traversal error for bisect, got: {btext}"
+        );
+
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
 }
