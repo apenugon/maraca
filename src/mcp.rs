@@ -11,7 +11,7 @@ use std::process::Command;
 use anyhow::Result;
 use serde_json::{json, Value};
 
-use crate::{diff, docgen, lemmas, lockfile, manifest, registry, workspace};
+use crate::{audit, diff, docgen, lemmas, lockfile, manifest, registry, workspace};
 
 // Ordered newest-first; index 0 is the default negotiated version.
 const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2025-03-26", "2024-11-05"];
@@ -299,6 +299,16 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "name": { "type": "string", "description": "Optional seed name to check inclusion proof for" },
                     "version": { "type": "string", "description": "Optional seed version (required when name is set)" }
+                }
+            }
+        },
+        {
+            "name": "maraca_capabilities",
+            "description": "Report the IO/FFI capability surface of a local Rattle package (root crate + every fetched dependency): `#[unconfined]` functions, `unsafe` blocks, `extern` declarations, and foreign non-Rattle files, with aggregate totals. Fully offline — unfetched deps are reported `inspected: false` (unknown, never none). Returns the `maraca-capabilities-v1` schema.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string", "description": "Project directory to scan (defaults to cwd)" }
                 }
             }
         }
@@ -611,6 +621,18 @@ fn dispatch_tool(name: &str, args: &Value) -> Result<Value> {
                 }))
             }
         }
+        "maraca_capabilities" => {
+            // 100% offline: manifest discovery + source scan only, no registry.
+            let dir = resolve_dir(args.get("path").and_then(|v| v.as_str()))?;
+            let root = manifest::find_manifest_dir(&dir).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "no maraca.toml (or Seed.toml) found in {} or any parent directory",
+                    dir.display()
+                )
+            })?;
+            let m = manifest::Manifest::load(&root)?;
+            Ok(audit::capabilities_report(&root, &m))
+        }
         other => anyhow::bail!("unknown maraca MCP tool `{}`", other),
     }
 }
@@ -626,6 +648,15 @@ fn resolve_dir(opt: Option<&str>) -> Result<PathBuf> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    /// A crate temp dir unique per test, so parallel `cargo test` threads never
+    /// share a scan target.
+    fn tmp_crate(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("maraca-test-mcp-{}", tag));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        d
+    }
 
     #[test]
     fn mcp_initialize_and_tools_list() {
@@ -656,6 +687,117 @@ mod tests {
         assert!(tools.iter().any(|t| t["name"] == "maraca_impact"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_check_advisories"));
         assert!(tools.iter().any(|t| t["name"] == "maraca_verify_log"));
+        assert!(tools.iter().any(|t| t["name"] == "maraca_capabilities"));
+        // Exactly 15 local stdio tools, each with a unique name and a valid
+        // object-shaped input schema (guards against accidental duplicates).
+        assert_eq!(tools.len(), 15, "expected 15 local stdio MCP tools");
+        let mut names: Vec<String> = tools
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name").to_string())
+            .collect();
+        names.sort_unstable();
+        let mut uniq = names.clone();
+        uniq.dedup();
+        assert_eq!(uniq.len(), 15, "tool names must be unique: {names:?}");
+        for t in tools {
+            assert_eq!(t["inputSchema"]["type"], "object", "tool {}", t["name"]);
+            assert!(
+                t["description"].as_str().unwrap_or_default().len() > 20,
+                "tool {} needs a real description", t["name"]
+            );
+        }
+    }
+
+    /// `maraca_capabilities` is 100% offline: it must resolve a manifest from
+    /// `path`, scan `#[unconfined]` + foreign `.c` sources, and return the exact
+    /// `maraca-capabilities-v1` structure without touching the network.
+    #[test]
+    fn mcp_capabilities_tool_scans_local_crate_offline() {
+        let defs = tool_definitions();
+        let caps = defs
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "maraca_capabilities")
+            .expect("maraca_capabilities advertised in tools/list");
+        // Only optional `path`, defaulting to the current directory.
+        let schema = &caps["inputSchema"];
+        assert_eq!(schema["type"], "object");
+        let props = schema["properties"].as_object().unwrap();
+        assert_eq!(props.len(), 1);
+        assert!(props.contains_key("path"));
+        assert_eq!(props["path"]["type"], "string");
+        assert!(schema.get("required").is_none(), "`path` must stay optional");
+
+        let dir = tmp_crate("capabilities");
+        std::fs::write(
+            dir.join("maraca.toml"),
+            "[seed]\nname = \"mcp_caps\"\nversion = \"0.1.0\"\nedition = \"2026\"\nkind = \"lib\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("src/lib.rt"),
+            "#[unconfined]\npub fn boom() {\n    println!(\"io\");\n}\n",
+        )
+        .unwrap();
+        std::fs::create_dir_all(dir.join("native")).unwrap();
+        std::fs::write(dir.join("native/helper.c"), "int helper(void) { return 1; }\n").unwrap();
+
+        // Forward-slash path so the JSON argument is valid on Windows MSVC too.
+        let arg_path = dir.display().to_string().replace('\\', "/");
+        let resp = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 21,
+            "method": "tools/call",
+            "params": {
+                "name": "maraca_capabilities",
+                "arguments": { "path": arg_path }
+            }
+        }))
+        .expect("response for tools/call");
+        assert_eq!(resp["id"], 21);
+        assert_eq!(resp["result"]["isError"], false);
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let report: Value = serde_json::from_str(text)
+            .unwrap_or_else(|e| panic!("report must be JSON: {e}\n{text}"));
+        assert_eq!(report["schema"], "maraca-capabilities-v1");
+        assert_eq!(report["root"]["name"], "mcp_caps");
+        assert_eq!(report["root"]["is_root"], true);
+        assert_eq!(report["root"]["inspected"], true);
+        let unconfined = report["root"]["unconfined_fns"].as_array().unwrap();
+        assert_eq!(unconfined.len(), 1);
+        assert_eq!(unconfined[0]["file"], "src/lib.rt");
+        assert_eq!(unconfined[0]["symbol"], "fn boom");
+        let foreign = report["root"]["foreign_files"].as_array().unwrap();
+        assert_eq!(foreign.len(), 1);
+        assert_eq!(foreign[0], "native/helper.c");
+        assert_eq!(report["dependencies"], serde_json::json!([]));
+        assert_eq!(report["totals"]["unconfined"], 1);
+        assert_eq!(report["totals"]["foreign_files"], 1);
+        assert_eq!(report["totals"]["unsafe_hits"], 0);
+        assert_eq!(report["totals"]["extern_hits"], 0);
+        assert_eq!(report["totals"]["uninspected_deps"], 0);
+
+        // A directory with no manifest must return a clean MCP tool error.
+        let empty = tmp_crate("capabilities-empty");
+        let missing = handle_request(&json!({
+            "jsonrpc": "2.0",
+            "id": 22,
+            "method": "tools/call",
+            "params": {
+                "name": "maraca_capabilities",
+                "arguments": { "path": empty.display().to_string().replace('\\', "/") }
+            }
+        }))
+        .expect("response for missing-manifest call");
+        assert_eq!(missing["result"]["isError"], true);
+        assert!(missing["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("no maraca.toml"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&empty);
     }
 
     #[test]

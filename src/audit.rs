@@ -1938,6 +1938,46 @@ fn parse_fn_name(line: &str) -> Option<String> {
     }
 }
 
+/// Build the `maraca-capabilities-v1` report for the project rooted at
+/// `project_root`: every package's capability profile plus aggregate totals.
+///
+/// Shared by `maraca capabilities --json` (CLI) and the `maraca_capabilities`
+/// MCP tool so both emit byte-identical structures. Fully offline: only the
+/// on-disk root crate and already-fetched dependencies are inspected.
+pub fn capabilities_report(
+    project_root: &Path,
+    manifest: &Manifest,
+) -> serde_json::Value {
+    let (root_caps, dep_caps) = scan_capabilities_for_project(project_root, manifest);
+
+    // Root summary: which dependencies introduce any capability.
+    let mut inherited: Vec<String> = dep_caps
+        .iter()
+        .filter(|d| d.inspected && d.has_capabilities())
+        .map(|d| d.name.clone())
+        .collect();
+    inherited.sort();
+    let mut root_caps_full = root_caps;
+    root_caps_full.inherited_from_deps = inherited;
+
+    let all: Vec<PackageCapabilities> =
+        std::iter::once(root_caps_full.clone()).chain(dep_caps.iter().cloned()).collect();
+    let totals = compute_capability_totals(&all);
+
+    serde_json::json!({
+        "schema": "maraca-capabilities-v1",
+        "root": root_caps_full,
+        "dependencies": dep_caps,
+        "totals": {
+            "unconfined": totals.unconfined,
+            "unsafe_hits": totals.unsafe_hits,
+            "extern_hits": totals.extern_hits,
+            "foreign_files": totals.foreign_files,
+            "uninspected_deps": totals.uninspected_deps,
+        },
+    })
+}
+
 /// Scan the root crate at `project_root` plus every locally available
 /// dependency, in manifest declaration order.
 ///

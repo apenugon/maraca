@@ -105,9 +105,12 @@ enum Command {
         /// Package name (defaults to the directory name)
         #[arg(long)]
         name: Option<String>,
-        /// Import metadata and dependencies from an existing Rattle.json, rattlebell.json, rtly.toml, or Seed.toml
+        /// Import metadata and dependencies from an existing Rattle.json, rattlebell.json, rtly.toml, Seed.toml, or BUILD.bazel
         #[arg(long, value_name = "PATH")]
         from: Option<PathBuf>,
+        /// With `--from`, emit a structured JSON import report on stdout instead of human-readable notes
+        #[arg(long)]
+        json: bool,
         /// Also write `.github/workflows/maraca-publish.yml` for secretless GitHub OIDC publishing
         #[arg(long)]
         ci: bool,
@@ -925,7 +928,7 @@ fn run_cli() -> Result<()> {
     let should_check_updates = !cli.frozen && command_allows_update_notice(&cli.command);
     let result = match cli.command {
         Command::New { name, bin, lib, root } => cmd_new(&name, bin, lib, root),
-        Command::Init { bin, lib, root, name, from, ci, agents } => cmd_init(bin, lib, root, name.as_deref(), from.as_deref(), ci, agents),
+        Command::Init { bin, lib, root, name, from, ci, agents, json } => cmd_init(bin, lib, root, name.as_deref(), from.as_deref(), ci, agents, json),
         Command::Add { spec, root: _, path, git, tag, rev, branch, subdir, registry, cooldown, ignore_cooldown, json } => {
             cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
@@ -1170,6 +1173,10 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::ImportBazel { json, .. }
         | Command::ExportBazel { json, .. }
         | Command::Capabilities { json, .. } => !*json,
+        // `--json` on `init` means "structured import report"; plain scaffolding
+        // (no `--from`) keeps the human-readable notice path.
+        Command::Init { json: false, from: None, .. } => true,
+        Command::Init { json, .. } => !*json,
         Command::Trust {
             command: TrustCommand::List { json, .. },
         } => !*json,
@@ -1383,9 +1390,10 @@ fn cmd_init(
     from: Option<&Path>,
     ci: bool,
     agents: bool,
+    json: bool,
 ) -> Result<()> {
     if let Some(from_path) = from {
-        return cmd_init_from(from_path, name, ci, agents);
+        return cmd_init_from(from_path, name, ci, agents, json);
     }
     let kind = project_kind(bin, lib, root);
     let cwd = std::env::current_dir().context("reading cwd")?;
@@ -1443,9 +1451,19 @@ fn cmd_init(
 }
 
 /// `maraca init --from <PATH>`: convert an existing Rattle project manifest
-/// (`Rattle.json`, `rattlebell.json`, `rtly.toml`, `Rattle.toml`, or `Seed.toml`)
-/// into a clean `maraca.toml`, never clobbering existing files.
-fn cmd_init_from(from_path: &Path, name: Option<&str>, ci: bool, agents: bool) -> Result<()> {
+/// (`Rattle.json`, `rattlebell.json`, `rtly.toml`, `Rattle.toml`, `Seed.toml`, or
+/// `BUILD.bazel`) into a clean `maraca.toml`, never clobbering existing files.
+///
+/// With `json`, prints a single machine-readable `maraca-init-report-v1` object
+/// on stdout instead of the human-readable notes (every other line goes to
+/// stderr, so the JSON stream stays parseable).
+fn cmd_init_from(
+    from_path: &Path,
+    name: Option<&str>,
+    ci: bool,
+    agents: bool,
+    json: bool,
+) -> Result<()> {
     let cwd = std::env::current_dir().context("reading cwd")?;
     if cwd.join(manifest::MANIFEST_FILE).is_file() {
         bail!(
@@ -1456,6 +1474,8 @@ fn cmd_init_from(from_path: &Path, name: Option<&str>, ci: bool, agents: bool) -
     }
     let from_abs = std::fs::canonicalize(from_path)
         .with_context(|| format!("import manifest {} does not exist", from_path.display()))?;
+    let format = manifest::ForeignManifestFormat::detect(&from_abs)
+        .unwrap_or(manifest::ForeignManifestFormat::RattlebellJson);
     let mut m = manifest::import_foreign_manifest(&from_abs)
         .with_context(|| format!("importing {}", from_path.display()))?;
     if let Some(rename_to) = name {
@@ -1478,30 +1498,155 @@ fn cmd_init_from(from_path: &Path, name: Option<&str>, ci: bool, agents: bool) -
     // and never touch the source manifest or existing src/ files.
     let target = cwd.join(manifest::MANIFEST_FILE);
     fs::write(&target, m.to_toml()?).with_context(|| format!("writing {}", target.display()))?;
-    println!(
-        "imported `{}` ({}) from {}",
-        seed_name,
-        kind,
-        from_abs.display()
-    );
-    println!("  {}", manifest::MANIFEST_FILE);
+
+    /// Report a follow-up on stderr while `--json` owns stdout.
+    macro_rules! note {
+        ($($arg:tt)*) => {{
+            if json {
+                eprintln!($($arg)*);
+            } else {
+                println!($($arg)*);
+            }
+        }};
+    }
+
+    if !json {
+        println!(
+            "imported `{}` ({}) from {}",
+            seed_name,
+            kind,
+            from_abs.display()
+        );
+        println!("  {}", manifest::MANIFEST_FILE);
+    }
     // Scaffold src/ templates for missing source files (never overwrites existing ones).
     let created = scaffold(&cwd, &seed_name, kind)?;
     ensure_lf_gitattributes(&cwd)?;
-    for p in created {
-        println!("  {}", p.display());
+
+    let mut created_files: Vec<String> = vec![manifest::MANIFEST_FILE.to_string()];
+    for p in &created {
+        note!("  {}", p.display());
+        created_files.push(relative_report_path(&cwd, p));
     }
+    if let Ok(ga) = std::fs::canonicalize(cwd.join(".gitattributes")) {
+        created_files.push(relative_report_path(&cwd, &ga));
+    }
+
     if ci {
         write_oidc_ci_workflow(&cwd, &seed_name)?;
+        created_files.push(".github/workflows/maraca-publish.yml".to_string());
     }
     if agents {
-        if mcp_install::write_agents_md(&cwd, &seed_name)? {
+        let wrote = mcp_install::write_agents_md(&cwd, &seed_name)?;
+        if json {
+            eprintln!(
+                "  {}",
+                if wrote {
+                    "AGENTS.md (Rattle + maraca coding-agent guide)"
+                } else {
+                    "AGENTS.md already exists (left unchanged)"
+                }
+            );
+        } else if wrote {
             println!("  AGENTS.md (Rattle + maraca coding-agent guide)");
         } else {
             println!("  AGENTS.md already exists (left unchanged)");
         }
+        created_files.push("AGENTS.md".to_string());
+    }
+
+    if json {
+        let report = serde_json::json!({
+            "schema": "maraca-init-report-v1",
+            "manifest": manifest::MANIFEST_FILE,
+            "source": relative_report_path(&cwd, &from_abs),
+            "format": format.as_str(),
+            "imported": {
+                "name": m.seed.name,
+                "version": m.seed.version,
+                "kind": m.seed.kind.as_str(),
+                "license": m.seed.license,
+                "repository": m.seed.repository,
+                "dependencies_count": m.dependencies.len(),
+            },
+            "left_to_decide": import_follow_ups(&m, &from_abs, format),
+            "created_files": created_files,
+        });
+        println!("{}", serde_json::to_string_pretty(&report)?);
     }
     Ok(())
+}
+
+/// Best-effort repo-relative path for JSON report output (falls back to the
+/// absolute path when `path` is not underneath `root`, e.g. across drives on
+/// Windows). Always uses `/` separators so reports are portable.
+fn relative_report_path(root: &Path, path: &Path) -> String {
+    let rel = path
+        .strip_prefix(root)
+        .unwrap_or(path)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if rel.is_empty() { ".".to_string() } else { rel }
+}
+
+/// Human follow-ups a maintainer still owes after a successful `--from` import:
+/// unverified/local dependencies, unmapped Bazel metadata, and anything the
+/// importer deliberately left for a human. Empty when the mapping was clean.
+fn import_follow_ups(m: &Manifest, from_abs: &Path, format: manifest::ForeignManifestFormat) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut local_unpinned: Vec<String> = Vec::new();
+    let mut unversioned: Vec<String> = Vec::new();
+    for (dep_name, dep) in &m.dependencies {
+        match dep {
+            Dependency::Table(t) => {
+                if t.path.is_some() {
+                    local_unpinned.push(dep_name.clone());
+                } else if t.git.is_some() {
+                    if t.rev.is_none() && t.tag.is_none() && t.branch.is_none() {
+                        unversioned.push(format!("`{dep_name}` (git dep with no --rev/--tag pin)"));
+                    }
+                } else if t.version.is_none() {
+                    unversioned.push(format!("`{dep_name}` (no version requirement)"));
+                }
+            }
+            Dependency::Simple(req) => {
+                if req.trim().is_empty() || req.trim() == "*" {
+                    unversioned.push(format!("`{dep_name}` (unpinned `{req}` requirement)"));
+                }
+            }
+        }
+    }
+    if !local_unpinned.is_empty() {
+        local_unpinned.sort();
+        out.push(format!(
+            "local path dependencies ({}) were imported as-is; confirm the paths resolve for every contributor and CI runner",
+            local_unpinned.join(", ")
+        ));
+    }
+    if !unversioned.is_empty() {
+        unversioned.sort();
+        out.push(format!(
+            "{} unpinned {} — run `maraca lock` to pin exact versions and SHA-256 checksums",
+            unversioned.len(),
+            unversioned.join(", ")
+        ));
+    }
+    if m.seed.repository.is_empty() {
+        out.push("`[seed] repository` is empty; set it before `maraca publish`".to_string());
+    }
+    if format == manifest::ForeignManifestFormat::BuildBazel {
+        out.push(format!(
+            "`{}` Bazel metadata (BUILD.bazel / MODULE.bazel) was left untouched; review it against the generated {manifest}",
+            from_abs.display(),
+            manifest = manifest::MANIFEST_FILE
+        ));
+        if m.seed.crate_edition.is_empty() {
+            out.push("`[seed] crate_edition` was not set by the Bazel rule; confirm the Rattle crate edition".to_string());
+        }
+    }
+    out
 }
 
 fn write_oidc_ci_workflow(root: &Path, seed_name: &str) -> Result<()> {
@@ -3469,6 +3614,12 @@ fn cmd_capabilities(path: Option<&Path>, json: bool) -> Result<()> {
         )
     })?;
     let m = Manifest::load(&root)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&audit::capabilities_report(&root, &m))?);
+        return Ok(());
+    }
+
     let (root_caps, dep_caps) = audit::scan_capabilities_for_project(&root, &m);
 
     // Root summary: which dependencies introduce any capability.
@@ -3484,25 +3635,6 @@ fn cmd_capabilities(path: Option<&Path>, json: bool) -> Result<()> {
     let all: Vec<audit::PackageCapabilities> =
         std::iter::once(root_caps_full.clone()).chain(dep_caps.iter().cloned()).collect();
     let totals = audit::compute_capability_totals(&all);
-
-    if json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&serde_json::json!({
-                "schema": "maraca-capabilities-v1",
-                "root": root_caps_full,
-                "dependencies": dep_caps,
-                "totals": {
-                    "unconfined": totals.unconfined,
-                    "unsafe_hits": totals.unsafe_hits,
-                    "extern_hits": totals.extern_hits,
-                    "foreign_files": totals.foreign_files,
-                    "uninspected_deps": totals.uninspected_deps,
-                },
-            }))?
-        );
-        return Ok(());
-    }
 
     println!("capabilities of `{}`", root_caps_full.name);
     println!("----------------------------------------");

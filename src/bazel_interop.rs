@@ -15,6 +15,10 @@ use serde::Serialize;
 
 use crate::manifest::{DepTable, Dependency, Lockfile, Manifest, SeedKind};
 
+/// Bazel workspace file names read by the importer.
+pub const BUILD_BAZEL_FILE: &str = "BUILD.bazel";
+pub const MODULE_BAZEL_FILE: &str = "MODULE.bazel";
+
 #[derive(Debug, Clone, Serialize)]
 pub struct ImportReport {
     pub name: String,
@@ -40,14 +44,22 @@ pub struct ExportReport {
     pub written_files: Vec<String>,
 }
 
-/// Extract the value of a Bazel string attribute like `name = "foo"`.
+/// Extract the value of a Bazel string attribute like `name = "foo"` across
+/// both multi-line and single-line calls (e.g. `bazel_dep(name = "a", version = "0.1.0")`).
 fn extract_str_attr(block: &str, key: &str) -> Option<String> {
-    for line in block.lines() {
-        let t = line.trim();
-        let Some(rest) = t.strip_prefix(key) else {
-            continue;
-        };
-        let rest = rest.trim_start();
+    let bytes = block.as_bytes();
+    let mut search_from = 0usize;
+    while let Some(rel_idx) = block[search_from..].find(key) {
+        let idx = search_from + rel_idx;
+        search_from = idx + key.len();
+        // Require identifier boundary before `key` so `crate_name` never matches `name`.
+        if idx > 0 {
+            let prev = bytes[idx - 1];
+            if prev.is_ascii_alphanumeric() || prev == b'_' {
+                continue;
+            }
+        }
+        let rest = block[idx + key.len()..].trim_start();
         let Some(rest) = rest.strip_prefix('=') else {
             continue;
         };
@@ -59,6 +71,38 @@ fn extract_str_attr(block: &str, key: &str) -> Option<String> {
         } else if let Some(after_q) = rest.strip_prefix('\'') {
             if let Some(end) = after_q.find('\'') {
                 return Some(after_q[..end].to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Extract the first string literal from a Bazel list attribute like
+/// `srcs = ["src/lib.rt"]` (accepts both `"` and `'` quoting, and stops at the
+/// first element — which is the crate entry point for `srcs`).
+fn extract_first_list_attr(block: &str, key: &str) -> Option<String> {
+    for line in block.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix(key) else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(rest) = rest.strip_prefix('=') else {
+            continue;
+        };
+        let rest = rest.trim_start();
+        let Some(inner) = rest.strip_prefix('[') else {
+            continue;
+        };
+        let inner = inner.split(']').next().unwrap_or("");
+        for quote in ['"', '\''] {
+            if let Some(after_q) = inner.split(quote).nth(1) {
+                if let Some(end) = after_q.find(quote) {
+                    let val = &after_q[..end];
+                    if !val.trim().is_empty() {
+                        return Some(val.to_string());
+                    }
+                }
             }
         }
     }
@@ -186,19 +230,34 @@ fn sanitize_seed_name(raw: &str) -> String {
     }
 }
 
-/// Inspect `BUILD.bazel` / `MODULE.bazel` / `src/` in `dir` and generate `maraca.toml`.
-pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportReport> {
-    let existing_manifest = crate::manifest::manifest_path(dir);
-    if existing_manifest.is_some() && !dry_run && !force {
-        bail!(
-            "maraca.toml (or Seed.toml) already exists in {} (pass --force to overwrite or --dry-run to preview)",
-            dir.display()
-        );
-    }
+/// Parse `dir/BUILD.bazel` (plus the optional `dir/MODULE.bazel` module metadata)
+/// into a maraca [`Manifest`] without executing Bazel, without writing anything,
+/// and without ever failing because `BUILD.bazel` is missing.
+///
+/// Reuses the exact same Starlark attribute parsing as [`import_bazel`], so
+/// `rattle_library` / `rattle_binary` / `antt_library` names, `root`/`srcs`
+/// sources, `crate_name`, `crate_edition`, flags, and `deps` labels map to the
+/// same `maraca.toml` fields. Returns `(manifest, rule_name, module_bazel_found)`
+/// where `rule_name` is `Some(name)` only when a Rattle rule block was found.
+pub fn manifest_from_build_bazel(dir: &Path) -> Result<(Manifest, Option<String>, bool)> {
+    let build_text = fs::read_to_string(dir.join(BUILD_BAZEL_FILE)).unwrap_or_default();
+    let module_text = fs::read_to_string(dir.join(MODULE_BAZEL_FILE)).unwrap_or_default();
+    let (manifest, rule_block) = build_bazel_manifest(&build_text, &module_text, dir)?;
+    let rule_name = rule_block
+        .as_deref()
+        .and_then(|b| extract_str_attr(b, "name"));
+    let module_bazel = dir.join(MODULE_BAZEL_FILE).is_file();
+    Ok((manifest, rule_name, module_bazel))
+}
 
-    let build_text = fs::read_to_string(dir.join("BUILD.bazel")).unwrap_or_default();
-    let module_text = fs::read_to_string(dir.join("MODULE.bazel")).unwrap_or_default();
-
+/// Parse a `BUILD.bazel` (+ optional `MODULE.bazel`) pair into a manifest and the
+/// primary Rattle rule block that produced it (`None` when the rule was inferred
+/// from the on-disk `src/` layout instead).
+fn build_bazel_manifest(
+    build_text: &str,
+    module_text: &str,
+    dir: &Path,
+) -> Result<(Manifest, Option<String>)> {
     // Parse MODULE.bazel metadata & local_path_override paths.
     let mut mod_name: Option<String> = None;
     let mut mod_version: Option<String> = None;
@@ -262,6 +321,7 @@ pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportRepo
         .canonicalize()
         .ok()
         .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+        .or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()))
         .unwrap_or_else(|| "rattle_seed".to_string());
 
     let raw_name = rule_block
@@ -285,6 +345,27 @@ pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportRepo
         const_eval = extract_bool_attr(blk, "const_eval").unwrap_or(false);
         o3 = extract_bool_attr(blk, "o3").unwrap_or(false);
         proved = extract_bool_attr(blk, "proved");
+        // `root` / `srcs` pick the crate entry point, and `crate_name` /
+        // `crate_edition` override the generated Rattle crate identity. Only a
+        // non-default entry point is recorded so `effective_root_file` keeps
+        // its automatic `src/{lib,main}.rt` detection for ordinary layouts.
+        let src_attr = extract_str_attr(blk, "root")
+            .or_else(|| extract_first_list_attr(blk, "srcs"))
+            .or_else(|| extract_str_attr(blk, "entry"));
+        let default_root = match kind {
+            SeedKind::Lib => "src/lib.rt",
+            SeedKind::Bin => "src/main.rt",
+            SeedKind::Root => "",
+        };
+        if let Some(src) = src_attr.filter(|s| s != default_root) {
+            manifest.seed.root = src;
+        }
+        if let Some(cn) = extract_str_attr(blk, "crate_name") {
+            manifest.seed.crate_name = cn;
+        }
+        if let Some(ce) = extract_str_attr(blk, "crate_edition") {
+            manifest.seed.crate_edition = ce;
+        }
         let raw_deps = extract_deps_list(blk);
         if kind != SeedKind::Root && !raw_deps.is_empty() {
             let uses_std = raw_deps
@@ -335,6 +416,24 @@ pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportRepo
     manifest.seed.no_std = no_std;
     manifest.seed.proved = proved;
     manifest.dependencies = discovered_deps;
+    crate::manifest::validate(&manifest)
+        .context("BUILD.bazel rules did not produce a valid maraca.toml")?;
+    Ok((manifest, rule_block))
+}
+
+/// Inspect `BUILD.bazel` / `MODULE.bazel` / `src/` in `dir` and generate `maraca.toml`.
+pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportReport> {
+    let existing_manifest = crate::manifest::manifest_path(dir);
+    if existing_manifest.is_some() && !dry_run && !force {
+        bail!(
+            "maraca.toml (or Seed.toml) already exists in {} (pass --force to overwrite or --dry-run to preview)",
+            dir.display()
+        );
+    }
+
+    let build_text = fs::read_to_string(dir.join(BUILD_BAZEL_FILE)).unwrap_or_default();
+    let module_text = fs::read_to_string(dir.join(MODULE_BAZEL_FILE)).unwrap_or_default();
+    let (manifest, _rule_block) = build_bazel_manifest(&build_text, &module_text, dir)?;
 
     let toml_preview = toml::to_string_pretty(&manifest).context("serializing maraca.toml")?;
     let manifest_path = dir.join("maraca.toml");
@@ -347,14 +446,14 @@ pub fn import_bazel(dir: &Path, dry_run: bool, force: bool) -> Result<ImportRepo
     };
 
     Ok(ImportReport {
-        name,
-        version,
-        kind: kind.as_str().to_string(),
+        name: manifest.seed.name.clone(),
+        version: manifest.seed.version.clone(),
+        kind: manifest.seed.kind.as_str().to_string(),
         deps: manifest.dependencies.keys().cloned().collect(),
-        const_eval,
-        o3,
-        no_std,
-        proved,
+        const_eval: manifest.seed.const_eval,
+        o3: manifest.seed.o3,
+        no_std: manifest.seed.no_std,
+        proved: manifest.seed.proved,
         wrote_manifest,
         manifest_path: manifest_path.display().to_string(),
         toml_preview,

@@ -553,3 +553,73 @@ fn capabilities_json_marks_unfetched_deps_unknown() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&app);
 }
+
+/// `maraca init --from BUILD.bazel --json` parses a Bazel Rattle crate cleanly
+/// without executing Bazel, emits the `maraca-init-report-v1` JSON report, and
+/// writes both a loadable `maraca.toml` and an LF `.gitattributes`.
+#[test]
+fn init_from_build_bazel_json_writes_loadable_manifest_and_gitattributes() {
+    let home = mk_tmp("init-bazel-home");
+    let app = mk_tmp("init-bazel-app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("MODULE.bazel"),
+        "module(name = \"bazel_demo\", version = \"0.3.0\")\nbazel_dep(name = \"sha256\", version = \"0.4.0\")\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("BUILD.bazel"),
+        "load(\"@rattle//bazel:rules.bzl\", \"rattle_library\")\n\nrattle_library(\n    name = \"bazel_demo\",\n    srcs = [\"src/lib.rt\"],\n    crate_name = \"demo\",\n    crate_edition = \"2024\",\n    deps = [\"@rattle//library/std\", \"@sha256//:sha256\"],\n)\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/lib.rt"),
+        "#[total]\npub fn one() -> u64 { 1 }\n",
+    )
+    .unwrap();
+
+    let out = Command::new(maraca_bin())
+        .args(["init", "--from", "BUILD.bazel", "--json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "`maraca init --from BUILD.bazel --json` failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let v: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|e| panic!("init --json must parse: {e}\n{stdout}"));
+    assert_eq!(v["format"], "build_bazel");
+    assert_eq!(v["manifest"], "maraca.toml");
+    assert_eq!(v["imported"]["name"], "bazel_demo");
+    assert_eq!(v["imported"]["version"], "0.3.0");
+    assert_eq!(v["imported"]["dependencies_count"], 1);
+    assert!(v["left_to_decide"].is_array());
+    assert!(app.join("maraca.toml").is_file());
+    assert!(app.join(".gitattributes").is_file());
+    let gitattr = fs::read_to_string(app.join(".gitattributes")).unwrap();
+    assert!(gitattr.contains("*.rt text eol=lf"));
+    assert!(!gitattr.contains('\r'));
+
+    // Verify the generated maraca.toml is loadable by `maraca capabilities --json`.
+    let cap_out = Command::new(maraca_bin())
+        .args(["capabilities", "--json"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        cap_out.status.success(),
+        "generated maraca.toml not loadable:\n{}",
+        String::from_utf8_lossy(&cap_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}

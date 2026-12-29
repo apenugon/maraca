@@ -491,6 +491,8 @@ impl Dependency {
 pub const MANIFEST_FILE: &str = "maraca.toml";
 pub const LEGACY_MANIFEST_FILE: &str = "Seed.toml";
 pub const RATTLE_JSON_FILE: &str = "Rattle.json";
+/// Bazel Starlark manifest accepted by `maraca init --from BUILD.bazel`.
+pub const BUILD_BAZEL_FILE: &str = "BUILD.bazel";
 /// Primary lockfile filename (`maraca.lock`) and legacy fallback (`Seed.lock`).
 pub const LOCK_FILE: &str = "maraca.lock";
 pub const LEGACY_LOCK_FILE: &str = "Seed.lock";
@@ -986,6 +988,8 @@ fn dep_from_toml(name: &str, val: &toml::Value) -> Result<Dependency> {
 /// - `rattlebell.json` — flat JSON with `dependencies` map and optional `kind`/`entry`/`bin`.
 /// - `rtly.toml` / `Rattle.toml` — TOML `[package]` or `[seed]` + `[dependencies]`.
 /// - `Seed.toml` — native maraca manifest (delegates to [`Manifest::from_str`]).
+/// - `BUILD.bazel` — Starlark `rattle_library` / `rattle_binary` / `antt_library`
+///   rule (delegates to [`crate::bazel_interop`], never shells out to Bazel).
 pub fn import_foreign_manifest(path: &Path) -> Result<Manifest> {
     let text = fs::read_to_string(path)
         .with_context(|| format!("reading {}", path.display()))?;
@@ -999,10 +1003,12 @@ pub fn import_foreign_manifest(path: &Path) -> Result<Manifest> {
         import_json_manifest(&text, dir)?
     } else if file_name.ends_with(".toml") {
         import_toml_manifest(&text, dir, &file_name)?
+    } else if file_name == BUILD_BAZEL_FILE.to_ascii_lowercase() {
+        import_build_bazel_manifest(path, &dir)?
     } else {
         bail!(
-            "unrecognized manifest `{}`: expected a .json or .toml file \
-             (Rattle.json, rattlebell.json, rtly.toml, Rattle.toml, or Seed.toml)",
+            "unrecognized manifest `{}`: expected a .json, .toml, or BUILD.bazel file \
+             (Rattle.json, rattlebell.json, rtly.toml, Rattle.toml, Seed.toml, or BUILD.bazel)",
             path.display()
         );
     };
@@ -1010,6 +1016,75 @@ pub fn import_foreign_manifest(path: &Path) -> Result<Manifest> {
     Ok(m)
 }
 
+/// Machine-readable source-format tag reported by `maraca init --from <file> --json`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForeignManifestFormat {
+    RattleJson,
+    RattlebellJson,
+    RtlyToml,
+    SeedToml,
+    BuildBazel,
+}
+
+impl ForeignManifestFormat {
+    /// Wire value emitted in the `format` field of the JSON import report.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ForeignManifestFormat::RattleJson => "rattle_json",
+            ForeignManifestFormat::RattlebellJson => "rattlebell_json",
+            ForeignManifestFormat::RtlyToml => "rtly_toml",
+            ForeignManifestFormat::SeedToml => "seed_toml",
+            ForeignManifestFormat::BuildBazel => "build_bazel",
+        }
+    }
+
+    /// Detect the source format of a `--from` file without parsing it twice.
+    pub fn detect(path: &Path) -> Option<Self> {
+        let name = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if name == BUILD_BAZEL_FILE.to_ascii_lowercase() {
+            return Some(ForeignManifestFormat::BuildBazel);
+        }
+        if name.ends_with(".json") {
+            return Some(if name == RATTLE_JSON_FILE.to_ascii_lowercase() {
+                ForeignManifestFormat::RattleJson
+            } else {
+                ForeignManifestFormat::RattlebellJson
+            });
+        }
+        if name.ends_with(".toml") {
+            return Some(if name == LEGACY_MANIFEST_FILE.to_ascii_lowercase() {
+                ForeignManifestFormat::SeedToml
+            } else {
+                ForeignManifestFormat::RtlyToml
+            });
+        }
+        None
+    }
+}
+
+/// `BUILD.bazel` import: parse the Starlark rules in `path`'s directory (and the
+/// sibling `MODULE.bazel`, when present) into a manifest. Pure parsing — Bazel is
+/// never executed and nothing is written.
+fn import_build_bazel_manifest(path: &Path, dir: &Option<&Path>) -> Result<Manifest> {
+    let base = match dir {
+        Some(d) => d.to_path_buf(),
+        None => PathBuf::from("."),
+    };
+    let (m, rule_name, _module_bazel) =
+        crate::bazel_interop::manifest_from_build_bazel(&base)?;
+    if rule_name.is_none() {
+        bail!(
+            "no rattle_library, rattle_binary, or antt_library rule found in {} \
+             (add one, or import from a JSON/TOML manifest instead)",
+            path.display()
+        );
+    }
+    Ok(m)
+}
 fn import_json_manifest(text: &str, dir: Option<&Path>) -> Result<Manifest> {
     let v: JsonValue =
         serde_json::from_str(text).with_context(|| "failed to parse JSON manifest (expected a JSON object)")?;
@@ -1983,6 +2058,187 @@ remote = { version = "1.0.0", registry = "http://127.0.0.1:8787" }
         assert_eq!(m.dependencies.len(), 3);
         assert_eq!(m.dependencies["fin_other"].version(), Some("0.2.0"));
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn import_foreign_build_bazel() {
+        let dir = std::env::temp_dir().join("maraca-test-import-build-bazel");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rt"), "pub fn ok() -> bool { true }\n").unwrap();
+        fs::write(
+            dir.join("MODULE.bazel"),
+            r#"module(
+    name = "grid_ops",
+    version = "0.5.1",
+)
+bazel_dep(name = "rattle")
+bazel_dep(name = "crc32", version = "0.1.0")
+bazel_dep(name = "local_helper")
+local_path_override(
+    module_name = "local_helper",
+    path = "../local_helper",
+)
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.join("BUILD.bazel"),
+            r#"load("@rattle//bazel:rules.bzl", "rattle_library")
+
+package(default_visibility = ["//visibility:public"])
+
+rattle_library(
+    name = "grid_ops",
+    srcs = ["src/lib.rt"],
+    crate_name = "grid",
+    crate_edition = "2024",
+    const_eval = True,
+    deps = [
+        "@rattle//library/std",
+        "@crc32//:crc32",
+        "@local_helper//:local_helper",
+    ],
+)
+"#,
+        )
+        .unwrap();
+
+        // Format auto-detection must tag the file as a Bazel manifest.
+        assert_eq!(
+            ForeignManifestFormat::detect(&dir.join("BUILD.bazel")),
+            Some(ForeignManifestFormat::BuildBazel)
+        );
+        assert_eq!(
+            ForeignManifestFormat::detect(&dir.join("BUILD.bazel")).map(|f| f.as_str()),
+            Some("build_bazel")
+        );
+
+        let m = import_foreign_manifest(&dir.join("BUILD.bazel")).unwrap();
+        // `name`, `crate_name`, and `crate_edition` map cleanly. `srcs` matching
+        // the default layout is intentionally left unset so `effective_root_file`
+        // keeps doing automatic detection.
+        assert_eq!(m.seed.name, "grid_ops");
+        assert_eq!(m.seed.version, "0.5.1");
+        assert_eq!(m.seed.kind, SeedKind::Lib);
+        assert_eq!(m.seed.root, "", "default src/lib.rt must not be pinned");
+        assert_eq!(m.seed.effective_root_file(&dir), None);
+        assert_eq!(m.seed.crate_name, "grid");
+        assert_eq!(m.seed.crate_edition, "2024");
+        assert!(m.seed.const_eval);
+        assert!(!m.seed.no_std, "@rattle//library/std is present so std is used");
+        assert_eq!(m.dependencies["crc32"].version(), Some("0.1.0"));
+        assert_eq!(m.dependencies["local_helper"].path(), Some("../local_helper"));
+        // The generated maraca.toml must round-trip through the stock parser.
+        let text = m.to_toml().unwrap();
+        let round = Manifest::from_str(&text).unwrap();
+        assert_eq!(round.seed.name, "grid_ops");
+        assert_eq!(round.seed.crate_name, "grid");
+        assert_eq!(round.dependencies.len(), 2);
+
+        // A non-default `root` attribute IS pinned into the manifest.
+        let root_dir = std::env::temp_dir().join("maraca-test-import-build-bazel-root");
+        let _ = fs::remove_dir_all(&root_dir);
+        fs::create_dir_all(root_dir.join("src")).unwrap();
+        fs::write(
+            root_dir.join("BUILD.bazel"),
+            r#"load("@rattle//bazel:rules.bzl", "rattle_library")
+
+rattle_library(
+    name = "float_ops",
+    root = "src/float.rt",
+    deps = ["@rattle//library/std"],
+)
+"#,
+        )
+        .unwrap();
+        let rm = import_foreign_manifest(&root_dir.join("BUILD.bazel")).unwrap();
+        assert_eq!(rm.seed.root, "src/float.rt");
+        assert_eq!(rm.seed.effective_root_file(&root_dir), Some("src/float.rt".to_string()));
+
+        // `rattle_binary` maps to `kind = "bin"`, and a rule-less directory errors.
+        let bin_dir = std::env::temp_dir().join("maraca-test-import-build-bazel-bin");
+        let _ = fs::remove_dir_all(&bin_dir);
+        fs::create_dir_all(&bin_dir).unwrap();
+        fs::write(
+            bin_dir.join("BUILD.bazel"),
+            r#"load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "sift-tool",
+    srcs = ["src/main.rt"],
+    deps = ["@rattle//library/std"],
+)
+"#,
+        )
+        .unwrap();
+        let bm = import_foreign_manifest(&bin_dir.join("BUILD.bazel")).unwrap();
+        assert_eq!(bm.seed.name, "sift_tool");
+        assert_eq!(bm.seed.kind, SeedKind::Bin);
+        assert_eq!(bm.seed.root, "", "default src/main.rt must not be pinned");
+        assert!(bm.dependencies.is_empty());
+
+        // No Rattle rule and no src/ layout: a clean, actionable error.
+        let bad_dir = std::env::temp_dir().join("maraca-test-import-build-bazel-bad");
+        let _ = fs::remove_dir_all(&bad_dir);
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(bad_dir.join("BUILD.bazel"), "# nothing here\n").unwrap();
+        let err = import_foreign_manifest(&bad_dir.join("BUILD.bazel")).unwrap_err();
+        assert!(
+            err.to_string().contains("rattle_library"),
+            "error must name the expected rules: {err:#}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root_dir);
+        let _ = fs::remove_dir_all(&bin_dir);
+        let _ = fs::remove_dir_all(&bad_dir);
+    }
+
+    #[test]
+    fn foreign_manifest_format_detect_covers_every_source() {
+        assert_eq!(
+            ForeignManifestFormat::detect(Path::new("Rattle.json")),
+            Some(ForeignManifestFormat::RattleJson)
+        );
+        assert_eq!(
+            ForeignManifestFormat::detect(Path::new("rattlebell.json")),
+            Some(ForeignManifestFormat::RattlebellJson)
+        );
+        assert_eq!(
+            ForeignManifestFormat::detect(Path::new("rtly.toml")),
+            Some(ForeignManifestFormat::RtlyToml)
+        );
+        assert_eq!(
+            ForeignManifestFormat::detect(Path::new("Seed.toml")),
+            Some(ForeignManifestFormat::SeedToml)
+        );
+        // Case-insensitive, as Windows/WSL2 users type it.
+        assert_eq!(
+            ForeignManifestFormat::detect(Path::new("build.BAZEL")),
+            Some(ForeignManifestFormat::BuildBazel)
+        );
+        assert_eq!(ForeignManifestFormat::detect(Path::new("manifest.yaml")), None);
+        let tags: Vec<&str> = [
+            ForeignManifestFormat::RattleJson,
+            ForeignManifestFormat::RattlebellJson,
+            ForeignManifestFormat::RtlyToml,
+            ForeignManifestFormat::SeedToml,
+            ForeignManifestFormat::BuildBazel,
+        ]
+        .iter()
+        .map(|f| f.as_str())
+        .collect();
+        assert_eq!(
+            tags,
+            vec![
+                "rattle_json",
+                "rattlebell_json",
+                "rtly_toml",
+                "seed_toml",
+                "build_bazel"
+            ]
+        );
     }
 
     #[test]
