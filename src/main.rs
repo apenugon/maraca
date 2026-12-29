@@ -1457,6 +1457,62 @@ fn cmd_new(name: &str, bin: bool, lib: bool, root: bool) -> Result<()> {
     Ok(())
 }
 
+/// Infer the project kind for `maraca init` when the user did not explicitly
+/// pass `--bin`, `--lib`, or `--root`. Prevents `maraca init` inside an
+/// existing library crate (e.g. a Bazel Rattle crate with `src/lib.rt`) from
+/// dropping a stray `src/main.rt` starter template on top of it.
+fn infer_init_kind(cwd: &Path, bin: bool, lib: bool, root: bool) -> SeedKind {
+    if bin || lib || root {
+        return project_kind(bin, lib, root);
+    }
+    let has_lib = cwd.join("src/lib.rt").is_file() || cwd.join("src/lib.rs").is_file();
+    let has_bin = cwd.join("src/main.rt").is_file() || cwd.join("src/main.rs").is_file();
+    if has_lib && !has_bin {
+        eprintln!("note: detected existing library source in src/; initializing as `lib` (pass --bin to override)");
+        return SeedKind::Lib;
+    }
+    if cwd.join("antt-project.json").is_file() && !has_lib && !has_bin {
+        eprintln!("note: detected existing antt-project.json; initializing as `root`");
+        return SeedKind::Root;
+    }
+    SeedKind::Bin
+}
+
+/// Detect immediate child directories that look like Rattle crates (e.g. a
+/// multi-crate Bazel tree like `examples/zlib/` containing `bytes/`, `common/`,
+/// `lemmas/`). Used by `maraca init` to avoid scaffolding a stray `src/main.rt`
+/// at a multi-crate parent root.
+fn detect_subcrate_dirs(cwd: &Path) -> Vec<String> {
+    let mut found = Vec::new();
+    let Ok(rd) = fs::read_dir(cwd) else {
+        return found;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if !p.is_dir() {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name.starts_with('.') || matches!(name, "target" | "src" | "specs" | "proofs" | "tests" | "benches") {
+            continue;
+        }
+        let is_crate = p.join("src/lib.rt").is_file()
+            || p.join("src/main.rt").is_file()
+            || p.join("src/lib.rs").is_file()
+            || p.join("src/main.rs").is_file()
+            || p.join("maraca.toml").is_file()
+            || p.join("Seed.toml").is_file()
+            || (p.join("BUILD.bazel").is_file() && p.join("src").is_dir());
+        if is_crate {
+            found.push(name.to_string());
+        }
+    }
+    found.sort();
+    found
+}
+
 fn cmd_init(
     bin: bool,
     lib: bool,
@@ -1470,7 +1526,6 @@ fn cmd_init(
     if let Some(from_path) = from {
         return cmd_init_from(from_path, name, ci, agents, json);
     }
-    let kind = project_kind(bin, lib, root);
     let cwd = std::env::current_dir().context("reading cwd")?;
     let default_name = cwd
         .file_name()
@@ -1503,6 +1558,22 @@ fn cmd_init(
         }
         bail!("maraca.toml (or Seed.toml) already exists in {}", cwd.display());
     }
+    if !bin && !lib && !root && !cwd.join("src").is_dir() && !cwd.join("antt-project.json").is_file() {
+        let subcrates = detect_subcrate_dirs(&cwd);
+        if !subcrates.is_empty() {
+            let preview = if subcrates.len() > 6 {
+                format!("{}, ...", subcrates[..6].join(", "))
+            } else {
+                subcrates.join(", ")
+            };
+            bail!(
+                "{} looks like a multi-crate directory (no src/ here; found subcrates: {}). Run `maraca init` inside a specific crate subdirectory (or pass `--bin`/`--lib` explicitly to scaffold at this root).",
+                cwd.display(),
+                preview
+            );
+        }
+    }
+    let kind = infer_init_kind(&cwd, bin, lib, root);
     let m = Manifest::new(seed_name, kind);
     m.save(&cwd)?;
     let created = scaffold(&cwd, seed_name, kind)?;

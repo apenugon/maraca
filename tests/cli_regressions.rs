@@ -1385,3 +1385,73 @@ fn install_check_json_against_mock_registry_previews_update_and_risk() {
 
     let _ = fs::remove_dir_all(&home);
 }
+
+#[test]
+fn init_infers_lib_for_existing_library_crate_without_creating_main() {
+    let dir = std::env::temp_dir().join(format!(
+        "maraca-init-existing-lib-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/lib.rt"), "pub fn id(x: u8) -> u8 { x }\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_maraca"))
+        .args(["init", "--name", "clauses"])
+        .current_dir(&dir)
+        .output()
+        .expect("run maraca init");
+
+    assert!(
+        out.status.success(),
+        "expected `maraca init` to succeed on existing lib crate:\n{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !dir.join("src/main.rt").exists(),
+        "maraca init must NOT drop a stray src/main.rt into an existing library crate"
+    );
+    let toml_text = fs::read_to_string(dir.join("maraca.toml")).unwrap();
+    assert!(
+        toml_text.contains("kind = \"lib\""),
+        "expected maraca.toml to infer kind = \"lib\", got:\n{}",
+        toml_text
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn init_rejects_multi_crate_parent_root_without_explicit_flag() {
+    let dir = std::env::temp_dir().join(format!(
+        "maraca-init-multicrate-{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("lemmas/src")).unwrap();
+    fs::write(dir.join("lemmas/BUILD.bazel"), "# subcrate\n").unwrap();
+    fs::write(dir.join("lemmas/src/lib.rt"), "pub fn f() -> u8 { 0 }\n").unwrap();
+
+    let out = Command::new(env!("CARGO_BIN_EXE_maraca"))
+        .args(["init", "--name", "zlib"])
+        .current_dir(&dir)
+        .output()
+        .expect("run maraca init");
+
+    assert!(
+        !out.status.success(),
+        "expected bare `maraca init` to refuse scaffolding at a multi-crate parent root"
+    );
+    assert!(
+        !dir.join("src/main.rt").exists() && !dir.join("maraca.toml").exists(),
+        "must not write stray files when refusing multi-crate root"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("multi-crate directory") && stderr.contains("lemmas"),
+        "expected helpful subcrate hint, got:\n{}",
+        stderr
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

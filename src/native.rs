@@ -1304,8 +1304,20 @@ fn collect_antt_files(dir: &Path) -> Vec<(String, PathBuf)> {
 
 fn collect_spec_and_impl_files(root: &Path) -> Vec<(String, PathBuf)> {
     let mut files = collect_antt_files(&root.join("specs"));
-    for (rel, p) in collect_antt_files(&root.join("lemmas")) {
-        files.push((format!("Lemmas/{}", rel), p));
+    // Per upstream `bazel/rules.bzl` (`_check_proofs_folder`), a single crate's
+    // `lemmas/` folder holds only `.antt` files (mapped under `specs/Lemmas/`).
+    // If `lemmas/` is itself a subcrate (has BUILD.bazel, maraca.toml, Seed.toml,
+    // or a `src/` directory — e.g. `examples/zlib/lemmas/`), do NOT mount its
+    // files into the parent crate's `specs/Lemmas/`.
+    let lemmas_dir = root.join("lemmas");
+    let lemmas_is_subcrate = lemmas_dir.join("BUILD.bazel").is_file()
+        || lemmas_dir.join("maraca.toml").is_file()
+        || lemmas_dir.join("Seed.toml").is_file()
+        || lemmas_dir.join("src").is_dir();
+    if lemmas_dir.is_dir() && !lemmas_is_subcrate {
+        for (rel, p) in collect_antt_files(&lemmas_dir) {
+            files.push((format!("Lemmas/{}", rel), p));
+        }
     }
     for (rel, p) in collect_antt_files(&root.join("proofs")) {
         if rel == "Impls.antt" || rel.starts_with("Impls/") {
@@ -3255,5 +3267,43 @@ mod tests {
         // Other statuses should not trigger retry.
         assert!(!needs_io_harness_retry(0, false));
         assert!(!needs_io_harness_retry(1, false));
+    }
+
+    #[test]
+    fn collect_spec_skips_lemmas_subcrate_but_keeps_single_crate_lemmas() {
+        let base = std::env::temp_dir().join(format!(
+            "maraca-native-lemmas-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+
+        // Case 1: single crate with lemmas/Auto.antt -> mounted as Lemmas/Auto.antt
+        let single = base.join("single");
+        fs::create_dir_all(single.join("specs")).unwrap();
+        fs::create_dir_all(single.join("lemmas")).unwrap();
+        fs::write(single.join("specs/Lib.antt"), "-- spec\n").unwrap();
+        fs::write(single.join("lemmas/Auto.antt"), "-- lemma\n").unwrap();
+        let got_single: Vec<String> = collect_spec_and_impl_files(&single)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert!(got_single.contains(&"Lib.antt".to_string()));
+        assert!(got_single.contains(&"Lemmas/Auto.antt".to_string()));
+
+        // Case 2: multi-crate root where lemmas/ has BUILD.bazel + src/ -> NOT mounted
+        let multi = base.join("multi");
+        fs::create_dir_all(multi.join("specs")).unwrap();
+        fs::create_dir_all(multi.join("lemmas/specs")).unwrap();
+        fs::create_dir_all(multi.join("lemmas/src")).unwrap();
+        fs::write(multi.join("specs/Lib.antt"), "-- spec\n").unwrap();
+        fs::write(multi.join("lemmas/BUILD.bazel"), "# subcrate\n").unwrap();
+        fs::write(multi.join("lemmas/specs/Extra.antt"), "-- subcrate spec\n").unwrap();
+        let got_multi: Vec<String> = collect_spec_and_impl_files(&multi)
+            .into_iter()
+            .map(|(r, _)| r)
+            .collect();
+        assert_eq!(got_multi, vec!["Lib.antt".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
