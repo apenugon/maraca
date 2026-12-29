@@ -1,6 +1,6 @@
 {
   "name": "maraca",
-  "version": "0.1.32",
+  "version": "0.1.33",
   "description": "Formally verified package manager, zero-Bazel native build driver, proof auditor, and maraca.dev MCP registry integration for Anthropic's Rattle language and AnTT prover.",
   "author": {
     "name": "Akul Penugonda",

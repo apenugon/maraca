@@ -288,6 +288,238 @@ pub fn format_update_preview(items: &[ProgramUpdateItem]) -> String {
     output
 }
 
+/// Portable record of a globally installed verified program (omits local `bin_path`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct InstalledBundleEntry {
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub bin_name: String,
+    pub registry: String,
+    #[serde(default)]
+    pub sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proof_tier: Option<String>,
+}
+
+/// Portable snapshot of globally installed verified programs (`maraca install --export`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InstalledBundle {
+    pub schema: String,
+    #[serde(default)]
+    pub exported_at: String,
+    pub programs: Vec<InstalledBundleEntry>,
+}
+
+impl InstalledBundle {
+    /// Portable bundle schema version.
+    pub const SCHEMA: &'static str = "maraca-installed-bundle-v1";
+
+    /// Build a deterministic portable bundle from the local installed manifest.
+    pub fn from_manifest(manifest: &InstalledManifest) -> Self {
+        let mut programs: Vec<InstalledBundleEntry> = manifest
+            .programs
+            .values()
+            .map(|p| InstalledBundleEntry {
+                name: p.name.clone(),
+                version: p.version.clone(),
+                bin_name: p.bin_name.clone(),
+                registry: p.registry.clone(),
+                sha256: p.sha256.clone(),
+                proof_tier: p.proof_tier.clone(),
+            })
+            .collect();
+        programs.sort_by(|a, b| a.name.cmp(&b.name));
+        InstalledBundle {
+            schema: Self::SCHEMA.to_string(),
+            exported_at: jiff::Timestamp::now().to_string(),
+            programs,
+        }
+    }
+
+    /// Parse either `maraca-installed-bundle-v1` or a raw `maraca-installed-v1`
+    /// (`~/.maraca/installed.json`) document, validating all entries.
+    pub fn parse_str(raw: &str) -> Result<Self> {
+        let val: serde_json::Value =
+            serde_json::from_str(raw).context("parsing installed-programs bundle JSON")?;
+        let schema = val
+            .get("schema")
+            .and_then(|s| s.as_str())
+            .unwrap_or("");
+        let bundle = if schema == InstalledManifest::SCHEMA
+            || val.get("programs").map(|p| p.is_object()).unwrap_or(false)
+        {
+            let manifest: InstalledManifest = serde_json::from_value(val)
+                .context("parsing maraca-installed-v1 manifest as restore bundle")?;
+            Self::from_manifest(&manifest)
+        } else if schema == Self::SCHEMA
+            || val.get("programs").map(|p| p.is_array()).unwrap_or(false)
+        {
+            serde_json::from_value::<InstalledBundle>(val)
+                .context("parsing maraca-installed-bundle-v1 bundle")?
+        } else {
+            anyhow::bail!(
+                "unrecognized installed bundle schema `{}` (expected `{}` or `{}`)",
+                schema,
+                Self::SCHEMA,
+                InstalledManifest::SCHEMA
+            );
+        };
+
+        for entry in &bundle.programs {
+            if entry.name.is_empty()
+                || !entry
+                    .name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            {
+                anyhow::bail!(
+                    "invalid seed name `{}` in restore bundle",
+                    entry.name
+                );
+            }
+            if entry.version.trim().is_empty() {
+                anyhow::bail!(
+                    "missing version for `{}` in restore bundle",
+                    entry.name
+                );
+            }
+            if !entry.registry.is_empty()
+                && !entry.registry.starts_with("https://")
+                && !entry.registry.starts_with("http://")
+            {
+                anyhow::bail!(
+                    "invalid registry URL `{}` for `{}` in restore bundle",
+                    entry.registry,
+                    entry.name
+                );
+            }
+        }
+        Ok(bundle)
+    }
+}
+
+/// Planned action for restoring a single program from a bundle.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RestoreAction {
+    Install,
+    Reinstall,
+    VersionChange,
+    UpToDate,
+}
+
+/// One row in a `maraca install --restore` plan.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RestorePlanItem {
+    pub name: String,
+    pub target_version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub installed_version: Option<String>,
+    pub registry: String,
+    pub expected_sha256: String,
+    pub action: RestoreAction,
+    pub reason: String,
+}
+
+/// Pure testable planner comparing a portable bundle against current machine state.
+pub fn plan_restore(
+    bundle: &InstalledBundle,
+    current: &InstalledManifest,
+    filter: Option<&str>,
+    force: bool,
+) -> Vec<RestorePlanItem> {
+    let mut plan = Vec::new();
+    for entry in &bundle.programs {
+        if let Some(f) = filter {
+            if !entry.name.contains(f) {
+                continue;
+            }
+        }
+        let (action, installed_version, reason) = match current.programs.get(&entry.name) {
+            None => (
+                RestoreAction::Install,
+                None,
+                "not installed on this machine".to_string(),
+            ),
+            Some(existing) => {
+                let bin_exists = !existing.bin_path.is_empty()
+                    && Path::new(&existing.bin_path).is_file();
+                if existing.version != entry.version {
+                    (
+                        RestoreAction::VersionChange,
+                        Some(existing.version.clone()),
+                        format!("pinned {} -> {}", existing.version, entry.version),
+                    )
+                } else if force {
+                    (
+                        RestoreAction::Reinstall,
+                        Some(existing.version.clone()),
+                        "forced reinstall".to_string(),
+                    )
+                } else if !bin_exists {
+                    (
+                        RestoreAction::Reinstall,
+                        Some(existing.version.clone()),
+                        "binary missing on disk".to_string(),
+                    )
+                } else if !entry.sha256.is_empty()
+                    && !existing.sha256.is_empty()
+                    && existing.sha256 != entry.sha256
+                {
+                    (
+                        RestoreAction::Reinstall,
+                        Some(existing.version.clone()),
+                        "SHA-256 differs from bundle pin".to_string(),
+                    )
+                } else {
+                    (
+                        RestoreAction::UpToDate,
+                        Some(existing.version.clone()),
+                        "already installed at pinned version".to_string(),
+                    )
+                }
+            }
+        };
+        plan.push(RestorePlanItem {
+            name: entry.name.clone(),
+            target_version: entry.version.clone(),
+            installed_version,
+            registry: entry.registry.clone(),
+            expected_sha256: entry.sha256.clone(),
+            action,
+            reason,
+        });
+    }
+    plan
+}
+
+/// Format a restore plan as a human-readable table.
+pub fn format_restore_plan(items: &[RestorePlanItem]) -> String {
+    if items.is_empty() {
+        return "Restore bundle contains no matching programs.".to_string();
+    }
+    let mut output = String::from("NAME                  VERSION    ACTION          REASON\n");
+    output.push_str(&"─".repeat(74));
+    output.push('\n');
+    for item in items {
+        let name = if item.name.len() > 20 {
+            format!("{}...", &item.name.chars().take(17).collect::<String>())
+        } else {
+            format!("{:<20}", item.name)
+        };
+        let ver = format!("{:<10}", item.target_version);
+        let act = match item.action {
+            RestoreAction::Install => "install        ",
+            RestoreAction::Reinstall => "reinstall      ",
+            RestoreAction::VersionChange => "version_change ",
+            RestoreAction::UpToDate => "up_to_date     ",
+        };
+        output.push_str(&format!("{}{}{} {}\n", name, ver, act, item.reason));
+    }
+    output
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -505,5 +737,85 @@ mod tests {
         assert!(preview_output.contains("1.0.0"));
         assert!(preview_output.contains("1.1.0"));
         assert!(preview_output.contains("✓"));
+    }
+
+    #[test]
+    fn installed_bundle_export_parse_and_restore_plan() {
+        let tmp_bin = std::env::temp_dir().join(format!(
+            "maraca-restore-bin-{}",
+            std::process::id()
+        ));
+        fs::write(&tmp_bin, b"fake-bin").unwrap();
+
+        let mut src = InstalledManifest {
+            schema: InstalledManifest::SCHEMA.to_string(),
+            programs: BTreeMap::new(),
+        };
+        src.programs.insert(
+            "merm".to_string(),
+            InstalledProgram {
+                name: "merm".to_string(),
+                version: "0.2.1".to_string(),
+                bin_name: "merm".to_string(),
+                bin_path: "/nonexistent/merm".to_string(),
+                registry: "https://maraca.dev".to_string(),
+                sha256: "aaaa".to_string(),
+                proof_tier: Some("full_spec".to_string()),
+                installed_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+        );
+        src.programs.insert(
+            "vhs_rattle".to_string(),
+            InstalledProgram {
+                name: "vhs_rattle".to_string(),
+                version: "0.2.0".to_string(),
+                bin_name: "vhs_rattle".to_string(),
+                bin_path: tmp_bin.to_string_lossy().to_string(),
+                registry: "https://maraca.dev".to_string(),
+                sha256: "bbbb".to_string(),
+                proof_tier: Some("full_spec".to_string()),
+                installed_at: "2026-12-29T00:00:00Z".to_string(),
+            },
+        );
+
+        let bundle = InstalledBundle::from_manifest(&src);
+        assert_eq!(bundle.schema, InstalledBundle::SCHEMA);
+        assert_eq!(bundle.programs.len(), 2);
+
+        // Roundtrip portable bundle JSON
+        let json = serde_json::to_string_pretty(&bundle).unwrap();
+        assert!(!json.contains("bin_path"), "portable bundle must omit local bin_path");
+        let parsed = InstalledBundle::parse_str(&json).unwrap();
+        assert_eq!(parsed.programs, bundle.programs);
+
+        // Also accepts raw ~/.maraca/installed.json directly
+        let raw_manifest_json = serde_json::to_string_pretty(&src).unwrap();
+        let parsed_raw = InstalledBundle::parse_str(&raw_manifest_json).unwrap();
+        assert_eq!(parsed_raw.programs.len(), 2);
+
+        // Rejects invalid seed name
+        let bad = r#"{"schema":"maraca-installed-bundle-v1","programs":[{"name":"../evil","version":"0.1.0","registry":"https://maraca.dev"}]}"#;
+        assert!(InstalledBundle::parse_str(bad).is_err());
+
+        // Plan restore against a machine that already has vhs_rattle@0.2.0 on disk
+        let mut dst = InstalledManifest {
+            schema: InstalledManifest::SCHEMA.to_string(),
+            programs: BTreeMap::new(),
+        };
+        dst.programs.insert(
+            "vhs_rattle".to_string(),
+            src.programs["vhs_rattle"].clone(),
+        );
+        let plan = plan_restore(&parsed, &dst, None, false);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].name, "merm");
+        assert_eq!(plan[0].action, RestoreAction::Install);
+        assert_eq!(plan[1].name, "vhs_rattle");
+        assert_eq!(plan[1].action, RestoreAction::UpToDate);
+
+        let table = format_restore_plan(&plan);
+        assert!(table.contains("merm") && table.contains("install") && table.contains("up_to_date"));
+
+        let _ = fs::remove_file(&tmp_bin);
     }
 }

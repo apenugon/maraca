@@ -1455,3 +1455,76 @@ fn init_rejects_multi_crate_parent_root_without_explicit_flag() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn install_export_and_restore_dry_run_roundtrip() {
+    let home_a = std::env::temp_dir().join(format!("maraca-exp-a-{}", std::process::id()));
+    let home_b = std::env::temp_dir().join(format!("maraca-exp-b-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&home_a);
+    let _ = fs::remove_dir_all(&home_b);
+    fs::create_dir_all(&home_a).unwrap();
+    fs::create_dir_all(&home_b).unwrap();
+
+    fs::write(
+        home_a.join("installed.json"),
+        r#"{
+  "schema": "maraca-installed-v1",
+  "programs": {
+    "merm": {
+      "name": "merm",
+      "version": "0.2.1",
+      "bin_name": "merm",
+      "bin_path": "/machine-a/bin/merm",
+      "registry": "https://maraca.dev",
+      "sha256": "deadbeef",
+      "proof_tier": "full_spec",
+      "installed_at": "2026-12-29T00:00:00Z"
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let bundle_path = home_a.join("tools-bundle.json");
+    let exp = Command::new(env!("CARGO_BIN_EXE_maraca"))
+        .args(["install", "--export", bundle_path.to_str().unwrap()])
+        .env("MARACA_HOME", &home_a)
+        .output()
+        .expect("run maraca install --export");
+    assert!(
+        exp.status.success(),
+        "export failed:\n{}",
+        String::from_utf8_lossy(&exp.stderr)
+    );
+    let bundle_text = fs::read_to_string(&bundle_path).unwrap();
+    assert!(bundle_text.contains("maraca-installed-bundle-v1"));
+    assert!(!bundle_text.contains("/machine-a/bin/merm"));
+
+    let res = Command::new(env!("CARGO_BIN_EXE_maraca"))
+        .args([
+            "install",
+            "--restore",
+            bundle_path.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .env("MARACA_HOME", &home_b)
+        .output()
+        .expect("run maraca install --restore --dry-run --json");
+    assert!(
+        res.status.success(),
+        "restore --dry-run failed:\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&res.stdout).unwrap();
+    assert_eq!(parsed["schema"], "maraca-install-restore-v1");
+    assert_eq!(parsed["dry_run"], true);
+    let items = parsed["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["name"], "merm");
+    assert_eq!(items[0]["target_version"], "0.2.1");
+    assert_eq!(items[0]["action"], "install");
+
+    let _ = fs::remove_dir_all(&home_a);
+    let _ = fs::remove_dir_all(&home_b);
+}

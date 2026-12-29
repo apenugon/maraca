@@ -6,14 +6,14 @@
   },
   "metadata": {
     "description": "Official Claude Code plugin marketplace for maraca and maraca.dev — formally verified Rattle packages, zero-Bazel builds, proof auditing, and AnTT lemma search.",
-    "version": "0.1.32"
+    "version": "0.1.33"
   },
   "plugins": [
     {
       "name": "maraca",
       "source": "./",
       "description": "Package manager, zero-Bazel native driver, proof auditor, and maraca.dev MCP registry tools for the Rattle language and AnTT prover.",
-      "version": "0.1.32",
+      "version": "0.1.33",
       "author": {
         "name": "Akul Penugonda"
       },

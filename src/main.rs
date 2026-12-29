@@ -188,9 +188,15 @@ enum Command {
         /// Upgrade outdated installed programs (respects --dry-run; skips risky upgrades unless --force)
         #[arg(long)]
         upgrade: bool,
-        /// Preview upgrades without installing (with --upgrade or --check)
+        /// Preview upgrades or restores without installing (with --upgrade, --check, or --restore)
         #[arg(long)]
         dry_run: bool,
+        /// Export globally installed verified programs to a portable JSON bundle (`-` or omit path for stdout)
+        #[arg(long, value_name = "PATH", num_args = 0..=1, default_missing_value = "-")]
+        export: Option<PathBuf>,
+        /// Restore globally installed verified programs from an exported bundle or installed.json (`-` for stdin)
+        #[arg(long, value_name = "PATH")]
+        restore: Option<PathBuf>,
         /// Emit machine-readable JSON
         #[arg(long)]
         json: bool,
@@ -994,8 +1000,8 @@ fn run_cli() -> Result<()> {
             cmd_add(spec.as_deref(), path, git.as_deref(), tag.as_deref(), rev.as_deref(), branch.as_deref(), subdir.as_deref(), &registry, cooldown, ignore_cooldown, json)
         }
         Command::Remove { name } => cmd_remove(&name),
-        Command::Install { spec, registry, bin_dir, force, verbose, list, check, upgrade, dry_run, json } => {
-            cmd_install_dispatch(spec, registry, bin_dir.as_deref(), force, verbose, list, check, upgrade, dry_run, json)
+        Command::Install { spec, registry, bin_dir, force, verbose, list, check, upgrade, dry_run, export, restore, json } => {
+            cmd_install_dispatch(spec, registry, bin_dir.as_deref(), force, verbose, list, check, upgrade, dry_run, export.as_deref(), restore.as_deref(), json)
         }
         Command::Bench {
             seed,
@@ -2665,6 +2671,7 @@ fn cmd_install(
 }
 
 /// Dispatch handler for `maraca install` with all flags.
+#[allow(clippy::too_many_arguments)]
 fn cmd_install_dispatch(
     spec: Option<String>,
     registry: Option<String>,
@@ -2675,8 +2682,145 @@ fn cmd_install_dispatch(
     check: bool,
     upgrade: bool,
     dry_run: bool,
+    export: Option<&Path>,
+    restore: Option<&Path>,
     json: bool,
 ) -> Result<()> {
+    // --export [PATH]: export portable verified-programs bundle
+    if let Some(out_path) = export {
+        let manifest = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
+        let bundle = installed::InstalledBundle::from_manifest(&manifest);
+        let payload = serde_json::to_string_pretty(&bundle)?;
+        if out_path == Path::new("-") {
+            println!("{}", payload);
+        } else {
+            if let Some(parent) = out_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    fs::create_dir_all(parent)
+                        .with_context(|| format!("creating {}", parent.display()))?;
+                }
+            }
+            fs::write(out_path, format!("{}\n", payload))
+                .with_context(|| format!("writing {}", out_path.display()))?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": installed::InstalledBundle::SCHEMA,
+                        "path": out_path.display().to_string(),
+                        "count": bundle.programs.len(),
+                    }))?
+                );
+            } else {
+                println!(
+                    "exported {} installed program(s) to {}",
+                    bundle.programs.len(),
+                    out_path.display()
+                );
+            }
+        }
+        return Ok(());
+    }
+
+    // --restore <PATH>: restore globally installed verified programs from bundle
+    if let Some(in_path) = restore {
+        let raw = if in_path == Path::new("-") {
+            let mut buf = String::new();
+            std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                .context("reading restore bundle from stdin")?;
+            buf
+        } else {
+            fs::read_to_string(in_path)
+                .with_context(|| format!("reading restore bundle {}", in_path.display()))?
+        };
+        let bundle = installed::InstalledBundle::parse_str(&raw)?;
+        let current = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
+        let plan = installed::plan_restore(&bundle, &current, spec.as_deref(), force);
+
+        if dry_run {
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "schema": "maraca-install-restore-v1",
+                        "dry_run": true,
+                        "items": plan,
+                    }))?
+                );
+            } else {
+                println!("{}", installed::format_restore_plan(&plan));
+            }
+            return Ok(());
+        }
+
+        let mut restored_count = 0usize;
+        let mut skipped_count = 0usize;
+        for item in &plan {
+            if item.action == installed::RestoreAction::UpToDate {
+                skipped_count += 1;
+                if !json {
+                    println!("{}@{} already installed (up-to-date)", item.name, item.target_version);
+                }
+                continue;
+            }
+            let effective_reg = registry
+                .clone()
+                .or_else(|| {
+                    if item.registry.is_empty() {
+                        None
+                    } else {
+                        Some(item.registry.clone())
+                    }
+                });
+            // Fail-closed SHA-256 pin check against registry metadata before building unless --force.
+            if !item.expected_sha256.is_empty() && !force {
+                let reg_url = effective_reg
+                    .clone()
+                    .unwrap_or_else(|| registry::resolve_registry(None, Some(&registry::Config::load())));
+                let reg = registry::Registry::new(&reg_url, None);
+                let detail = reg.seed_detail(&item.name).with_context(|| {
+                    format!("fetching `{}` metadata from {} for SHA-256 pin verification", item.name, reg_url)
+                })?;
+                if let Some(ver) = detail.versions.iter().find(|v| v.version == item.target_version) {
+                    if !ver.sha256.is_empty() && ver.sha256 != item.expected_sha256 {
+                        bail!(
+                            "SHA-256 mismatch for {}@{} at {}: bundle pinned {}, registry serves {} (pass --force to override)",
+                            item.name,
+                            item.target_version,
+                            reg_url,
+                            item.expected_sha256,
+                            ver.sha256
+                        );
+                    }
+                }
+            }
+            let install_spec = format!("{}@{}", item.name, item.target_version);
+            if !json {
+                println!("Restoring {}...", install_spec);
+            }
+            cmd_install(&install_spec, &effective_reg, bin_dir, true, verbose)?;
+            restored_count += 1;
+        }
+        if json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "schema": "maraca-install-restore-v1",
+                    "dry_run": false,
+                    "restored": restored_count,
+                    "up_to_date": skipped_count,
+                    "items": plan,
+                }))?
+            );
+        } else {
+            println!(
+                "restore complete: {} restored, {} already up-to-date",
+                restored_count, skipped_count
+            );
+        }
+        return Ok(());
+    }
+
     // --list: list installed programs
     if list {
         let manifest = installed::InstalledManifest::load_from(&installed::InstalledManifest::path())?;
@@ -2813,7 +2957,7 @@ fn cmd_install_dispatch(
     // Normal install: spec must be provided
     match spec {
         Some(s) => cmd_install(&s, &registry, bin_dir, force, verbose),
-        None => bail!("maraca install requires a seed spec (e.g., `maraca install my-app`) or one of: --list, --check, --upgrade"),
+        None => bail!("maraca install requires a seed spec (e.g., `maraca install my-app`) or one of: --list, --check, --upgrade, --export, --restore"),
     }
 }
 
