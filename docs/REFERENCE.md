@@ -130,7 +130,7 @@ See [Windows & WSL2 Guide](WINDOWS.md) for native Windows x86-64 and Ubuntu WSL2
 | `maraca import-bazel [--dir <DIR>] [--dry-run] [--force]` | — | Generate `maraca.toml` from an existing Bazel `BUILD.bazel`/`MODULE.bazel` Rattle workspace without touching Bazel files |
 | `maraca export-bazel [--out <DIR>] [--registry <URL>]` | — | Export pinned Bazel consumer files (`MODULE.bazel` + `BUILD.bazel` with SHA-256 `http_archive` digests from `maraca.lock`) |
 | `maraca tree [--depth <N>] [--io] [--json]` | — | Display the resolved transitive dependency tree with verification tier badges (`★ full_spec`, `✔ proved`), axiom/hole counts, compiler SHA pins, and optional I/O surface (`--io`) |
-| `maraca capabilities [path] [--json]` | — | Inspect per-crate and inherited IO (`#[unconfined]`), `unsafe`, `extern`/FFI, and foreign non-Rattle file capabilities (marks unfetched deps `unknown`, never `none`; also warns on capability gains during `add`/`update`) |
+| `maraca capabilities [path] [--remote <seed>[@ver]] [--json]` | — | Inspect local or remote (`--remote`) IO (`#[unconfined]`), `unsafe`, `extern`/FFI, foreign files, and transitive capability rollups (`maraca-capabilities-v1`; warns on capability gains during `add`/`update`) |
 | `maraca lemmas [query] [--scope <S>] [--limit <N>] [--json]` | — | Search exported AnTT lemmas, theorems, and specs across the Rattle toolchain (`std.*`, `native.*`, `Rattle.core.*`), deps, and local crate with copy-pasteable `from … use …` imports |
 | `maraca impact <member...> [--json]` | — | Reverse-DAG workspace impact analysis: compute all downstream workspace crates affected by changes in topological re-verification order |
 | `maraca plan [--json]` | — | Compute deterministic parallel `[workspace]` build waves for CI and AI agent swarms |
@@ -144,7 +144,7 @@ See [Windows & WSL2 Guide](WINDOWS.md) for native Windows x86-64 and Ubuntu WSL2
 | `maraca bench [--publish]` | — | Run `benches/bench.rt` and optionally publish hardware-tagged results |
 | `maraca search <query>` | — | Search Seeds, Programs, and Roots on `maraca.dev` |
 | `maraca info <name>` | — | Display version history, proof metadata, and dependencies |
-| `maraca inspect <name>` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` |
+| `maraca inspect <name>[@ver] [--contracts] [--json]` | — | Print public API signatures, `requires`/`ensures` contracts, and `specs/*.antt` (`--contracts` fetches the live `maraca-contracts-v1` per-version document directly) |
 | `maraca publish [--workspace]` | — | Verify and upload a bit-for-bit reproducible `.tar.gz` package (sorted paths, zeroed mtime/uid/gid) to the registry |
 | `maraca yank <name>[@version]` | — | Remove a package or version you own from the registry |
 | `maraca toolchain <install\|build-from-source\|list\|active\|package>` | — | Manage prebuilt or source-bootstrapped (`build-from-source` from `anthropics/rattle`) Rattle + AnTT toolchains |
