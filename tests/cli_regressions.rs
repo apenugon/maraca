@@ -185,3 +185,70 @@ fn failed_build_frozen_leaves_no_generated_bazel_files() {
     let _ = fs::remove_dir_all(&home);
     let _ = fs::remove_dir_all(&ws);
 }
+
+/// `maraca advisories --help` must exit 0 and mention the expected flags,
+/// proving the subcommand is wired into clap without touching the network.
+#[test]
+fn advisories_help_exits_zero() {
+    let home = mk_tmp("adv-help-home");
+    let out = Command::new(maraca_bin())
+        .args(["advisories", "--help"])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "expected `maraca advisories --help` to exit 0, got {}",
+        out.status
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("--severity"),
+        "help output must document --severity; got: {stdout}"
+    );
+    assert!(
+        stdout.contains("--registry"),
+        "help output must document --registry; got: {stdout}"
+    );
+    assert!(
+        stdout.contains("--json"),
+        "help output must document --json; got: {stdout}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}
+
+/// `maraca advisories --severity invalid` must exit non-zero without hitting
+/// the network (validation happens locally before the HTTP request).
+#[test]
+fn advisories_invalid_severity_exits_nonzero_offline() {
+    let home = mk_tmp("adv-bad-sev-home");
+    // Point registry at an unreachable address and empty PATH so any HTTP
+    // attempt would fail loudly if validation didn't short-circuit first.
+    let out = Command::new(maraca_bin())
+        .args([
+            "advisories",
+            "--severity",
+            "invalid",
+            "--registry",
+            "http://127.0.0.1:1",
+        ])
+        .current_dir(&home)
+        .env("HOME", &home)
+        .env("PATH", "")
+        .output()
+        .unwrap();
+    assert!(
+        !out.status.success(),
+        "expected `maraca advisories --severity invalid` to fail, got {}\nstdout={}\nstderr={}",
+        out.status,
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("invalid severity") || stderr.contains("severity"),
+        "stderr must mention severity validation; got: {stderr}"
+    );
+    let _ = fs::remove_dir_all(&home);
+}

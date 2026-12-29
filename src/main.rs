@@ -486,6 +486,20 @@ enum Command {
         #[command(subcommand)]
         action: Option<McpCommand>,
     },
+    /// Query OSV 1.6.0-compatible security advisories from the registry
+    Advisories {
+        /// Optional seed name (e.g. `maraca advisories rattle_pg`) — omit for registry-wide scope
+        seed: Option<String>,
+        /// Filter by severity: critical, high, medium, low, informational
+        #[arg(long)]
+        severity: Option<String>,
+        /// Registry URL
+        #[arg(long)]
+        registry: Option<String>,
+        /// Emit machine-readable JSON output
+        #[arg(long)]
+        json: bool,
+    },
     /// Search the seed registry
     Search {
         /// Query string
@@ -1037,6 +1051,9 @@ fn run_cli() -> Result<()> {
         Command::Search { query, verified_only, registry, json } => {
             cmd_search(query.as_deref().unwrap_or(""), verified_only, &registry, json)
         }
+        Command::Advisories { seed, severity, registry, json } => {
+            cmd_advisories(seed.as_deref(), severity.as_deref(), &registry, json)
+        }
         Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
         Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
         Command::Score { name, registry, json } => cmd_score(&name, &registry, json),
@@ -1126,6 +1143,7 @@ fn command_allows_update_notice(cmd: &Command) -> bool {
         | Command::Verify { json, .. }
         | Command::Plan { json, .. }
         | Command::Search { json, .. }
+        | Command::Advisories { json, .. }
         | Command::Info { json, .. }
         | Command::Inspect { json, .. }
         | Command::Score { json, .. }
@@ -4077,6 +4095,139 @@ fn cmd_verify(
 // ---------------------------------------------------------------------------
 // search / info
 // ---------------------------------------------------------------------------
+
+fn cmd_advisories(
+    seed: Option<&str>,
+    severity: Option<&str>,
+    registry_flag: &Option<String>,
+    json: bool,
+) -> Result<()> {
+    // Validate severity locally so bad input fails fast, without an HTTP round-trip.
+    const VALID_SEVERITIES: &[&str] = &[
+        "critical",
+        "high",
+        "medium",
+        "low",
+        "informational",
+    ];
+    if let Some(s) = severity {
+        let norm = s.trim().to_ascii_lowercase();
+        if !VALID_SEVERITIES.contains(&norm.as_str()) {
+            bail!(
+                "invalid severity `{}`; expected one of: {}",
+                s,
+                VALID_SEVERITIES.join(", ")
+            );
+        }
+    }
+
+    let config = registry::Config::load();
+    let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
+    let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+    let report = reg.list_advisories(seed, severity)?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    // Human-readable output.
+    let scope = report.get("scope").and_then(|v| v.as_str()).unwrap_or("registry-wide");
+    let total = report.get("total_active").and_then(|v| v.as_u64()).unwrap_or(0);
+    let severity_filter = report
+        .get("severity_filter")
+        .and_then(|v| v.as_str())
+        .map(|s| s.to_string());
+    let seed_name = report.get("seed").and_then(|v| v.as_str()).map(|s| s.to_string());
+
+    match &seed_name {
+        Some(name) => println!("maraca advisories {}", name),
+        None => println!("maraca advisories"),
+    }
+    if let Some(filter) = &severity_filter {
+        println!("  (filtered to severity: {})", filter);
+    }
+    println!();
+
+    if total == 0 {
+        println!("  ✓ 0 active security advisories");
+        return Ok(());
+    }
+
+    // Summary counts line (from the JSON payload's `active_severities.counts`).
+    let counts = report
+        .get("active_severities")
+        .and_then(|v| v.get("counts"))
+        .and_then(|v| v.as_array());
+    if let Some(list) = counts {
+        let parts: Vec<String> = list
+            .iter()
+            .filter_map(|c| {
+                let sev = c.get("severity").and_then(|v| v.as_str())?;
+                let n = c.get("count").and_then(|v| v.as_u64())?;
+                Some(format!("{n} {sev}"))
+            })
+            .collect();
+        if !parts.is_empty() {
+            println!("  active: {}", parts.join(", "));
+            println!();
+        }
+    }
+
+    println!(
+        "  {:<15} {:<20} {:<20} {:<15} {:<20} {:<20}  {}",
+        "SEVERITY", "ID", "SEED", "AFFECTED", "PATCHED", "CVE", "SUMMARY"
+    );
+    println!(
+        "  {:<15} {:<20} {:<20} {:<15} {:<20} {:<20}  {}",
+        "---------", "--------------------", "--------------------", "---------------", "--------------------", "--------------------", "-------"
+    );
+    if let Some(list) = report.get("advisories").and_then(|v| v.as_array()) {
+        for a in list {
+            let sev = a.get("severity").and_then(|v| v.as_str()).unwrap_or("?");
+            let id = a.get("id").and_then(|v| v.as_str()).unwrap_or("?");
+            let seed_label = a
+                .get("seed")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(registry)");
+            let affected = a
+                .get("affected_versions")
+                .and_then(|v| v.as_str())
+                .unwrap_or("*");
+            let patched = a
+                .get("patched_versions")
+                .and_then(|v| v.as_str())
+                .unwrap_or("?");
+            let cve = a
+                .get("cve_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let summary = a
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            println!(
+                "  [{:<13}] {:<20} {:<20} {:<15} -> {:<18} ({:<18}) — {}",
+                sev,
+                id,
+                seed_label,
+                affected,
+                patched,
+                cve,
+                truncate(summary, 60)
+            );
+        }
+    }
+
+    // Trailing footer with total + registry URL, so scripts and humans get the same numbers.
+    println!();
+    let scope_label = match scope {
+        "seed" => format!("seed `{}`", seed_name.as_deref().unwrap_or("?")),
+        _ => "registry-wide".to_string(),
+    };
+    println!("  {} advisory(ies) [{}] at {}", total, scope_label, url);
+    Ok(())
+}
 
 fn cmd_search(query: &str, verified_only: bool, registry_flag: &Option<String>, json: bool) -> Result<()> {
     let config = registry::Config::load();
