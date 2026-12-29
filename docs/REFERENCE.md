@@ -12,7 +12,7 @@
 - [Architecture](#architecture)
 - [Platform Support](#platform-support)
 - [Command Reference](#command-reference)
-- [`maraca.toml` Manifest Format](#maracatomo-manifest-format)
+- [`maraca.toml` Manifest Format](#maracatoml-manifest-format)
 - [Zero-Trust Dependency Policies (`[policy]` / `[audit]`)](#zero-trust-dependency-policies-policy--audit)
 - [Trust Model & Using Your Own Compiler](#trust-model--using-your-own-compiler)
 - [Live Bazel Central Registry & SVG Badges](#live-bazel-central-registry-httpsmaracadevbcr--svg-badges)
