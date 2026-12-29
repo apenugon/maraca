@@ -138,7 +138,10 @@ maraca inspect sha256 --contracts --json
 
 ---
 
-## What's New (v0.1.26 – v0.1.28)
+## What's New (v0.1.26 – v0.1.29)
+
+### Hardened Local `maraca mcp` Server + Zero-Download Remote Tools (v0.1.29)
+Local `maraca mcp` (15 stdio tools) now enforces MCP `2025-03-26` tool safety annotations (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`), never forwards local auth tokens on any registry lookup (`token_sent: false`), wraps third-party registry metadata under an explicit `_provenance` untrusted-content boundary, and supports zero-download remote modes directly in `maraca_diff` (`remote: true`), `maraca_capabilities` (`remote: "<seed>[@ver]"`), and `maraca_inspect` (`contracts: true`).
 
 ### Zero-Download Server-Side Version Diff
 Compare two versions entirely in the cloud—no tarball downloads. Returns `maraca-version-diff-v1` JSON covering capability escalation, contract strengthening/weakening, dependency changes, and verification delta.
