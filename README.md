@@ -61,6 +61,8 @@ irm https://maraca.dev/install.ps1 | iex
 
 This downloads the native `maraca` binary (SHA-256 verified) into `~/.local/bin/maraca` (or `%LOCALAPPDATA%\maraca\bin\maraca.exe` on Windows) and installs the matching prebuilt Rattle + AnTT toolchain bundle.
 
+See [Windows & WSL2 Guide](docs/WINDOWS.md) for native Windows and Ubuntu WSL2 setup.
+
 ### Option 3: Bring your own locally bootstrapped compiler (recommended for maximum trust)
 
 ```sh

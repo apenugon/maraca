@@ -108,6 +108,8 @@ All three primary targets are tested end-to-end in clean-room CI environments wi
 | **Windows `x86_64`** | Native PE (`maraca-x86_64-windows.exe`) | Program & contract proofs via AnTT | Native x86-64 PE | Upstream `rattle-foundation/rattle` Preview 4 (`maraca toolchain install --target windows`) |
 | **Linux `aarch64`** | Build from source (`cargo`) | Planned | Planned | Tracking community arm64 Linux host ports |
 
+See [Windows & WSL2 Guide](WINDOWS.md) for native Windows x86-64 and Ubuntu WSL2 setup details.
+
 ---
 
 ## Command Reference
