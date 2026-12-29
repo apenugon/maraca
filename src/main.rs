@@ -424,9 +424,14 @@ enum Command {
     },
     /// Show the IO/unsafe/FFI capability surface of the local package and its dependencies
     Capabilities {
-        /// Project directory to inspect (defaults to the current directory)
-        #[arg(default_value = ".")]
+        /// Project directory to inspect (defaults to the current directory unless --remote is set)
         path: Option<PathBuf>,
+        /// Remote seed spec: name[@version] to fetch capabilities from registry
+        #[arg(long, value_name = "SEED[@VERSION]")]
+        remote: Option<String>,
+        /// Registry URL (used with --remote)
+        #[arg(long)]
+        registry: Option<String>,
         /// Emit machine-readable JSON capability report
         #[arg(long)]
         json: bool,
@@ -551,7 +556,7 @@ enum Command {
     },
     /// Show a seed's public API signatures, requires/ensures contracts, and specs/*.antt
     Inspect {
-        /// Seed name
+        /// Seed name (optionally followed by @version when --contracts is used)
         name: String,
         /// Registry URL
         #[arg(long)]
@@ -559,6 +564,9 @@ enum Command {
         /// Emit machine-readable JSON output
         #[arg(long)]
         json: bool,
+        /// Fetch and display the Contracts Document (maraca-contracts-v1)
+        #[arg(long)]
+        contracts: bool,
     },
     /// Show a seed's deterministic 0-100 verification-first quality score and breakdown
     Score {
@@ -1049,7 +1057,7 @@ fn run_cli() -> Result<()> {
         Command::Doc { out, html } => cmd_doc(out.as_deref(), html),
         Command::Plan { json } => cmd_plan(json),
         Command::Tree { depth, io, json } => cmd_tree(depth, io, json),
-        Command::Capabilities { path, json } => cmd_capabilities(path.as_deref(), json),
+        Command::Capabilities { path, remote, registry, json } => cmd_capabilities(path.as_deref(), remote.as_deref(), registry.as_deref(), json),
         Command::Lemmas { query, for_goal, scope, limit, json } => {
             cmd_lemmas(query.as_deref().unwrap_or(""), for_goal.as_deref(), &scope, limit, json)
         }
@@ -1080,7 +1088,7 @@ fn run_cli() -> Result<()> {
             cmd_advisories(seed.as_deref(), severity.as_deref(), &registry, json)
         }
         Command::Info { name, registry, json } => cmd_info(&name, &registry, json),
-        Command::Inspect { name, registry, json } => cmd_inspect(&name, &registry, json),
+        Command::Inspect { name, registry, json, contracts } => cmd_inspect(&name, &registry, json, contracts),
         Command::Score { name, registry, json } => cmd_score(&name, &registry, json),
         Command::Rankings {
             sort,
@@ -3786,7 +3794,231 @@ fn cmd_tree(max_depth: Option<usize>, show_io: bool, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_capabilities(path: Option<&Path>, json: bool) -> Result<()> {
+/// Parse a seed version spec in the form `name` or `name@version`.
+///
+/// Returns `(name, Some(version))` or `(name, None)` when no `@version` is present.
+pub(crate) fn parse_seed_version_spec(spec: &str) -> Result<(String, Option<String>)> {
+    let spec = spec.trim();
+    if spec.is_empty() {
+        bail!("empty seed spec");
+    }
+    if let Some((name, version)) = spec.split_once('@') {
+        let name = name.trim();
+        let version = version.trim();
+        if name.is_empty() {
+            bail!("seed name cannot be empty in `{}`", spec);
+        }
+        if version.is_empty() {
+            bail!("version cannot be empty in `{}`", spec);
+        }
+        Ok((name.to_string(), Some(version.to_string())))
+    } else {
+        Ok((spec.to_string(), None))
+    }
+}
+
+pub(crate) fn format_remote_capabilities(fallback_name: &str, caps: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let sname = caps["seed"]
+        .as_str()
+        .or_else(|| caps["name"].as_str())
+        .unwrap_or(fallback_name);
+    let ver = caps["version"].as_str().unwrap_or("?");
+    let _ = writeln!(out, "capabilities of `{sname}` v{ver}");
+    let _ = writeln!(out, "----------------------------------------");
+
+    let pure_confined = caps["is_pure_confined"].as_bool().unwrap_or(false);
+    if pure_confined {
+        let _ = writeln!(out, "  ✓ pure & confined");
+    } else {
+        let _ = writeln!(out, "  ⚠ has capabilities");
+    }
+
+    let cobj = &caps["capabilities"];
+    let unconfined_count = cobj["unconfined_fns"].as_u64().unwrap_or(0);
+    let unsafe_count = cobj["unsafe_blocks"].as_u64().unwrap_or(0);
+    let extern_count = cobj["extern_fns"].as_u64().unwrap_or(0);
+    let foreign_files = cobj["foreign_files"].as_array();
+    let foreign_count = foreign_files.map(|a| a.len()).unwrap_or(0);
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  counts: {unconfined_count} unconfined, {unsafe_count} unsafe, {extern_count} extern, {foreign_count} foreign files"
+    );
+
+    if let Some(fns) = cobj["unconfined_fn_names"].as_array() {
+        if !fns.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "  #[unconfined] functions:");
+            for fname in fns.iter().take(20) {
+                if let Some(s) = fname.as_str() {
+                    let _ = writeln!(out, "    - {s}");
+                }
+            }
+            if fns.len() > 20 {
+                let _ = writeln!(out, "    ... and {} more", fns.len() - 20);
+            }
+        }
+    }
+
+    if let Some(files) = foreign_files {
+        if !files.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "  foreign files:");
+            for fpath in files.iter().take(20) {
+                if let Some(s) = fpath.as_str() {
+                    let _ = writeln!(out, "    - {s}");
+                }
+            }
+            if files.len() > 20 {
+                let _ = writeln!(out, "    ... and {} more", files.len() - 20);
+            }
+        }
+    }
+
+    let trans_pure = caps["transitive_pure_confined"].as_bool().unwrap_or(pure_confined);
+    let _ = writeln!(out);
+    let _ = writeln!(out, "  transitive_pure_confined: {trans_pure}");
+    if let Some(deps) = caps["transitive_dependencies"].as_array() {
+        if !deps.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "  transitive dependencies ({}):", deps.len());
+            for dep in deps.iter().take(20) {
+                let dep_name = dep["seed"].as_str().unwrap_or("?");
+                let dep_ver = dep["version"].as_str().unwrap_or("?");
+                let dep_pure = dep["is_pure_confined"].as_bool().unwrap_or(false);
+                let dep_status = dep["status"].as_str().unwrap_or(if dep_pure { "clean" } else { "has_capabilities" });
+                let icon = if dep_pure { "✓" } else { "⚠" };
+                let _ = writeln!(out, "    {icon} {dep_name} v{dep_ver} — {dep_status}");
+            }
+            if deps.len() > 20 {
+                let _ = writeln!(out, "    ... and {} more", deps.len() - 20);
+            }
+        }
+    }
+
+    let _ = writeln!(out, "----------------------------------------");
+    out
+}
+
+pub(crate) fn format_remote_contracts(fallback_name: &str, doc: &serde_json::Value) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let sname = doc["seed"].as_str().unwrap_or(fallback_name);
+    let ver = doc["version"].as_str().unwrap_or("?");
+    let status = doc["status"].as_str().unwrap_or("?");
+    let _ = writeln!(out, "contracts of `{sname}` v{ver}");
+    let _ = writeln!(out, "----------------------------------------");
+    let _ = writeln!(out, "  status: {status}");
+
+    let sum = &doc["summary"];
+    let pub_fn_count = sum["pub_fn_count"].as_u64().unwrap_or(0);
+    let full_spec_count = sum["full_spec_fn_count"].as_u64().unwrap_or(0);
+    let bounds_only_count = sum["bounds_only_fn_count"].as_u64().unwrap_or(0);
+    let vacuous_count = sum["vacuous_fn_count"].as_u64().unwrap_or(0);
+    let contracted_count = sum["contracted_fn_count"].as_u64().unwrap_or(0);
+    let unannotated_count = pub_fn_count.saturating_sub(contracted_count);
+
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "  summary: {pub_fn_count} pub fns ({full_spec_count} full_spec, {bounds_only_count} bounds_only, {vacuous_count} vacuous, {unannotated_count} unannotated)"
+    );
+
+    if let Some(fns) = doc["functions"].as_array() {
+        if !fns.is_empty() {
+            let _ = writeln!(out);
+            let _ = writeln!(out, "  public functions ({}):", fns.len());
+            for fobj in fns.iter().take(30) {
+                let fname = fobj["name"].as_str().unwrap_or("?");
+                let strength = fobj["strength"].as_str().unwrap_or("?");
+                let total = fobj["total"].as_bool().unwrap_or(false);
+                let unconfined = fobj["unconfined"].as_bool().unwrap_or(false);
+
+                let mut flags = Vec::new();
+                if total {
+                    flags.push("total");
+                }
+                if unconfined {
+                    flags.push("unconfined");
+                }
+                let flag_str = if flags.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({})", flags.join(", "))
+                };
+
+                let _ = writeln!(out, "    {fname} — {strength}{flag_str}");
+
+                if let Some(reqs) = fobj["requires"].as_array() {
+                    if !reqs.is_empty() {
+                        let _ = writeln!(out, "      requires:");
+                        for r in reqs.iter().take(5) {
+                            if let Some(s) = r.as_str() {
+                                let _ = writeln!(out, "        {s}");
+                            }
+                        }
+                        if reqs.len() > 5 {
+                            let _ = writeln!(out, "        ... and {} more", reqs.len() - 5);
+                        }
+                    }
+                }
+                if let Some(ens) = fobj["ensures"].as_array() {
+                    if !ens.is_empty() {
+                        let _ = writeln!(out, "      ensures:");
+                        for e in ens.iter().take(5) {
+                            if let Some(s) = e.as_str() {
+                                let _ = writeln!(out, "        {s}");
+                            }
+                        }
+                        if ens.len() > 5 {
+                            let _ = writeln!(out, "        ... and {} more", ens.len() - 5);
+                        }
+                    }
+                }
+            }
+            if fns.len() > 30 {
+                let _ = writeln!(out, "    ... and {} more", fns.len() - 30);
+            }
+        }
+    }
+
+    let _ = writeln!(out, "----------------------------------------");
+    out
+}
+
+fn cmd_capabilities(
+    path: Option<&Path>,
+    remote: Option<&str>,
+    registry_flag: Option<&str>,
+    json: bool,
+) -> Result<()> {
+    // Check for conflict: both path and remote specified
+    if let (Some(_), Some(_)) = (path, remote) {
+        bail!("`--remote` and local path conflict: specify one or the other");
+    }
+
+    // Remote mode
+    if let Some(remote_spec) = remote {
+        let config = registry::Config::load();
+        let url = registry::resolve_registry(registry_flag, Some(&config));
+        let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+
+        let (name, version) = parse_seed_version_spec(remote_spec)?;
+        let caps = reg.seed_capabilities(&name, version.as_deref())?;
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&caps)?);
+            return Ok(());
+        }
+
+        print!("{}", format_remote_capabilities(&name, &caps));
+        return Ok(());
+    }
+
+    // Local mode
     let start = match path {
         Some(p) => p.to_path_buf(),
         None => std::env::current_dir().context("reading cwd")?,
@@ -5035,10 +5267,26 @@ fn cmd_info(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()
     Ok(())
 }
 
-fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool) -> Result<()> {
+fn cmd_inspect(name: &str, registry_flag: &Option<String>, json: bool, contracts: bool) -> Result<()> {
     let config = registry::Config::load();
     let url = registry::resolve_registry(registry_flag.as_deref(), Some(&config));
     let reg = registry::Registry::new(&url, registry::resolve_token(None, Some(&config)));
+
+    // If --contracts, fetch and display the contracts document
+    if contracts {
+        let (name_base, version) = parse_seed_version_spec(name)?;
+        let doc = reg.seed_contracts(&name_base, version.as_deref())?;
+
+        if json {
+            println!("{}", serde_json::to_string_pretty(&doc)?);
+            return Ok(());
+        }
+
+        print!("{}", format_remote_contracts(&name_base, &doc));
+        return Ok(());
+    }
+
+    // Default mode: inspect interface
     let iface = reg.seed_interface(name)?;
     if json {
         println!("{}", serde_json::to_string_pretty(&iface)?);
@@ -6363,3 +6611,99 @@ fn cmd_trust_remove(
     Ok(())
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Parse a seed version spec with no version.
+    #[test]
+    fn parse_seed_spec_name_only() {
+        let (name, version) = parse_seed_version_spec("rattle_pg").unwrap();
+        assert_eq!(name, "rattle_pg");
+        assert!(version.is_none());
+    }
+
+    /// Parse a seed version spec with name@version.
+    #[test]
+    fn parse_seed_spec_name_with_version() {
+        let (name, version) = parse_seed_version_spec("rattle_pg@0.1.0").unwrap();
+        assert_eq!(name, "rattle_pg");
+        assert_eq!(version.unwrap(), "0.1.0");
+    }
+
+    /// Parse a seed version spec with empty name should fail.
+    #[test]
+    fn parse_seed_spec_empty_name_fails() {
+        let result = parse_seed_version_spec("@1.0.0");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("cannot be empty"));
+    }
+
+    /// Parse a seed version spec with empty version should fail.
+    #[test]
+    fn parse_seed_spec_empty_version_fails() {
+        let result = parse_seed_version_spec("rattle_pg@");
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("cannot be empty"));
+    }
+
+    #[test]
+    fn format_remote_capabilities_renders_live_schema() {
+        let doc = serde_json::json!({
+            "schema": "maraca-capabilities-v1",
+            "seed": "rattle_async",
+            "version": "0.8.0",
+            "status": "has_capabilities",
+            "is_pure_confined": false,
+            "capabilities": {
+                "unconfined_fns": 2,
+                "unsafe_blocks": 0,
+                "extern_fns": 0,
+                "foreign_files": [],
+                "unconfined_fn_names": ["tcp_bind", "tcp_connect"]
+            },
+            "transitive_dependencies": [
+                { "seed": "sha256", "version": "0.4.0", "is_pure_confined": true, "status": "clean" }
+            ],
+            "transitive_pure_confined": false
+        });
+        let rendered = format_remote_capabilities("rattle_async", &doc);
+        assert!(rendered.contains("capabilities of `rattle_async` v0.8.0"), "{rendered}");
+        assert!(rendered.contains("2 unconfined, 0 unsafe, 0 extern, 0 foreign files"), "{rendered}");
+        assert!(rendered.contains("tcp_bind"), "{rendered}");
+        assert!(rendered.contains("sha256 v0.4.0 — clean"), "{rendered}");
+    }
+
+    #[test]
+    fn format_remote_contracts_renders_live_schema() {
+        let doc = serde_json::json!({
+            "schema": "maraca-contracts-v1",
+            "seed": "sha256",
+            "version": "0.4.0",
+            "status": "verified",
+            "summary": {
+                "pub_fn_count": 23,
+                "full_spec_fn_count": 23,
+                "bounds_only_fn_count": 0,
+                "vacuous_fn_count": 0,
+                "contracted_fn_count": 23
+            },
+            "functions": [
+                {
+                    "name": "ch",
+                    "strength": "full_spec",
+                    "total": true,
+                    "unconfined": false,
+                    "requires": [],
+                    "ensures": ["result ≡ ch x y z"]
+                }
+            ]
+        });
+        let rendered = format_remote_contracts("sha256", &doc);
+        assert!(rendered.contains("contracts of `sha256` v0.4.0"), "{rendered}");
+        assert!(rendered.contains("23 pub fns (23 full_spec, 0 bounds_only, 0 vacuous, 0 unannotated)"), "{rendered}");
+        assert!(rendered.contains("ch — full_spec (total)"), "{rendered}");
+        assert!(rendered.contains("result ≡ ch x y z"), "{rendered}");
+    }
+}

@@ -672,3 +672,32 @@ fn audit_fix_without_online_exits_nonzero_offline() {
     let _ = fs::remove_dir_all(&app);
 }
 
+
+/// Test that `capabilities` with `--remote` fails when both path and remote are given.
+#[test]
+fn capabilities_remote_conflict_with_path() {
+    let home = mk_tmp("caps-conflict-home");
+    let app = mk_tmp("caps-conflict-app");
+    write_minimal_crate(&app, "test_seed", None);
+
+    let out = Command::new(maraca_bin())
+        .args(["capabilities", app.to_str().unwrap(), "--remote", "sha256"])
+        .current_dir(&app)
+        .env("HOME", &home)
+        .env("PATH", "")  // Force offline: no network
+        .output()
+        .unwrap();
+
+    assert!(
+        !out.status.success(),
+        "expected capabilities with both path and --remote to fail"
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("conflict") || stderr.contains("both refer to"),
+        "expected conflict error, got:\n{stderr}"
+    );
+
+    let _ = fs::remove_dir_all(&home);
+    let _ = fs::remove_dir_all(&app);
+}

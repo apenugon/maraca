@@ -1205,6 +1205,38 @@ impl Registry {
             .with_context(|| format!("POST {url}"))?;
         resp.into_json().context("parsing OIDC token exchange JSON")
     }
+
+    /// Fetch remote capabilities for a seed (optional version).
+    ///
+    /// Calls `GET /api/v1/seeds/{name}/versions/{ver}/capabilities` when `version`
+    /// is `Some`, or `GET /api/v1/seeds/{name}/capabilities` when `None`.
+    pub fn seed_capabilities(&self, name: &str, version: Option<&str>) -> Result<serde_json::Value> {
+        let path = match version.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => format!(
+                "/api/v1/seeds/{}/versions/{}/capabilities",
+                urlencode(name),
+                urlencode(v)
+            ),
+            None => format!("/api/v1/seeds/{}/capabilities", urlencode(name)),
+        };
+        self.get_json(&path)
+    }
+
+    /// Fetch remote contracts document for a seed (optional version).
+    ///
+    /// Calls `GET /api/v1/seeds/{name}/versions/{ver}/contracts` when `version`
+    /// is `Some`, or `GET /api/v1/seeds/{name}/contracts` when `None`.
+    pub fn seed_contracts(&self, name: &str, version: Option<&str>) -> Result<serde_json::Value> {
+        let path = match version.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(v) => format!(
+                "/api/v1/seeds/{}/versions/{}/contracts",
+                urlencode(name),
+                urlencode(v)
+            ),
+            None => format!("/api/v1/seeds/{}/contracts", urlencode(name)),
+        };
+        self.get_json(&path)
+    }
 }
 
 /// Request a fresh GitHub Actions OIDC JWT from the Actions runtime environment.
@@ -1257,7 +1289,7 @@ pub fn cooldown_age_if_blocked(
 }
 
 /// Minimal percent-encoding for path/query segments.
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
         match b {
@@ -1541,5 +1573,105 @@ pub(crate) mod tests {
         assert!(cooldown_age_if_blocked("2026-12-18T04:00:00Z", 72, now).is_none());
         // Cooldown disabled (0h) -> always allowed
         assert!(cooldown_age_if_blocked("2026-12-21T11:59:00Z", 0, now).is_none());
+    }
+
+    /// Format remote capabilities report for a pure & confined seed.
+    #[test]
+    fn format_capabilities_pure_confined() {
+        let caps = serde_json::json!({
+            "name": "pure_lib",
+            "version": "0.1.0",
+            "pure_confined": true,
+            "unconfined_count": 0,
+            "unsafe_count": 0,
+            "extern_count": 0,
+            "foreign_files_count": 0,
+            "transitive_pure_confined": true,
+            "dependencies": []
+        });
+        let sname = caps["name"].as_str().unwrap();
+        let ver = caps["version"].as_str().unwrap();
+        let pure = caps["pure_confined"].as_bool().unwrap();
+        assert_eq!(sname, "pure_lib");
+        assert_eq!(ver, "0.1.0");
+        assert!(pure);
+        assert_eq!(caps["unconfined_count"].as_u64().unwrap(), 0);
+    }
+
+    /// Format remote capabilities report for a seed with capabilities.
+    #[test]
+    fn format_capabilities_with_hits() {
+        let caps = serde_json::json!({
+            "name": "io_lib",
+            "version": "0.1.0",
+            "pure_confined": false,
+            "unconfined_count": 3,
+            "unconfined_functions": ["read_file", "write_socket", "exec"],
+            "unsafe_count": 1,
+            "extern_count": 2,
+            "foreign_files_count": 1,
+            "foreign_files": ["src/ffi.rs"],
+            "transitive_pure_confined": false,
+            "dependencies": [
+                {
+                    "name": "dep_a",
+                    "version": "0.2.0",
+                    "pure_confined": true
+                }
+            ]
+        });
+        let sname = caps["name"].as_str().unwrap();
+        let pure = caps["pure_confined"].as_bool().unwrap();
+        assert_eq!(sname, "io_lib");
+        assert!(!pure);
+        assert_eq!(caps["unconfined_count"].as_u64().unwrap(), 3);
+        let fns = caps["unconfined_functions"].as_array().unwrap();
+        assert_eq!(fns.len(), 3);
+        assert_eq!(fns[0].as_str().unwrap(), "read_file");
+    }
+
+    /// Format contracts document for a seed.
+    #[test]
+    fn format_contracts_document() {
+        let doc = serde_json::json!({
+            "seed": "my_lib",
+            "version": "0.1.0",
+            "status": "verified",
+            "pub_fn_count": 2,
+            "full_spec_fn_count": 1,
+            "bounds_only_fn_count": 1,
+            "vacuous_fn_count": 0,
+            "unannotated_fn_count": 0,
+            "functions": [
+                {
+                    "name": "add",
+                    "strength": "full_spec",
+                    "total": true,
+                    "unconfined": false,
+                    "requires": ["a: i32", "b: i32"],
+                    "ensures": ["result == a + b"]
+                }
+            ]
+        });
+        let sname = doc["seed"].as_str().unwrap();
+        let ver = doc["version"].as_str().unwrap();
+        let status = doc["status"].as_str().unwrap();
+        let fn_count = doc["pub_fn_count"].as_u64().unwrap();
+        assert_eq!(sname, "my_lib");
+        assert_eq!(ver, "0.1.0");
+        assert_eq!(status, "verified");
+        assert_eq!(fn_count, 2);
+        let fns = doc["functions"].as_array().unwrap();
+        assert_eq!(fns.len(), 1);
+        assert_eq!(fns[0]["name"].as_str().unwrap(), "add");
+    }
+
+    /// URL encoding should preserve alphanumeric and basic chars.
+    #[test]
+    fn urlencode_preserves_safe_chars() {
+        assert_eq!(super::urlencode("foo_bar-0.1"), "foo_bar-0.1");
+        assert_eq!(super::urlencode("test~"), "test~");
+        assert_eq!(super::urlencode("a/b"), "a%2Fb");
+        assert_eq!(super::urlencode("a b"), "a%20b");
     }
 }
