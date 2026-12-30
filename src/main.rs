@@ -60,11 +60,13 @@ const CLI_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     name = "maraca",
     version = CLI_VERSION,
-    about = "Package and toolchain manager for the Rattle language",
-    long_about = "maraca drives Rattle through Bazel transparently: it manages seed \
-                  dependencies (Seed.toml / Seed.lock), generates the Bazel workspace, \
-                  runs builds/tests, audits proofs, publishes verified seeds to the \
-                  maraca registry, and installs Rattle toolchains."
+    about = "Zero-Bazel package manager, formal proof verifier & MCP server for Rattle + AnTT",
+    long_about = "maraca is the toolchain and package manager for the formally verified Rattle \
+                  language and AnTT proof assistant. It manages seed dependencies (maraca.toml / \
+                  maraca.lock), drives Rattle/AnTT natively without Bazel (~2s builds), audits \
+                  proofs and Couplet spec uniqueness, publishes verified seeds to maraca.dev, \
+                  and serves a 16-tool MCP server (`maraca mcp`).",
+    after_help = "Registry: https://maraca.dev  ·  Source & issues: https://github.com/apenugon/maraca"
 )]
 struct Cli {
     /// Assert that `maraca.lock` exists and is up-to-date without modifying it

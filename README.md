@@ -160,7 +160,15 @@ maraca inspect sha256 --contracts --json
 
 ---
 
-## What's New (v0.1.26 – v0.1.32)
+## What's New (v0.1.26 – v0.1.34)
+
+### Out-of-the-Box Couplet-Tight Templates, Shell Completions, Nix Flake & SLSA L3 (v0.1.34)
+`maraca new` (`--lib` and `--bin`) now scaffolds biconditional `specs.SomeIf` contracts that pass `maraca shake` and Couplet v0.8.0 out of the box with `★ FULL SPEC ✔` and `1/1 ONE-LINER` (`0` loose / `0` draft). Added `maraca completions <bash|zsh|fish|powershell|elvish>`, a first-class [`flake.nix`](flake.nix) (`nix run github:apenugon/maraca`), SHA-256-pinned CI/Docker supply chain (OpenSSF Scorecard `Pinned-Dependencies 10/10`, `Token-Permissions 10/10`), and SLSA Build L3 release provenance attestations.
+
+```sh
+maraca new demo --lib && cd demo && maraca shake
+maraca completions zsh > ~/.zfunc/_maraca
+```
 
 ### Safe Global Program Tracking & Upgrade Preview (`maraca install --list | --check | --upgrade`, v0.1.32)
 Every `maraca install <program>` now tracks the installed verified binary (`~/.maraca/installed.json`, `maraca-installed-v1`). Run `maraca install --list [--json]` to inspect installed programs, `maraca install --check [--json]` (or `--upgrade --dry-run`) to preview available updates with zero-download `maraca-version-diff-v1` capability-escalation & contract-weakening checks, and `maraca install --upgrade` to safely upgrade programs (automatically blocking risky escalations/weakenings unless `--force`). Also hardens `maraca bisect` to distinguish transient registry outages from proof failures.
