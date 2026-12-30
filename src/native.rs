@@ -546,8 +546,93 @@ fn ensure_native_cache(
     }
 }
 
+/// Compute a composite integrity key for `native-cache` covering the compiler,
+/// proof checker, model lock, pre-checked bundles, and stdlib sources so any
+/// toolchain component change invalidates cached `.ready` artifacts.
+fn compute_native_cache_key(layout: &ToolchainLayout) -> Result<String> {
+    let mut h = Sha256::new();
+    h.update(b"maraca-native-cache-v2\0");
+    h.update(b"rattle:");
+    h.update(crate::archive::hash_file(&layout.rattle_bin)?.as_bytes());
+    h.update(b"\0");
+    if layout.antt_bin.is_file() {
+        h.update(b"antt:");
+        h.update(crate::archive::hash_file(&layout.antt_bin)?.as_bytes());
+        h.update(b"\0");
+    }
+    if let Some(ref mirc) = layout.mirc_bin {
+        if mirc.is_file() {
+            h.update(b"mirc:");
+            h.update(crate::archive::hash_file(mirc)?.as_bytes());
+            h.update(b"\0");
+        }
+    }
+    let model_lock = layout.rattle_root.join("logic/linux/table/model.lock");
+    if model_lock.is_file() {
+        h.update(b"model.lock:");
+        h.update(crate::archive::hash_file(&model_lock)?.as_bytes());
+        h.update(b"\0");
+    }
+    let recipe = layout.rattle_root.join("prove/recipe.json");
+    if recipe.is_file() {
+        h.update(b"recipe.json:");
+        h.update(crate::archive::hash_file(&recipe)?.as_bytes());
+        h.update(b"\0");
+    }
+    let checked_dir = layout.rattle_root.join("build/checked");
+    if checked_dir.is_dir() {
+        let mut tars: Vec<PathBuf> = fs::read_dir(&checked_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tar"))
+            .collect();
+        tars.sort();
+        for tar in tars {
+            if let Some(name) = tar.file_name().and_then(|n| n.to_str()) {
+                h.update(b"tar:");
+                h.update(name.as_bytes());
+                h.update(b"=");
+                h.update(crate::archive::hash_file(&tar)?.as_bytes());
+                h.update(b"\0");
+            }
+        }
+    }
+    let lib_dir = layout.rattle_root.join("library");
+    if lib_dir.is_dir() {
+        let mut lib_files: Vec<PathBuf> = Vec::new();
+        for entry in walkdir::WalkDir::new(&lib_dir)
+            .follow_links(false)
+            .into_iter()
+            .flatten()
+        {
+            let p = entry.path();
+            if entry.file_type().is_file()
+                && matches!(
+                    p.extension().and_then(|e| e.to_str()),
+                    Some("rt" | "rs" | "antt")
+                )
+            {
+                lib_files.push(p.to_path_buf());
+            }
+        }
+        lib_files.sort();
+        for lf in lib_files {
+            if let Ok(rel) = lf.strip_prefix(&lib_dir) {
+                h.update(b"lib:");
+                h.update(rel.to_string_lossy().replace('\\', "/").as_bytes());
+                h.update(b"=");
+                h.update(crate::archive::hash_file(&lf)?.as_bytes());
+                h.update(b"\0");
+            }
+        }
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
 fn ensure_linux_native_cache(layout: &ToolchainLayout, verbose: bool) -> Result<NativeCache> {
-    let compiler_sha = crate::archive::hash_file(&layout.rattle_bin)?;
+    let cache_key = compute_native_cache_key(layout)?;
     let cache_dir = layout.tc_dir.join("native-cache");
     let ready_file = cache_dir.join(".ready");
     let checked_logic = cache_dir.join("bazel/checked_logic");
@@ -558,7 +643,7 @@ fn ensure_linux_native_cache(layout: &ToolchainLayout, verbose: bool) -> Result<
 
     let already_ready = fs::read_to_string(&ready_file)
         .ok()
-        .map(|s| s.trim() == compiler_sha)
+        .map(|s| s.trim() == cache_key)
         .unwrap_or(false)
         && checked_logic.is_dir()
         && checked_linux_logic.is_dir()
@@ -698,7 +783,7 @@ fn ensure_linux_native_cache(layout: &ToolchainLayout, verbose: bool) -> Result<
             built_lib.insert(name.to_string(), (rti, rtc, rtg));
         }
 
-        fs::write(&ready_file, format!("{}\n", compiler_sha))?;
+        fs::write(&ready_file, format!("{}\n", cache_key))?;
     }
 
     let mut stdlib = BTreeMap::new();
@@ -741,7 +826,7 @@ fn ensure_macos_native_cache(
     need_proofs: bool,
     verbose: bool,
 ) -> Result<NativeCache> {
-    let compiler_sha = crate::archive::hash_file(&layout.rattle_bin)?;
+    let cache_key = compute_native_cache_key(layout)?;
     let cache_dir = layout.tc_dir.join("native-cache");
     let compile_ready_file = cache_dir.join(".compile_ready");
     let proofs_ready_file = cache_dir.join(".proofs_ready");
@@ -754,7 +839,7 @@ fn ensure_macos_native_cache(
     // Phase 1: fast stdlib compile cache (.rti, .rtc, .rtb, .rtg, .mir) — takes ~2s once.
     let compile_ready = fs::read_to_string(&compile_ready_file)
         .ok()
-        .map(|s| s.trim() == compiler_sha)
+        .map(|s| s.trim() == cache_key)
         .unwrap_or(false)
         && cache_dir.join("library/std/std.rti").is_file()
         && cache_dir.join("library/std/std.mir").is_file();
@@ -855,14 +940,14 @@ fn ensure_macos_native_cache(
             built_lib.insert(name.to_string(), (rti, rtc));
         }
 
-        fs::write(&compile_ready_file, format!("{}\n", compiler_sha))?;
+        fs::write(&compile_ready_file, format!("{}\n", cache_key))?;
     }
 
     // Phase 2 (only when proving): checked_logic + stdlib contracts.
     if need_proofs {
         let proofs_ready = fs::read_to_string(&proofs_ready_file)
             .ok()
-            .map(|s| s.trim() == compiler_sha)
+            .map(|s| s.trim() == cache_key)
             .unwrap_or(false)
             && checked_logic.is_dir()
             && logic_hashes.is_file()
@@ -1029,7 +1114,7 @@ fn ensure_macos_native_cache(
                 }
             }
 
-            fs::write(&proofs_ready_file, format!("{}\n", compiler_sha))?;
+            fs::write(&proofs_ready_file, format!("{}\n", cache_key))?;
         }
     }
 
@@ -1103,12 +1188,15 @@ fn write_logic_hashes(
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
-    for entry in walkdir::WalkDir::new(src).follow_links(true) {
+    for entry in walkdir::WalkDir::new(src).follow_links(false) {
         let entry = entry?;
         let p = entry.path();
         let rel = p.strip_prefix(src).unwrap();
         if rel.as_os_str().is_empty() {
             continue;
+        }
+        if entry.file_type().is_symlink() {
+            bail!("refusing symlink in build tree: {}", p.display());
         }
         let target = dst.join(rel);
         if entry.file_type().is_dir() {
@@ -1124,7 +1212,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Exact port of `logic/linux/table/call_table.bzl::_call_table_impl`.
+/// Exact port of `logic/linux/table/call_table.bzl::_call_table_impl` + `model.bzl::copy_model`.
 fn build_call_table(rattle_root: &Path, x86_model: &Path, dst_src: &Path) -> Result<()> {
     let lock_path = rattle_root.join("logic/linux/table/model.lock");
     if !lock_path.is_file() || !x86_model.is_dir() {
@@ -1145,14 +1233,33 @@ fn build_call_table(rattle_root: &Path, x86_model: &Path, dst_src: &Path) -> Res
             continue;
         }
         let mut parts = line.split_whitespace();
-        let _sha = parts.next();
-        let Some(rel_path) = parts.next() else {
+        let Some(expected_sha) = parts.next() else {
             continue;
         };
+        let Some(rel_path) = parts.next() else {
+            bail!("malformed model.lock line (missing path): {}", line);
+        };
+        if expected_sha.len() != 64
+            || !expected_sha.bytes().all(|b| b.is_ascii_hexdigit())
+            || rel_path.starts_with('/')
+            || rel_path.contains("..")
+        {
+            bail!("invalid model.lock entry: {}", line);
+        }
         let src_file = x86_model.join(rel_path);
         let raw = fs::read_to_string(&src_file)
             .with_context(|| format!("reading {}", src_file.display()))?;
-        let renamed = rename_call_table(&without_license(&raw));
+        let stripped = without_license(&raw);
+        let actual_sha = hex::encode(Sha256::digest(stripped.as_bytes()));
+        if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+            bail!(
+                "x86-model SHA-256 mismatch for {}: expected {} (model.lock), got {}",
+                rel_path,
+                expected_sha,
+                actual_sha
+            );
+        }
+        let renamed = rename_call_table(&stripped);
 
         // path.split("/", 3)[3]
         let segments: Vec<&str> = rel_path.splitn(4, '/').collect();
@@ -3303,6 +3410,112 @@ mod tests {
             .map(|(r, _)| r)
             .collect();
         assert_eq!(got_multi, vec!["Lib.antt".to_string()]);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn build_call_table_verifies_model_lock_sha_and_rejects_tampering() {
+        let base = std::env::temp_dir().join(format!(
+            "maraca-native-model-lock-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rattle_root = base.join("rattle");
+        let x86_model = base.join("x86-model");
+        let dst_src = base.join("out");
+
+        let rel = "x86/antt/X86/Base/Bits.antt";
+        let body = "def ok : Nat := 1\n";
+        let raw_with_license = format!(
+            "-- Copyright 2026 Test\n-- SPDX-License-Identifier: Apache-2.0\n{}",
+            body
+        );
+        let expected_sha = hex::encode(Sha256::digest(body.as_bytes()));
+
+        fs::create_dir_all(rattle_root.join("logic/linux/table")).unwrap();
+        fs::create_dir_all(x86_model.join("x86/antt/X86/Base")).unwrap();
+        fs::write(x86_model.join(rel), &raw_with_license).unwrap();
+        fs::write(
+            rattle_root.join("logic/linux/table/model.lock"),
+            format!("{}  {}\n", expected_sha, rel),
+        )
+        .unwrap();
+
+        // Valid SHA-256 passes.
+        build_call_table(&rattle_root, &x86_model, &dst_src).unwrap();
+        assert!(dst_src.join("Base/Bits.antt").is_file());
+
+        // Tampering the model file must fail closed.
+        fs::write(x86_model.join(rel), format!("{}\n-- tampered\n", raw_with_license)).unwrap();
+        let err = build_call_table(&rattle_root, &x86_model, &dst_src).unwrap_err();
+        assert!(format!("{err}").contains("SHA-256 mismatch"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_dir_recursive_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!(
+            "maraca-native-symlink-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let src = base.join("src");
+        let dst = base.join("dst");
+        let outside = base.join("secret.txt");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(&outside, "secret").unwrap();
+        std::os::unix::fs::symlink(&outside, src.join("escape.antt")).unwrap();
+
+        let err = copy_dir_recursive(&src, &dst).unwrap_err();
+        assert!(format!("{err}").contains("refusing symlink"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn native_cache_key_changes_when_antt_or_model_lock_changes() {
+        let base = std::env::temp_dir().join(format!(
+            "maraca-native-cache-key-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rattle_root = base.join("rattle");
+        fs::create_dir_all(rattle_root.join("logic/linux/table")).unwrap();
+        fs::create_dir_all(rattle_root.join("library/core/src")).unwrap();
+        let rattle_bin = base.join("rattle-bin");
+        let antt_bin = base.join("antt-bin");
+        fs::write(&rattle_bin, b"rattle-v1").unwrap();
+        fs::write(&antt_bin, b"antt-v1").unwrap();
+        fs::write(rattle_root.join("logic/linux/table/model.lock"), b"lock-v1").unwrap();
+        fs::write(rattle_root.join("library/core/src/lib.rt"), b"pub fn a() {}\n").unwrap();
+
+        let layout = ToolchainLayout {
+            platform: PlatformKind::LinuxX86_64,
+            tc_dir: base.clone(),
+            rattle_root: rattle_root.clone(),
+            antt_root: base.join("antt"),
+            x86_model_dir: base.join("x86-model"),
+            rattle_bin,
+            antt_bin: antt_bin.clone(),
+            mirc_bin: None,
+            runtime_dir: None,
+            rf_std_dir: None,
+            rf_prove_dir: None,
+        };
+
+        let k1 = compute_native_cache_key(&layout).unwrap();
+        // Changing antt_bin must invalidate cache key even if rattle_bin is identical.
+        fs::write(&antt_bin, b"antt-v2").unwrap();
+        let k2 = compute_native_cache_key(&layout).unwrap();
+        assert_ne!(k1, k2);
+
+        // Changing model.lock must also invalidate cache key.
+        fs::write(rattle_root.join("logic/linux/table/model.lock"), b"lock-v2").unwrap();
+        let k3 = compute_native_cache_key(&layout).unwrap();
+        assert_ne!(k2, k3);
 
         let _ = fs::remove_dir_all(&base);
     }

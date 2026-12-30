@@ -379,6 +379,7 @@ impl LockStore {
         let _ = fs::remove_dir_all(&stale);
         crate::archive::extract_tar_gz(&bytes, &stale)
             .with_context(|| format!("extracting {}-{}", name, chosen))?;
+        write_cache_checksum(&stale, &sha)?;
         let _ = fs::remove_dir_all(&dir);
         fs::rename(&stale, &dir)
             .with_context(|| format!("caching seed at {}", dir.display()))?;
@@ -601,7 +602,7 @@ impl Resolution {
     /// Every resolved entry is fully proved.
     pub fn proved_ok(&self, root: &Path) -> Result<bool> {
         for entry in self.entries.values() {
-            if !(entry.proved && entry.axioms == 0) {
+            if !(entry.proved && entry.axioms == 0 && entry.proof_holes == 0) {
                 return Ok(false);
             }
             // Path deps get audited live.
@@ -629,10 +630,10 @@ pub fn check_proved(res: &Resolution, root: &Path) -> Result<()> {
     }
     let mut bad = Vec::new();
     for entry in res.entries.values() {
-        if !entry.proved || entry.axioms != 0 {
+        if !entry.proved || entry.axioms != 0 || entry.proof_holes != 0 {
             bad.push(format!(
-                "{} v{} (proved={}, axioms={})",
-                entry.name, entry.version, entry.proved, entry.axioms
+                "{} v{} (proved={}, axioms={}, proof_holes={})",
+                entry.name, entry.version, entry.proved, entry.axioms, entry.proof_holes
             ));
         }
     }
@@ -643,21 +644,116 @@ pub fn check_proved(res: &Resolution, root: &Path) -> Result<()> {
     );
 }
 
-/// Fetch + verify a cached seed if not already unpacked.
-fn ensure_cached(name: &str, version: &str, _checksum: &str) -> Result<PathBuf> {
-    let dir = crate::registry::seeds_cache_dir().join(format!("{}-{}", name, version));
-    if crate::manifest::manifest_path(&dir).is_some() {
-        return Ok(dir);
+const CACHE_CHECKSUM_FILE: &str = ".maraca-checksum";
+
+/// Deterministic SHA-256 over a cached seed's extracted files, ignoring
+/// maraca-generated cache metadata (`MODULE.bazel` and `.maraca-checksum`) and
+/// refusing symlinks.
+fn hash_cached_seed_tree(root: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    h.update(b"maraca-seed-cache-v1\0");
+    let mut files: Vec<PathBuf> = Vec::new();
+    for entry in walkdir::WalkDir::new(root)
+        .follow_links(false)
+        .into_iter()
+        .filter_entry(|e| {
+            let n = e.file_name().to_string_lossy();
+            !(n.starts_with("bazel-")
+                || n == ".git"
+                || n == "target"
+                || n == CACHE_CHECKSUM_FILE
+                || n == "MODULE.bazel")
+        })
+    {
+        let entry = entry?;
+        if entry.file_type().is_symlink() {
+            bail!(
+                "refusing symlink inside cached seed tree: {}",
+                entry.path().display()
+            );
+        }
+        if entry.file_type().is_file() {
+            files.push(entry.path().to_path_buf());
+        }
     }
-    // Not cached: re-download is the caller's job; here we just report.
-    bail!(
-        "seed {}-{} is not in the cache at {} (run `maraca add {}@{}` to fetch)",
-        name,
-        version,
-        dir.display(),
-        name,
-        version
+    files.sort();
+    for f in files {
+        let rel = f.strip_prefix(root).unwrap_or(&f);
+        let rel_str = rel.to_string_lossy().replace('\\', "/");
+        h.update(rel_str.as_bytes());
+        h.update(b"\0");
+        let data = fs::read(&f).with_context(|| format!("reading {}", f.display()))?;
+        h.update((data.len() as u64).to_le_bytes());
+        h.update(&data);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+
+fn write_cache_checksum(dir: &Path, tarball_sha: &str) -> Result<()> {
+    let tree_sha = hash_cached_seed_tree(dir)?;
+    fs::write(
+        dir.join(CACHE_CHECKSUM_FILE),
+        format!("{}\n{}\n", tarball_sha.trim(), tree_sha),
     )
+    .with_context(|| format!("writing cache checksum in {}", dir.display()))
+}
+
+/// Verify a cached seed directory exists and matches the locked checksum (both
+/// tarball SHA-256 and post-extraction tree integrity).
+fn ensure_cached(name: &str, version: &str, checksum: &str) -> Result<PathBuf> {
+    let dir = crate::registry::seeds_cache_dir().join(format!("{}-{}", name, version));
+    if crate::manifest::manifest_path(&dir).is_none() {
+        bail!(
+            "seed {}-{} is not in the cache at {} (run `maraca add {}@{}` to fetch)",
+            name,
+            version,
+            dir.display(),
+            name,
+            version
+        );
+    }
+    let expected = checksum.trim();
+    if !expected.is_empty() {
+        let marker = dir.join(CACHE_CHECKSUM_FILE);
+        let raw = fs::read_to_string(&marker).with_context(|| {
+            format!(
+                "cached seed {}-{} is missing {} checksum marker (expected {})",
+                name, version, CACHE_CHECKSUM_FILE, expected
+            )
+        })?;
+        let mut lines = raw.lines();
+        let recorded_tar = lines.next().unwrap_or("").trim();
+        let recorded_tree = lines.next().unwrap_or("").trim();
+        if !recorded_tar.eq_ignore_ascii_case(expected) {
+            bail!(
+                "cached seed {}-{} checksum mismatch: expected {}, cache has {}",
+                name,
+                version,
+                expected,
+                recorded_tar
+            );
+        }
+        if recorded_tree.is_empty() {
+            bail!(
+                "cached seed {}-{} has incomplete {} marker",
+                name,
+                version,
+                CACHE_CHECKSUM_FILE
+            );
+        }
+        let actual_tree = hash_cached_seed_tree(&dir)?;
+        if !actual_tree.eq_ignore_ascii_case(recorded_tree) {
+            bail!(
+                "cached seed {}-{} tree tampered on disk (expected {}, got {})",
+                name,
+                version,
+                recorded_tree,
+                actual_tree
+            );
+        }
+    }
+    Ok(dir)
 }
 
 /// Cargo-compatible semver requirement matching (`*`, `=x.y.z`, `^x.y.z`, `~x.y.z`, bare `x.y.z`).
@@ -951,5 +1047,64 @@ dep_seed = { path = "../dep" }
         for d in [&home, &root, &dep] {
             let _ = fs::remove_dir_all(d);
         }
+    }
+
+    #[test]
+    fn proved_ok_rejects_nonzero_proof_holes() {
+        let root = tmp("root-holes");
+        let mut res = Resolution::default();
+        res.entries.insert(
+            "holey".to_string(),
+            LockEntry {
+                name: "holey".into(),
+                version: "0.1.0".into(),
+                source: DepSource::registry("https://maraca.dev"),
+                checksum: "abc".into(),
+                proved: true,
+                axioms: 0,
+                proof_holes: 1,
+                compiler_sha256: None,
+                dependencies: vec![],
+            },
+        );
+        assert!(!res.proved_ok(&root).unwrap());
+        let err = check_proved(&res, &root).unwrap_err();
+        assert!(format!("{err}").contains("proof_holes=1"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ensure_cached_verifies_checksum_and_detects_tampering() {
+        let _g = env_lock().lock().unwrap();
+        let home = tmp("home-cache-verify");
+        std::env::set_var("MARACA_HOME", &home);
+
+        let dir = crate::registry::seeds_cache_dir().join("demo-0.1.0");
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(
+            dir.join("maraca.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nkind = \"lib\"\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rt"), "pub fn f() -> u32 { 1 }\n").unwrap();
+
+        // Missing marker must fail closed when lockfile has a checksum.
+        assert!(ensure_cached("demo", "0.1.0", "deadbeef").is_err());
+
+        // Write valid marker -> exact match succeeds (even after MODULE.bazel is added).
+        write_cache_checksum(&dir, "deadbeef").unwrap();
+        fs::write(dir.join("MODULE.bazel"), "module(name = \"demo\")\n").unwrap();
+        assert_eq!(ensure_cached("demo", "0.1.0", "deadbeef").unwrap(), dir);
+
+        // Wrong expected tarball checksum -> rejected.
+        assert!(ensure_cached("demo", "0.1.0", "cafebabe").is_err());
+
+        // Mutating an extracted source file on disk -> tampered tree detected!
+        fs::write(dir.join("src/lib.rt"), "pub fn f() -> u32 { 999 }\n").unwrap();
+        let err = ensure_cached("demo", "0.1.0", "deadbeef").unwrap_err();
+        assert!(format!("{err}").contains("tampered"));
+
+        std::env::remove_var("MARACA_HOME");
+        let _ = fs::remove_dir_all(&home);
     }
 }
