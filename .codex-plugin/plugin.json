@@ -21,6 +21,8 @@
   "mcpServers": "./.mcp.json",
   "interface": {
     "displayName": "Maraca",
+    "composerIcon": "./docs/icon.svg",
+    "logo": "./docs/icon.svg",
     "shortDescription": "Verified Rattle + AnTT package registry and proof-audit MCP server",
     "longDescription": "Search, inspect contracts and capabilities, diff versions, check OSV security advisories, and audit Couplet proof strength across 3,533+ formally verified Rattle + AnTT packages through maraca.dev's zero-auth hosted Streamable HTTP MCP server (13 tools) or local stdio server (16 tools).",
     "developerName": "Akul Penugonda",
