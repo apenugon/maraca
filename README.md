@@ -96,7 +96,7 @@ maraca completions zsh > ~/.zfunc/_maraca
 ### Option 5: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
 
 ```yaml
-- uses: apenugon/maraca@v0.1.34
+- uses: apenugon/maraca@v0.1.35
   with:
     command: shake
     pr-comment: 'true'   # posts formal proof-audit table on PRs
@@ -169,9 +169,12 @@ maraca inspect sha256 --contracts --json
 
 ---
 
-## What's New (v0.1.26 – v0.1.34)
+## What's New (v0.1.26 – v0.1.35)
 
-### Out-of-the-Box Couplet-Tight Templates, Shell Completions, Nix Flake & SLSA L3 (v0.1.34)
+### Verification Soundness Hardening, Cross-Platform GitHub Action & SLSA Build L3 (v0.1.35)
+Closed five verification/cache soundness gaps (credited to community primary-source audit in `1337farm/rattle#2`): `build_call_table` verifies all 20 `logic/linux/table/model.lock` SHA-256 digests against license-stripped `x86-model` files; `ensure_cached` writes and verifies `.maraca-checksum` (tarball SHA-256 + deterministic post-extraction tree digest); `proved_ok`/`check_proved` enforce `proof_holes == 0`; `copy_dir_recursive` switches to `follow_links(false)` and refuses symlinks; and `native-cache/.ready` keys on a composite SHA-256 over `rattle`, `antt`, `mirc`, `model.lock`, `recipe.json`, `build/checked/*.tar`, and `library/`. Also adds Windows runner support and native `maraca publish --oidc` to `action.yml`, wires `maraca init --ci` to `uses: apenugon/maraca@v0.1.35`, pins `Dockerfile` base images by SHA-256 digest (`OpenSSF Scorecard Pinned-Dependencies 10/10`), and ships SLSA Build L3 attested release binaries across Linux, macOS, and Windows (`215/215` tests).
+
+### Out-of-the-Box Couplet-Tight Templates, Shell Completions & Nix Flake (v0.1.34)
 `maraca new` (`--lib` and `--bin`) now scaffolds biconditional `specs.SomeIf` contracts that pass `maraca shake` and Couplet v0.8.0 out of the box with `★ FULL SPEC ✔` and `1/1 ONE-LINER` (`0` loose / `0` draft). Added `maraca completions <bash|zsh|fish|powershell|elvish>`, a first-class [`flake.nix`](flake.nix) (`nix run github:apenugon/maraca`), SHA-256-pinned CI/Docker supply chain (OpenSSF Scorecard `Pinned-Dependencies 10/10`, `Token-Permissions 10/10`), and SLSA Build L3 release provenance attestations.
 
 ```sh
