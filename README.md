@@ -93,6 +93,15 @@ Shell tab completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`):
 maraca completions zsh > ~/.zfunc/_maraca
 ```
 
+### Option 5: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
+
+```yaml
+- uses: apenugon/maraca@v0.1.34
+  with:
+    command: shake
+    pr-comment: 'true'   # posts formal proof-audit table on PRs
+```
+
 ---
 
 ## 60-Second Tour

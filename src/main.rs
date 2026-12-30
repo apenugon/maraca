@@ -1836,13 +1836,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install maraca CLI & Rattle toolchain
-        run: |
-          curl -fsSL https://maraca.dev/install.sh | sh
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          maraca toolchain install 0.1.0
       - name: Verify & publish via GitHub OIDC (no stored secrets)
-        run: maraca publish --oidc
+        uses: apenugon/maraca@v{CLI_VERSION}
+        with:
+          rattle-version: '0.1.0'
+          command: shake
+          publish: 'true'
 "#
     );
     fs::write(&wf_path, yaml).with_context(|| format!("writing {}", wf_path.display()))?;

@@ -57,9 +57,12 @@ outputs:
 runs:
   using: 'composite'
   steps:
-    - name: Install maraca CLI & Rattle toolchain
-      id: install
+    - name: Install maraca CLI & Rattle toolchain (Linux / macOS)
+      if: ${{ runner.os != 'Windows' }}
+      id: install_unix
       shell: bash
+      env:
+        MARACA_NO_UPDATE_CHECK: '1'
       run: |
         set -euo pipefail
         if ! command -v maraca >/dev/null 2>&1; then
@@ -69,6 +72,31 @@ runs:
         fi
         maraca toolchain install "${{ inputs.rattle-version }}"
         echo "maraca-version=$(maraca --version)" >> "$GITHUB_OUTPUT"
+
+    - name: Install maraca CLI & Rattle toolchain (Windows)
+      if: ${{ runner.os == 'Windows' }}
+      id: install_win
+      shell: pwsh
+      env:
+        MARACA_NO_UPDATE_CHECK: '1'
+      run: |
+        $ErrorActionPreference = 'Stop'
+        if (-not (Get-Command maraca -ErrorAction SilentlyContinue)) {
+          irm https://maraca.dev/install.ps1 | iex
+          $binDir = Join-Path $env:LOCALAPPDATA 'maraca\bin'
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          $env:PATH = "$binDir;$env:PATH"
+        }
+        maraca toolchain install "${{ inputs.rattle-version }}"
+        $ver = maraca --version
+        Add-Content -Path $env:GITHUB_OUTPUT -Value "maraca-version=$ver"
+
+    - name: Record maraca CLI version
+      id: install
+      shell: bash
+      run: |
+        VER="${{ steps.install_unix.outputs.maraca-version || steps.install_win.outputs.maraca-version }}"
+        echo "maraca-version=$VER" >> "$GITHUB_OUTPUT"
 
     - name: Run maraca verification
       id: verify
@@ -179,7 +207,7 @@ runs:
                 lines.append(f"- {v}")
 
         lines.append("")
-        lines.append("_Verified with zero-Bazel Rattle + AnTT via [maraca.dev](https://maraca.dev)_")
+        lines.append("_Verified with zero-Bazel Rattle + AnTT via [maraca](https://github.com/apenugon/maraca) · [maraca.dev](https://maraca.dev)_")
         body = "\n".join(lines)
 
         repo = os.environ["GITHUB_REPOSITORY"]
@@ -230,18 +258,19 @@ runs:
             -H "Authorization: Bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=${MARACA_REGISTRY}" \
             | python3 -c 'import sys,json; print(json.load(sys.stdin)["value"])')"
-          MARACA_TOKEN="$(OIDC_JWT="$OIDC_JWT" python3 -c '
-import json, os, urllib.request
-req = urllib.request.Request(
-    os.environ["MARACA_REGISTRY"] + "/api/v1/auth/oidc/github",
-    data=json.dumps({"token": os.environ["OIDC_JWT"]}).encode(),
-    headers={"Content-Type": "application/json"},
-    method="POST",
-)
-with urllib.request.urlopen(req, timeout=20) as r:
-    res = json.loads(r.read())
-    print(res["token"])
-')"
+          MARACA_TOKEN="$(OIDC_JWT="$OIDC_JWT" python3 - <<'PY'
+        import json, os, urllib.request
+        req = urllib.request.Request(
+            os.environ["MARACA_REGISTRY"] + "/api/v1/auth/oidc/github",
+            data=json.dumps({"token": os.environ["OIDC_JWT"]}).encode(),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=20) as r:
+            res = json.loads(r.read())
+            print(res["token"])
+        PY
+          )"
           echo "::add-mask::${MARACA_TOKEN}"
           export MARACA_TOKEN
         fi
