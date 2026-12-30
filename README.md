@@ -36,8 +36,10 @@
 
 **Zero-Bazel package manager, formal proof verifier, and MCP server for Rattle + AnTT — prove packages in ~2 seconds instead of a 4-hour Bazel bootstrap.**
 
+> ⭐ **If `maraca` saves you a 4-hour Bazel bootstrap, [star this repo](https://github.com/apenugon/maraca)** — it helps other Rattle & formal-verification builders discover the toolchain.
+
 <p align="center">
-  <img src="docs/demo.gif" alt="maraca v0.1.32 animated terminal demo: maraca add, shake, diff --remote, bisect, and mcp --read-only" width="820" />
+  <img src="docs/demo.gif" alt="maraca v0.1.35 animated terminal demo: maraca add, shake, diff --remote, bisect, and mcp --read-only" width="820" />
   <br />
   <sub>Rendered in 0.44s with <a href="https://github.com/apenugon/vhs-rattle">vhs-rattle</a> (263 KB zero-Chromium Rattle binary).</sub>
 </p>
@@ -91,6 +93,16 @@ Shell tab completions (`bash`, `zsh`, `fish`, `powershell`, `elvish`):
 
 ```sh
 maraca completions zsh > ~/.zfunc/_maraca
+```
+
+### Wire into Your AI Coding Agent (MCP — 8 Clients)
+
+```sh
+# Auto-configure local 16-tool stdio MCP (Claude Code, Codex, Cursor, Gemini CLI, Windsurf, VS Code, Cline, OpenCode)
+maraca mcp install
+
+# Or connect zero-auth to the hosted 13-tool Streamable HTTP MCP server:
+# https://maraca.dev/mcp
 ```
 
 ### Option 5: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
@@ -249,7 +261,7 @@ The hosted remote MCP server at `https://maraca.dev/mcp` now exposes 13 read-onl
 | **Only formally proved build planner** | Replaces Bazel completely. [`maraca_core`](https://maraca.dev/#/seeds/maraca_core) (18/18 `#[total]` public functions, 0 axioms, 0 holes) and whole-program-verified x86-64 ELF [`maraca_planner`](https://maraca.dev/#/seeds/maraca_planner) prove subcommand routing, DAG waves, lockfile drift gates, and contract-weakening diffs. |
 | **Zero-trust 6-stage sandbox** | Every publish recompiled, proved, and tested from source in offline sandbox with full transitive closure — Couplet `0.8.0` contract-uniqueness checks, [`rattle-guard 0.15.1`](https://github.com/Krshs90/rattle-guard) TCB/Trojan-source/coverage audits, `[policy].allowed_licenses`, and [OSV 1.6.0 Security Advisories](https://maraca.dev/#/advisories) (`maraca audit --online --severity --fix`). |
 | **Proof-Checked SemVer & Capabilities** | `maraca capabilities [--remote <seed>[@ver]]` for local & remote IO/FFI + transitive capability inspection (BFS rollup), `maraca inspect <seed>[@ver] --contracts` for machine-readable per-version Contracts Document (`maraca-contracts-v1`), `maraca diff --remote <seed> [<from>] [<to>]` for zero-download server-side version diffs (capability escalation, contract weakening/strengthening, verification delta), and `maraca diff --prove` for live AnTT refinement checking. |
-| **Built-in RFC 0000 `cargo rattle` index** | `https://maraca.dev/rattle-index/` — `3,528+` packages, `32` merged upstream PRs, Compiler-Neutral Crater (`600` packages, 92.0% proved), Gold Standard Top 50, Interactive [Stack Builder](https://maraca.dev/#/builder), and live BCR (`https://maraca.dev/bcr`). |
+| **Built-in RFC 0000 `cargo rattle` index** | `https://maraca.dev/rattle-index/` — `3,533+` packages, `32` merged upstream PRs, Compiler-Neutral Crater (`600` packages, 92.0% proved), Gold Standard Top 50, Interactive [Stack Builder](https://maraca.dev/#/builder), and live BCR (`https://maraca.dev/bcr`). |
 | **AI Agent & Swarm Native** | 16 local stdio MCP tools (incl. `maraca_bisect`, universal workspace path containment, `maraca mcp --read-only`, zero-token-leak `token_sent: false`, MCP `2025-03-26` annotations) + 13 hosted HTTP MCP tools at `https://maraca.dev/mcp` (incl. `get_contracts`, `get_capabilities`, `diff_versions`) + `maraca bisect --good HEAD~1` + `maraca init --from` (converts `Rattle.json`, `rattlebell.json`, `rtly.toml`, `rack.toml`, `Seed.toml`, `BUILD.bazel`) + Claude Code Plugin + `/llms.txt` + `/skill.md`. |
 
 ---
@@ -282,6 +294,6 @@ Install any of these standalone verified Rattle programs directly from [maraca.d
 
 ## Contributing & License
 
-Contributions, bug reports, and verified Rattle packages are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md).
+Contributions, bug reports, and verified Rattle packages are welcome — see [CONTRIBUTING.md](CONTRIBUTING.md). If `maraca` is useful in your Rattle/AnTT or AI-agent workflow, please consider giving the repository a ⭐!
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
