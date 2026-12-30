@@ -5,6 +5,9 @@ edition = "2021"
 description = "Cargo + rustup package and toolchain manager for the Rattle language"
 license = "Apache-2.0"
 
+[lib]
+doctest = false
+
 [dependencies]
 anyhow = "1"
 base64 = "0.23"

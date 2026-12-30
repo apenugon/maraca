@@ -58,9 +58,18 @@ jobs:
           gh release upload "$TAG" maraca-x86_64-linux maraca-x86_64-linux.sha256 --clobber
 
       - name: Attest SLSA Build Provenance (Linux)
+        id: attest_linux
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: maraca-x86_64-linux
+
+      - name: Upload SLSA Provenance Bundle (Linux)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          cp "${{ steps.attest_linux.outputs.bundle-path }}" maraca-x86_64-linux.intoto.jsonl
+          gh release upload "v${VER}" maraca-x86_64-linux.intoto.jsonl --clobber
 
   macos-aarch64:
     name: Build Native maraca-aarch64-darwin
@@ -107,9 +116,18 @@ jobs:
           gh release upload "$TAG" maraca-aarch64-darwin maraca-aarch64-darwin.sha256 --clobber
 
       - name: Attest SLSA Build Provenance (macOS)
+        id: attest_macos
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: maraca-aarch64-darwin
+
+      - name: Upload SLSA Provenance Bundle (macOS)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VER="$(grep -m1 '^version' Cargo.toml | sed -E 's/.*"([^"]+)".*/\1/')"
+          cp "${{ steps.attest_macos.outputs.bundle-path }}" maraca-aarch64-darwin.intoto.jsonl
+          gh release upload "v${VER}" maraca-aarch64-darwin.intoto.jsonl --clobber
 
   windows-x86_64:
     name: Build Native maraca-x86_64-windows
@@ -163,7 +181,17 @@ jobs:
           gh release upload $TAG maraca-x86_64-windows.exe maraca-x86_64-windows.exe.sha256 --clobber
 
       - name: Attest SLSA Build Provenance (Windows)
+        id: attest_windows
         uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: maraca-x86_64-windows.exe
+
+      - name: Upload SLSA Provenance Bundle (Windows)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $VER = (Select-String -Path Cargo.toml -Pattern '^version' | Select-Object -First 1).Line -replace '.*"([^"]+)".*', '$1'
+          Copy-Item "${{ steps.attest_windows.outputs.bundle-path }}" maraca-x86_64-windows.exe.intoto.jsonl
+          gh release upload "v$VER" maraca-x86_64-windows.exe.intoto.jsonl --clobber
 
