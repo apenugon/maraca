@@ -1337,10 +1337,26 @@ fn import_toml_manifest(text: &str, dir: Option<&Path>, file_name: &str) -> Resu
     Ok(m)
 }
 
+/// Compiler-reserved crate names that cannot be used as package names (upstream #1307).
+const COMPILER_RESERVED_CRATE_NAMES: &[&str] = &["crate", "extern", "self", "super", "use"];
+
+/// The 49 Rattle language keywords from `rattle/compiler/syntax/src/keyword.rt`
+/// (excluding the 5 compiler-reserved names above), refused as package names per
+/// upstream `rattle-foundation/rattle#1307` because `.rt` files cannot name a crate
+/// whose identifier is a keyword.
+const RATTLE_KEYWORDS: &[&str] = &[
+    "abstract", "as", "async", "await", "become", "box", "break", "const", "continue", "do",
+    "dyn", "else", "ensures", "enum", "false", "final", "fn", "for", "gen", "ghost", "if",
+    "impl", "in", "let", "loop", "macro", "match", "mod", "move", "mut", "override", "priv",
+    "pub", "ref", "requires", "return", "static", "struct", "trait", "true", "try", "type",
+    "typeof", "unsafe", "unsized", "virtual", "where", "while", "yield",
+];
+
 /// Validate a parsed manifest for internal consistency.
-/// Pre-flight RFC 0000 (#972 / #978) publish name validation: enforces `1..=64` ASCII
-/// `[a-z0-9_-]`, no leading/trailing `_` or `-`, and no consecutive underscores (with `-`
-/// counted as `_`, reserving `__` for owners and `___` for internal crates).
+/// Pre-flight RFC 0000 (#972 / #978 / #1307) publish name validation: enforces `1..=64` ASCII
+/// `[a-z0-9_-]`, no leading/trailing `_` or `-`, no consecutive underscores (with `-`
+/// counted as `_`, reserving `__` for owners and `___` for internal crates), and refuses
+/// compiler-reserved crate names and Rattle keywords.
 pub fn validate_publish_name(name: &str) -> Result<()> {
     let norm = name.replace('-', "_");
     if name.is_empty()
@@ -1355,6 +1371,17 @@ pub fn validate_publish_name(name: &str) -> Result<()> {
         bail!(
             "invalid publish seed name `{name}`: must match `[a-z0-9_-]+` (1..=64 chars), \
              with no leading/trailing `_`/`-` or consecutive underscores (RFC 0000)"
+        );
+    }
+    if COMPILER_RESERVED_CRATE_NAMES.contains(&norm.as_str()) {
+        bail!(
+            "invalid publish seed name `{name}`: `{norm}` is reserved by the Rattle compiler"
+        );
+    }
+    if RATTLE_KEYWORDS.contains(&norm.as_str()) {
+        bail!(
+            "invalid publish seed name `{name}`: `{norm}` is a keyword of Rattle, \
+             so no `.rt` file could name its crate (rattle#1307)"
         );
     }
     Ok(())
@@ -1705,6 +1732,16 @@ edition = "2026"
         assert!(validate_publish_name("trailing_").is_err());
         assert!(validate_publish_name("_leading").is_err());
         assert!(validate_publish_name("UpperCase").is_err());
+        // Upstream rattle#1307: compiler-reserved names and Rattle keywords
+        for reserved in ["crate", "extern", "self", "super", "use"] {
+            assert!(validate_publish_name(reserved).is_err(), "expected {reserved} to fail");
+        }
+        for kw in ["match", "type", "try", "ghost", "yield", "ensures", "requires", "loop"] {
+            assert!(validate_publish_name(kw).is_err(), "expected keyword {kw} to fail");
+        }
+        for ok in ["union", "auto", "matches", "type-names", "looping"] {
+            assert!(validate_publish_name(ok).is_ok(), "expected {ok} to pass");
+        }
     }
 
     #[test]
