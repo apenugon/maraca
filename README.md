@@ -7,7 +7,7 @@
 <br />
 <br />
 
-[![Live Registry](https://img.shields.io/badge/registry-maraca.dev%20%E2%80%94%203%2C730%2B%20verified%20seeds-1d3c27)](https://maraca.dev)
+[![Live Registry](https://img.shields.io/badge/registry-maraca.dev%20%E2%80%94%204%2C000%2B%20verified%20seeds-1d3c27)](https://maraca.dev)
 [![Release](https://img.shields.io/github/v/release/apenugon/maraca?color=f7ca48&label=release)](https://github.com/apenugon/maraca/releases/latest)
 [![Platforms](https://img.shields.io/badge/platforms-Linux%20%C2%B7%20macOS%20%C2%B7%20Windows-334155)](docs/REFERENCE.md#platform-support)
 [![MCP Tools](https://img.shields.io/badge/MCP-16%20stdio%20%2B%2013%20HTTP%20tools-10b981)](https://maraca.dev/mcp)
@@ -24,6 +24,7 @@
 <p>
   <a href="https://maraca.dev">Website</a> &nbsp;&middot;&nbsp;
   <a href="https://maraca.dev/#/seeds">Browse Seeds</a> &nbsp;&middot;&nbsp;
+  <a href="https://rewriteeverything.org">Rewrite Everything</a> &nbsp;&middot;&nbsp;
   <a href="https://maraca.dev/crater">Crater</a> &nbsp;&middot;&nbsp;
   <a href="https://maraca.dev/#/docs">Docs</a> &nbsp;&middot;&nbsp;
   <a href="https://discord.gg/ZqFTvpWVJ">Discord</a> &nbsp;&middot;&nbsp;
@@ -108,7 +109,7 @@ maraca mcp install
 ### Option 5: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
 
 ```yaml
-- uses: apenugon/maraca@v0.1.35
+- uses: apenugon/maraca@v0.1.36
   with:
     command: shake
     pr-comment: 'true'   # posts formal proof-audit table on PRs
@@ -181,7 +182,10 @@ maraca inspect sha256 --contracts --json
 
 ---
 
-## What's New (v0.1.26 – v0.1.35)
+## What's New (v0.1.26 – v0.1.36)
+
+### RFC 0000 `cargo rattle` Full Interop, Couplet v0.9.0 & 4,000+ Verified Seeds (v0.1.36)
+Full compatibility with `rattle-foundation/rattle` RFC 0000 (`cargo rattle` sparse index at `https://maraca.dev/rattle-index/`): preserves hyphenated package names (`crate_name` + `dep_crates`) and RFC #879 `"imported"` provenance cleanly across `maraca` and `cargo rattle`, upgrades server-side contract-uniqueness verification to **Couplet `v0.9.0`** (cross-crate multi-dep type awareness + `--minutes` partial verdict preservation + monotonic `DRAFT` grading), and crosses **4,000+ formally verified packages** (`21,000+` registry downloads, `300+` full-spec rewrites on [rewriteeverything.org](https://rewriteeverything.org)).
 
 ### Verification Soundness Hardening, Cross-Platform GitHub Action & SLSA Build L3 (v0.1.35)
 Closed five verification/cache soundness gaps (credited to community primary-source audit in `1337farm/rattle#2`): `build_call_table` verifies all 20 `logic/linux/table/model.lock` SHA-256 digests against license-stripped `x86-model` files; `ensure_cached` writes and verifies `.maraca-checksum` (tarball SHA-256 + deterministic post-extraction tree digest); `proved_ok`/`check_proved` enforce `proof_holes == 0`; `copy_dir_recursive` switches to `follow_links(false)` and refuses symlinks; and `native-cache/.ready` keys on a composite SHA-256 over `rattle`, `antt`, `mirc`, `model.lock`, `recipe.json`, `build/checked/*.tar`, and `library/`. Also adds Windows runner support and native `maraca publish --oidc` to `action.yml`, wires `maraca init --ci` to `uses: apenugon/maraca@v0.1.35`, pins `Dockerfile` base images by SHA-256 digest (`OpenSSF Scorecard Pinned-Dependencies 10/10`), and ships SLSA Build L3 attested release binaries across Linux, macOS, and Windows (`215/215` tests).
@@ -259,9 +263,9 @@ The hosted remote MCP server at `https://maraca.dev/mcp` now exposes 13 read-onl
 |---|---|
 | **Zero-Bazel native speed** | Drives `rattle` and `antt` directly on Linux x86-64, Apple Silicon macOS, and native Windows x86-64 — no Bazel, Homebrew, Rust, or Python required (~2s incremental builds), with Bazel-compatible `TEST_TMPDIR` and lazy `with_io_tests` harness fallback. |
 | **Only formally proved build planner** | Replaces Bazel completely. [`maraca_core`](https://maraca.dev/#/seeds/maraca_core) (18/18 `#[total]` public functions, 0 axioms, 0 holes) and whole-program-verified x86-64 ELF [`maraca_planner`](https://maraca.dev/#/seeds/maraca_planner) prove subcommand routing, DAG waves, lockfile drift gates, and contract-weakening diffs. |
-| **Zero-trust 6-stage sandbox** | Every publish recompiled, proved, and tested from source in offline sandbox with full transitive closure — Couplet `0.8.0` contract-uniqueness checks, [`rattle-guard 0.15.1`](https://github.com/Krshs90/rattle-guard) TCB/Trojan-source/coverage audits, `[policy].allowed_licenses`, and [OSV 1.6.0 Security Advisories](https://maraca.dev/#/advisories) (`maraca audit --online --severity --fix`). |
+| **Zero-trust 6-stage sandbox** | Every publish recompiled, proved, and tested from source in offline sandbox with full transitive closure — Couplet `0.9.0` contract-uniqueness checks, [`rattle-guard 0.15.1`](https://github.com/Krshs90/rattle-guard) TCB/Trojan-source/coverage audits, `[policy].allowed_licenses`, and [OSV 1.6.0 Security Advisories](https://maraca.dev/#/advisories) (`maraca audit --online --severity --fix`). |
 | **Proof-Checked SemVer & Capabilities** | `maraca capabilities [--remote <seed>[@ver]]` for local & remote IO/FFI + transitive capability inspection (BFS rollup), `maraca inspect <seed>[@ver] --contracts` for machine-readable per-version Contracts Document (`maraca-contracts-v1`), `maraca diff --remote <seed> [<from>] [<to>]` for zero-download server-side version diffs (capability escalation, contract weakening/strengthening, verification delta), and `maraca diff --prove` for live AnTT refinement checking. |
-| **Built-in RFC 0000 `cargo rattle` index** | `https://maraca.dev/rattle-index/` — `3,533+` packages, `32` merged upstream PRs, Compiler-Neutral Crater (`600` packages, 92.0% proved), Gold Standard Top 50, Interactive [Stack Builder](https://maraca.dev/#/builder), and live BCR (`https://maraca.dev/bcr`). |
+| **Built-in RFC 0000 `cargo rattle` index** | `https://maraca.dev/rattle-index/` — `4,000+` verified packages, `32` merged upstream PRs, Compiler-Neutral Crater (`600` packages, 92.0% proved), Gold Standard Top 50, Interactive [Stack Builder](https://maraca.dev/#/builder), and live BCR (`https://maraca.dev/bcr`). |
 | **AI Agent & Swarm Native** | 16 local stdio MCP tools (incl. `maraca_bisect`, universal workspace path containment, `maraca mcp --read-only`, zero-token-leak `token_sent: false`, MCP `2025-03-26` annotations) + 13 hosted HTTP MCP tools at `https://maraca.dev/mcp` (incl. `get_contracts`, `get_capabilities`, `diff_versions`) + `maraca bisect --good HEAD~1` + `maraca init --from` (converts `Rattle.json`, `rattlebell.json`, `rtly.toml`, `rack.toml`, `Seed.toml`, `BUILD.bazel`) + Claude Code Plugin + `/llms.txt` + `/skill.md`. |
 
 ---
