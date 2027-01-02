@@ -74,7 +74,15 @@ This downloads the native `maraca` binary (SHA-256 verified) into `~/.local/bin/
 
 See [Windows & WSL2 Guide](docs/WINDOWS.md) for native Windows and Ubuntu WSL2 setup.
 
-### Option 3: Nix Flakes
+### Option 3: `mise` / `aqua` (Linux, macOS & Windows — SLSA + SHA-256 verified)
+
+```sh
+mise use -g aqua:apenugon/maraca
+# or directly via aqua:
+aqua g -i apenugon/maraca
+```
+
+### Option 4: Nix Flakes
 
 ```sh
 nix run github:apenugon/maraca -- --version
@@ -82,7 +90,7 @@ nix run github:apenugon/maraca -- --version
 nix profile install github:apenugon/maraca
 ```
 
-### Option 4: Bring your own locally bootstrapped compiler (recommended for maximum trust)
+### Option 5: Bring your own locally bootstrapped compiler (recommended for maximum trust)
 
 ```sh
 cargo install --git https://github.com/apenugon/maraca
@@ -106,7 +114,7 @@ maraca mcp install
 # https://maraca.dev/mcp
 ```
 
-### Option 5: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
+### Option 6: GitHub Actions (Linux, macOS & Windows CI + PR Proof Audit + Secretless OIDC Publish)
 
 ```yaml
 - uses: apenugon/maraca@v0.1.36
